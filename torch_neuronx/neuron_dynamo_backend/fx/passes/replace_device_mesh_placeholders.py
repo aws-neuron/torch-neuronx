@@ -41,6 +41,8 @@ class ReplaceDeviceMeshPlaceholders(NeuronFXPass):
         runtime inputs.
     """
 
+    runs_on_region_bodies = False  # Changes the graph inputs.
+
     def __init__(self, state: NeuronFXPassState | None = None):
         super().__init__(state)
 

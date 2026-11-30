@@ -1,19 +1,33 @@
 """Shared helpers for the per-op dynamic NKI adapters.
 
 Op-agnostic building blocks every adapter imports: the min-tile compile/load
-path, the num_m_tiles device tensor cache, the gather/scatter structural pad,
+path, the runtime row/tile-count tensor cache, the gather/scatter structural pad,
 the out=/grad_input= buffer reuse, and the shared elementwise shape predicate +
 compile_key. Adapter modules (silu, elementwise, matmul, gather, scatter) hold
 only op-specific compile_fn/can_handle/prepare_io/reshape_output logic.
 """
 
 import logging
+import math
+from collections import OrderedDict
 
 import torch
 
 logger = logging.getLogger(__name__)
 
+# Adapter NEFFs compile at the minimum tile size, so the bound check faults on larger buffers.
+_DYNAMIC_KERNEL_CC_FLAGS = "--disable-internal-gather-scatter-bound-check"
+
+# Compile without the core barriers around loop blocks. Use only for kernels tested with them.
+_BARRIER_FREE_CC_FLAGS = (
+    "--internal-backend-options=--enable-narwhal-m2 "
+    "--internal-backend-options=--disable-per-block-core-barrier-insertion-if-narwhal"
+)
+
 _TILE_M = 128
+
+# Chunks of 128 * m rows in one gather_rows_kernel trip. Two let a store overlap the next gather.
+_ROW_GATHER_CHUNKS = 2
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float32, torch.float16)
 
@@ -42,19 +56,31 @@ def mm_block_size_n(num_tile_k: int) -> int:
 # tensor whose shape depends on the token count.
 _ZERO_TILE_CACHE: dict[tuple[int, torch.dtype, str, int], torch.Tensor] = {}
 
-# Memoized [[num_tiles]] int32 device tensors: torch.tensor(..., device="neuron")
-# does a host->device copy every call, but the value only depends on num_tiles.
-# Keyed by (num_tiles, device.type, device.index); kernels read it read-only.
-_NUM_TILES_CACHE: dict[tuple[int, str, int], torch.Tensor] = {}
+# Bounded access-ordered cache of int32 device scalars. Creating one on Neuron
+# copies host-to-device; caching avoids that transfer for recurring counts.
+_RUNTIME_SCALAR_CACHE_MAX_SIZE = 512
+_RUNTIME_SCALAR_CACHE: OrderedDict[tuple[int, str, int], torch.Tensor] = OrderedDict()
+
+
+def _runtime_scalar_tensor(value: int, device: torch.device) -> torch.Tensor:
+    key = (int(value), device.type, device.index if device.index is not None else -1)
+    t = _RUNTIME_SCALAR_CACHE.get(key)
+    if t is None:
+        t = torch.tensor([[value]], dtype=torch.int32, device=device)
+        _RUNTIME_SCALAR_CACHE[key] = t
+        if len(_RUNTIME_SCALAR_CACHE) > _RUNTIME_SCALAR_CACHE_MAX_SIZE:
+            _RUNTIME_SCALAR_CACHE.popitem(last=False)
+    else:
+        _RUNTIME_SCALAR_CACHE.move_to_end(key)
+    return t
 
 
 def _num_tiles_tensor(num_tiles: int, device: torch.device) -> torch.Tensor:
-    key = (int(num_tiles), device.type, device.index if device.index is not None else -1)
-    t = _NUM_TILES_CACHE.get(key)
-    if t is None:
-        t = torch.tensor([[num_tiles]], dtype=torch.int32, device=device)
-        _NUM_TILES_CACHE[key] = t
-    return t
+    return _runtime_scalar_tensor(num_tiles, device)
+
+
+def _num_rows_tensor(num_rows: int, device: torch.device) -> torch.Tensor:
+    return _runtime_scalar_tensor(num_rows, device)
 
 
 def _ceil_to_tile(n: int) -> int:
@@ -73,10 +99,10 @@ def _zero_tile(C: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor
     return t
 
 
-def _pad_rows_to(t_2d: torch.Tensor, target_rows: int) -> torch.Tensor:
+def _pad_rows_to(t_2d: torch.Tensor, target_rows: int, fill: float = 0.0) -> torch.Tensor:
     """Zero-pad [r, C] up to [target_rows, C] (r <= target_rows). Used to pad the
-    index/data to the baked source size T (gather/scatter) or the dynamic-M input
-    to a 128-multiple (mm/elementwise). No-op when r == target_rows."""
+    index/data to the baked source size T (gather/scatter) or a sub-tile M (< 128)
+    up to one 128-row tile (exact-row adapters). No-op when r == target_rows."""
     r = t_2d.shape[0]
     if r == target_rows:
         return t_2d
@@ -84,6 +110,10 @@ def _pad_rows_to(t_2d: torch.Tensor, target_rows: int) -> torch.Tensor:
     # A 128-multiple ceiling puts every padded row in the last tile, so zero only that
     # fixed-size block. `torch.zeros(target_rows, C)` would key a NEFF on target_rows,
     # which moves with the token count; a copy_ carries neither row count nor offset.
+    if fill != 0.0 or math.copysign(1.0, fill) < 0:
+        padded = torch.full((target_rows, C), fill, dtype=t_2d.dtype, device=t_2d.device)
+        padded[:r] = t_2d
+        return padded
     if target_rows >= _TILE_M and target_rows - r < _TILE_M:
         out = torch.empty(target_rows, C, dtype=t_2d.dtype, device=t_2d.device)
         out[target_rows - _TILE_M :] = _zero_tile(C, t_2d.dtype, t_2d.device)
@@ -92,22 +122,6 @@ def _pad_rows_to(t_2d: torch.Tensor, target_rows: int) -> torch.Tensor:
     padded = torch.zeros(target_rows, C, dtype=t_2d.dtype, device=t_2d.device)
     padded[:r] = t_2d
     return padded
-
-
-def _index_to_int32(idx: torch.Tensor) -> torch.Tensor:
-    """Narrow an int64 index operand to int32 (the kernels' vector_offset DMA needs int32).
-
-    ``idx.to(torch.int32)`` on device materializes via the packed-int64 unpack, which is keyed
-    on the element count and recompiles per count. The low-word alias is a strided view with the
-    same value (int64->int32 is low-32-bit truncation) but no kernel and no recompile.
-    """
-    if idx.dtype == torch.int32:
-        return idx
-    if idx.dtype == torch.int64:
-        from torch_neuronx.packed_storage import packed_int64_execution_view
-
-        return packed_int64_execution_view(idx, contiguous=False)
-    return idx.to(torch.int32)
 
 
 def _pad_or_contig(t_2d: torch.Tensor, M_ceil: int) -> torch.Tensor:  # noqa: N803
@@ -154,16 +168,23 @@ def _device_key(device):
     return (device.type, device.index if device.index is not None else -1)
 
 
-# Memoized like _NUM_TILES_CACHE: the value depends only on M.
+# Memoized like _RUNTIME_SCALAR_CACHE: the value depends only on M.
 _CTRL_CACHE: dict = {}
 
 
 def _ctrl_tensor(m: int, device) -> torch.Tensor:
-    """[2, 1] int32 = [[whole 128-row tiles], [tail tile's row offset = M - 128]]."""
+    """[1, 3] int32 = [[full tiles, full tiles for an unroll of 4+, M - 128]].
+
+    For a multiple of 128 rows, the full tiles stop before the tail, so no tile runs two times.
+    With an unroll of 4+, a multiple of 512 rows keeps M // 128 full tiles: one less adds 2 or 3
+    trips.
+    """
     key = (int(m), *_device_key(device))
     t = _CTRL_CACHE.get(key)
     if t is None:
-        t = torch.tensor([[m // _TILE_M], [m - _TILE_M]], dtype=torch.int32, device=device)
+        wide = (m - 1) // _TILE_M
+        narrow = m // _TILE_M if m % (4 * _TILE_M) == 0 else wide
+        t = torch.tensor([[wide, narrow, m - _TILE_M]], dtype=torch.int32, device=device)
         _CTRL_CACHE[key] = t
     return t
 
@@ -212,7 +233,7 @@ def _as_2d(t, M, H):  # noqa: N803
     return t_2d if t_2d.is_contiguous() else t_2d.contiguous()
 
 
-def _compile_or_load_neff(kernel, graph_name, example_inputs, outputs):
+def _compile_or_load_neff(kernel, graph_name, example_inputs, outputs, barrier_free=False):
     """Compile (cold) or load (warm) a dynamic NKI kernel at min tile size.
 
     ``outputs`` is accepted for signature symmetry with the adapters but is not
@@ -249,16 +270,19 @@ def _compile_or_load_neff(kernel, graph_name, example_inputs, outputs):
     # matching execute_compiled_graph — both are torch.compile _C bindings the
     # dynamic-NKI path requires.
     logger.debug("[DYN_NKI_CACHE] %s: COLD_COMPILE -> compile_graph (no execute)", graph_name)
-    cache_key = torch_neuronx._C.compile_graph(cache_key, hlo_bytes, False)
-    torch_neuronx.synchronize()
+    cc_flags = _DYNAMIC_KERNEL_CC_FLAGS
+    if barrier_free:
+        cc_flags += " " + _BARRIER_FREE_CC_FLAGS
+    cache_key = torch_neuronx._C.compile_graph(cache_key, hlo_bytes, False, extra_args=cc_flags)
+    torch_neuronx._synchronize_streams()
     return hlo_bytes, cache_key
 
 
 def _can_handle_elementwise_2d(x) -> bool:
     """Shared predicate for the elementwise ops (silu/add/mul): 2D+ tensor on
-    neuron, supported dtype, M > 0. Any M works — prepare_io pads rows up to the
-    next 128-multiple. H is arbitrary too — the kernels tile the free dim at trace
-    time (512-wide + a final short tile)."""
+    neuron, supported dtype, M > 0. Any M works — prepare_io passes exact rows for
+    M >= 128 and pads a sub-tile M up to one 128-row tile. H is arbitrary too — the
+    kernels tile the free dim at trace time (512-wide + a final short tile)."""
     if not isinstance(x, torch.Tensor):
         return False
     if x.device.type != "neuron":

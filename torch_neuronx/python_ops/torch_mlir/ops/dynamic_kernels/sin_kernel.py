@@ -27,12 +27,12 @@ _INV_TWO_PI = 1.0 / (2.0 * math.pi)
 
 
 @nki.jit()
-def sin_kernel(input_tensor, num_m_tiles):
+def sin_kernel(input_tensor, num_rows):
     """Compute sine over dynamic row tiles with range reduction.
 
     Args:
         input_tensor (nki.language.ndarray): Input with shape ``[m_static, hidden]``.
-        num_m_tiles (nki.language.ndarray): Number of 128-row tiles to process.
+        num_rows (nki.language.ndarray): Number of rows to process.
 
     Returns:
         nki.language.ndarray: Static-shaped sine values in the input dtype.
@@ -48,7 +48,7 @@ def sin_kernel(input_tensor, num_m_tiles):
     # H is a compile-time constant (baked into the NEFF), so the free-dim tiling
     # is resolved in Python at trace time. Cover the full width with 512-wide
     # tiles plus a final short tile of width `hidden % 512` — arbitrary H, no
-    # padding. (Contrast M: runtime-dynamic via num_m_tiles + dynamic_range.)
+    # padding. M is runtime-dynamic via a full-tile loop and a short tail.
     h_starts, h_widths = [], []
     _off = 0
     while _off < hidden:
@@ -59,11 +59,13 @@ def sin_kernel(input_tensor, num_m_tiles):
 
     result = nl.ndarray((m_static, hidden), input_tensor.dtype, nl.shared_hbm)
 
-    # Load num_m_tiles
-    num_m_tiles_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_m_tiles_sbuf, src=num_m_tiles[0])
-    num_m_tiles_reg = nisa.register_alloc()
-    nisa.register_load(num_m_tiles_reg, num_m_tiles_sbuf)
+    num_rows_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=num_rows_sbuf, src=num_rows[0])
+    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_rows_sbuf, op0=nl.add, operand0=-1)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_full_sbuf, op0=nl.right_shift, operand0=7)
+    num_full_reg = nisa.register_alloc()
+    nisa.register_load(dst=num_full_reg, src=num_full_sbuf)
 
     m_tile_start = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
     nisa.memset(m_tile_start, 0.0)
@@ -141,6 +143,59 @@ def sin_kernel(input_tensor, num_m_tiles):
 
         nisa.tensor_scalar(m_tile_start, m_tile_start, nl.add, tile_size_m)
 
-    nl.fori_loop(0, num_m_tiles_reg, body)
+    nl.fori_loop(0, num_full_reg, body)
+
+    full_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=full_rows, data=num_full_sbuf, op0=nl.multiply, operand0=tile_size_m)
+    tail_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=tail_rows,
+        data1=num_rows_sbuf,
+        data2=full_rows,
+        op=nl.subtract,
+    )
+    tail_rows_reg = nisa.register_alloc()
+    nisa.register_load(dst=tail_rows_reg, src=tail_rows)
+
+    for seg in range(len(h_starts)):
+        h_start = h_starts[seg]
+        h_width = h_widths[seg]
+        in_tile = nl.ndarray((tile_size_m, h_width), nl.float32, nl.sbuf)
+        nisa.memset(dst=in_tile, value=0.0)
+        nisa.dma_copy(
+            dst=in_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_tensor.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        scaled = nl.ndarray((tile_size_m, h_width), nl.float32, nl.sbuf)
+        nisa.tensor_scalar(
+            dst=scaled,
+            data=in_tile,
+            op0=nl.multiply,
+            operand0=_INV_TWO_PI,
+        )
+        k_int = nl.ndarray((tile_size_m, h_width), nl.int32, nl.sbuf)
+        nisa.tensor_copy(dst=k_int, src=scaled)
+        k_f = nl.ndarray((tile_size_m, h_width), nl.float32, nl.sbuf)
+        nisa.tensor_copy(dst=k_f, src=k_int)
+        k2 = nl.ndarray((tile_size_m, h_width), nl.float32, nl.sbuf)
+        nisa.tensor_scalar(dst=k2, data=k_f, op0=nl.multiply, operand0=_TWO_PI)
+        xr = nl.ndarray((tile_size_m, h_width), nl.float32, nl.sbuf)
+        nisa.tensor_tensor(dst=xr, data1=in_tile, data2=k2, op=nl.subtract)
+        out_tile = nl.ndarray((tile_size_m, h_width), input_tensor.dtype, nl.sbuf)
+        nisa.activation(dst=out_tile, data=xr, op=nl.sin)
+        nisa.dma_copy(
+            dst=result.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+            src=out_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+        )
 
     return result

@@ -2,9 +2,15 @@
 
 from unittest.mock import MagicMock, Mock, patch
 
+import nki
+import nki.isa as nisa
 import pytest
 import torch
 
+import torch_neuronx.nki_hop as nki_hop
+from torch_neuronx import nki_op, wrap_nki
+from torch_neuronx.python_ops.compilation import hlo_cache
+from torch_neuronx.python_ops.torch_mlir.kernel import TorchMlirKernel
 from torch_neuronx.python_ops.torch_mlir.nki_op_impl import NkiKernel, NKITorchMlirOpImpl
 
 
@@ -464,6 +470,108 @@ class TestAliasOutputsInPlaceOptIn:
     def test_flag_on_dedups_output(self):
         # The opt-in drops the duplicate so the NEFF writes in place.
         assert self._count_graph_outputs(True) == 1
+
+
+class TestAliasOutputsInPlaceCacheKey:
+    """The flag is in the persistent HLO cache key, so a flag-off entry is not reused."""
+
+    def _key(self, monkeypatch, flag):
+        # A new registry per call gives index 0 for both flags, like two processes.
+        registry = nki_hop.NKIRegistry()
+        registry.reset_table()
+        monkeypatch.setattr(nki_hop, "kernel_registry", registry)
+        kernel = MagicMock()
+        kernel.func.__qualname__ = "copy_kernel"
+        idx = registry.add_kernel(kernel, ["x"], alias_outputs_in_place=flag)
+        nki_kernel = NkiKernel(
+            op_name="alias_key_test",
+            torch_fn=lambda *args, **kwargs: None,
+            output_params=None,
+            static_argnums=(),
+            static_argnames=(),
+        )
+        nki_kernel.alias_outputs_in_place = flag
+        inputs = (torch.empty(4, device="meta"),)
+        return nki_kernel._generate_unified_cache_key(
+            inputs, {"kernel_idx": idx, "backend_config": "cfg"}
+        )
+
+    def test_flag_off_key_has_no_suffix(self, monkeypatch):
+        assert "_alias_in_place" not in self._key(monkeypatch, False)
+
+    def test_flag_on_key_differs_at_same_index(self, monkeypatch):
+        key_off = self._key(monkeypatch, False)
+        key_on = self._key(monkeypatch, True)
+        assert key_on != key_off
+        base, _, version = key_off.rpartition(":")
+        assert key_on == f"{base}_alias_in_place:{version}"
+
+
+@nki.jit
+def _copy_kernel(dst, src):
+    nisa.dma_copy(dst=dst, src=src)
+    return dst
+
+
+class TestNkiOpAliasOutputsInPlace:
+    """nki_op(alias_outputs_in_place=...) reaches nki.jit kernels that its body calls."""
+
+    @pytest.fixture
+    def lowered_outputs(self, monkeypatch):
+        # Skip the persistent HLO cache so each call lowers and the graph can be counted.
+        monkeypatch.setattr(hlo_cache, "get", lambda *args, **kwargs: None)
+        counts = []
+        original = TorchMlirKernel._generate_fx_graph
+
+        def spy(self, *args, **kwargs):
+            gm = original(self, *args, **kwargs)
+            if isinstance(self, NkiKernel):
+                outs = next(n for n in gm.graph.nodes if n.op == "output").args[0]
+                counts.append(len(outs) if isinstance(outs, tuple | list) else 1)
+            return gm
+
+        monkeypatch.setattr(TorchMlirKernel, "_generate_fx_graph", spy)
+        return counts
+
+    @pytest.mark.parametrize("flag, expected_outputs", [(False, 2), (True, 1)])
+    def test_flag_reaches_nki_jit_kernel(self, lowered_outputs, flag, expected_outputs):
+        @nki_op(f"test::alias_copy_{int(flag)}", mutates_args={"dst"}, alias_outputs_in_place=flag)
+        def alias_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+            _copy_kernel(dst, src)
+
+        # A shape per case keeps the in-process dispatch cache from serving an earlier lowering.
+        shape = (128, 256 * (int(flag) + 1))
+        src = torch.randn(shape, device="neuron")
+        dst = torch.zeros(shape, device="neuron")
+        alias_copy(dst, src)
+        assert torch.equal(dst.cpu(), src.cpu())
+        assert lowered_outputs == [expected_outputs]
+
+    def test_flag_with_torch_compile(self):
+        @nki_op("test::alias_copy_compiled", mutates_args={"dst"}, alias_outputs_in_place=True)
+        def alias_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+            _copy_kernel(dst, src)
+
+        compiled = torch.compile(alias_copy, backend="neuron", fullgraph=True)
+        src = torch.randn(128, 512, device="neuron")
+        dst = torch.zeros(128, 512, device="neuron")
+        compiled(dst, src)
+        assert torch.equal(dst.cpu(), src.cpu())
+
+    def test_flag_does_not_leak_into_hop_path(self, lowered_outputs, monkeypatch):
+        # An eager dispatch lowering with the flag on must not change a later HOP path
+        # lowering of another kernel, which needs one output per out= buffer.
+        @nki.jit
+        def other_copy(dst, src):
+            nisa.dma_copy(dst=dst, src=src)
+            return dst
+
+        src = torch.randn(128, 768, device="neuron")
+        wrap_nki(_copy_kernel, alias_outputs_in_place=True)(torch.zeros_like(src), src)
+        monkeypatch.setenv("TORCH_NEURONX_NKI_EAGER_DISPATCH", "0")
+        wrap_nki(other_copy)(torch.zeros_like(src), src)
+        torch.neuron.synchronize()
+        assert lowered_outputs == [1, 2]
 
 
 if __name__ == "__main__":

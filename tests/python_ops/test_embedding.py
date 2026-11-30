@@ -92,6 +92,31 @@ class TestEmbeddingDenseBackward:
         assert _EMBEDDING_BACKWARD_OP in executed_ops
         _assert_dispatched(num_embeddings, embedding_dim, indices.dtype)
 
+    # threshold=0 forces the NKI path. A distinct num_weights per path keeps the cached
+    # kernels apart.
+    @pytest.mark.parametrize(
+        "threshold,num_weights", [(None, 10), (0, 12)], ids=["index_add", "nki"]
+    )
+    def test_embedding_dense_backward_nan_at_padding(self, monkeypatch, threshold, num_weights):
+        """A NaN gradient at a padding position must not reach the padding row. Aten skips
+        these positions, so the padding row stays 0."""
+        if threshold is not None:
+            monkeypatch.setenv(_NKI_THRESHOLD_ENV, str(threshold))
+        padding_idx = 1
+        indices = torch.tensor([[0, 1, 2], [1, 3, 1]], dtype=torch.int32)
+        grad_output = torch.ones(2, 3, 4)
+        grad_output[indices == padding_idx] = float("nan")
+
+        cpu_result = embedding_dense_backward(grad_output, indices, num_weights, padding_idx, False)
+        torch_neuronx.clear_op_tracking()
+        with track_neuron_ops():
+            neuron_result = embedding_dense_backward(
+                grad_output.to("neuron"), indices.to("neuron"), num_weights, padding_idx, False
+            )
+            assert_op_runs_on_neuron("embedding_dense_backward")
+
+        torch.testing.assert_close(neuron_result.cpu(), cpu_result)
+
     def test_embedding_dense_backward_with_single_elements(self):
         """Test embedding backward using single elements (small E*D -> index_add path)."""
         embedding_dim = 1
@@ -642,3 +667,199 @@ class TestEmbedding:
 
             cpu_embedding(indices.to("neuron"))
             assert_op_runs_on_neuron("aten::embedding")
+
+
+_BAG_CONFIGS = [
+    pytest.param(0, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], id="sum"),
+    pytest.param(1, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], id="mean"),
+    pytest.param(2, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], id="max"),
+    pytest.param(0, True, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], id="sum-psw"),
+    pytest.param(0, True, True, 30, 4, [1, 2, 3, 4, 5, 6], [0, 3], id="sum-psw-grad"),
+]
+
+
+class TestEmbeddingBag:
+    @pytest.mark.parametrize(
+        "mode,use_psw,grad_psw,num_weights,embed_dim,indices,offsets", _BAG_CONFIGS
+    )
+    def test_backward_matches_cpu(
+        self, mode, use_psw, grad_psw, num_weights, embed_dim, indices, offsets
+    ):
+        g = torch.Generator().manual_seed(mode + int(use_psw) + int(grad_psw))
+        w = torch.randn(num_weights, embed_dim, generator=g)
+        idx = torch.tensor(indices, dtype=torch.long)
+        off = torch.tensor(offsets, dtype=torch.long)
+        psw = torch.rand(idx.numel(), generator=g) if use_psw else None
+
+        w_cpu = w.detach().clone().requires_grad_(True)
+        psw_cpu = psw.detach().clone().requires_grad_(grad_psw) if psw is not None else None
+        out_cpu, *_ = torch.ops.aten._embedding_bag(
+            w_cpu, idx, off, False, mode, False, psw_cpu, False, -1
+        )
+        out_cpu.sum().backward()
+
+        w_neu = w.detach().clone().to("neuron").requires_grad_(True)
+        psw_neu = None
+        if psw is not None:
+            psw_neu = psw.detach().clone().to("neuron").requires_grad_(grad_psw)
+        with track_neuron_ops():
+            out_neu, *_ = torch.ops.aten._embedding_bag(
+                w_neu, idx.to("neuron"), off.to("neuron"), False, mode, False, psw_neu, False, -1
+            )
+            out_neu.sum().backward()
+            assert_op_runs_on_neuron("aten::_embedding_bag_backward")
+            if grad_psw:
+                assert_op_runs_on_neuron("aten::_embedding_bag_per_sample_weights_backward")
+
+        torch.testing.assert_close(w_neu.grad.cpu(), w_cpu.grad, atol=1e-4, rtol=1e-4)
+        if grad_psw:
+            torch.testing.assert_close(psw_neu.grad.cpu(), psw_cpu.grad, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("off_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("mode", [0, 1, 2])
+    def test_empty_indices_returns_zeros(self, idx_dtype, off_dtype, mode):
+        w = torch.arange(1, 11, dtype=torch.float32).view(5, 2)
+        idx = torch.tensor([], dtype=idx_dtype)
+        off = torch.tensor([0, 0, 0, 0, 0], dtype=off_dtype)
+        psw = torch.tensor([], dtype=torch.float32) if mode == 0 else None
+        w_neu = w.to("neuron").requires_grad_(True)
+        out, *_ = torch.ops.aten._embedding_bag(
+            w_neu,
+            idx.to("neuron"),
+            off.to("neuron"),
+            False,
+            mode,
+            False,
+            psw.to("neuron") if psw is not None else None,
+            False,
+            -1,
+        )
+        torch.testing.assert_close(out.cpu(), torch.zeros(5, 2))
+        out.sum().backward()
+        torch.testing.assert_close(w_neu.grad.cpu(), torch.zeros_like(w))
+
+    @pytest.mark.parametrize("mode", ["sum", "mean", "max"])
+    @pytest.mark.parametrize("bad_idx", [[[-1, 1]], [[11, 8]]])
+    def test_out_of_bounds_index_raises(self, mode, bad_idx):
+        w = torch.randn(10, 2, device="neuron")
+        idx = torch.tensor(bad_idx, device="neuron", dtype=torch.long)
+        with pytest.raises(RuntimeError, match=r"Expected idx >= 0 && idx < num_embeddings"):
+            torch.nn.functional.embedding_bag(idx, w, mode=mode, padding_idx=0)
+
+    @pytest.mark.parametrize(
+        "weight_shape,indices_shape,offsets_shape,match",
+        [
+            ((2, 2, 2), (1,), (1,), r"weight has to be a 2D Tensor"),
+            ((2, 2), (2, 0, 0, 6, 6), (2, 0, 0, 6, 6), r"input has to be a 1D or 2D Tensor"),
+            ((2, 2), (2, 3), (2,), r"input has to be a 1D or 2D Tensor"),
+            ((2, 2), (1,), (2, 2), r"offsets has to be a 1D Tensor"),
+        ],
+        ids=["weight-3d", "indices-5d", "indices-2d", "offsets-2d"],
+    )
+    def test_dimension_errors(self, weight_shape, indices_shape, offsets_shape, match):
+        w = torch.zeros(weight_shape, device="neuron")
+        idx = torch.zeros(indices_shape, device="neuron", dtype=torch.long)
+        off = torch.zeros(offsets_shape, device="neuron", dtype=torch.long)
+        with pytest.raises(RuntimeError, match=match):
+            torch.ops.aten._embedding_bag(w, idx, off, False, 0, False, None, False, -1)
+
+    def test_forward_only_no_grad(self):
+        w = torch.randn(20, 4)
+        idx = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+        off = torch.tensor([0, 2], dtype=torch.long)
+        with torch.no_grad():
+            cpu = torch.ops.aten._embedding_bag_forward_only(
+                w, idx, off, False, 0, False, None, False, -1
+            )
+            with track_neuron_ops():
+                neu = torch.ops.aten._embedding_bag_forward_only(
+                    w.to("neuron"),
+                    idx.to("neuron"),
+                    off.to("neuron"),
+                    False,
+                    0,
+                    False,
+                    None,
+                    False,
+                    -1,
+                )
+                assert_op_runs_on_neuron("aten::_embedding_bag_forward_only")
+        torch.testing.assert_close(neu[0].cpu(), cpu[0], atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize("include_last_offset", [False, True])
+    def test_bag_size_matches_meta(self, include_last_offset):
+        w = torch.randn(10, 4, device="neuron")
+        idx = torch.tensor([1, 2, 3, 4, 5, 6], device="neuron")
+        off = torch.tensor([0, 2, 4, 6] if include_last_offset else [0, 2, 4], device="neuron")
+        args = (False, 0, False, None, include_last_offset, -1)
+        neu = torch.ops.aten._embedding_bag(w, idx, off, *args)
+        meta = torch.ops.aten._embedding_bag(w.to("meta"), idx.to("meta"), off.to("meta"), *args)
+        assert [t.shape for t in neu] == [t.shape for t in meta]
+
+    @pytest.mark.parametrize(
+        "dtype,psw,include_last_offset,atol",
+        [
+            # From the upstream per_sample_weights tests. A low-precision accumulator
+            # gives -21.0 for bag 1 (expected -21.125) and 16.984375 for bag 3 (expected 17.0).
+            (
+                torch.bfloat16,
+                [-2.15625, 0.33984375, -1.296875, 1.046875, -0.6640625, -1.4296875],
+                False,
+                0.1,
+            ),
+            (
+                torch.float16,
+                [
+                    -0.52099609375,
+                    -0.3740234375,
+                    2.166015625,
+                    1.7607421875,
+                    1.05078125,
+                    -0.277587890625,
+                ],
+                True,
+                0.01,
+            ),
+        ],
+        ids=["bf16", "fp16-include_last_offset"],
+    )
+    def test_per_sample_weights_accumulate_in_fp32(self, dtype, psw, include_last_offset, atol):
+        w = torch.arange(1, 11, dtype=dtype).view(5, 2)
+        idx = torch.tensor([3, 1, 1, 1, 4, 0])
+        off = torch.tensor([0, 0, 3, 3, 6, 6] if include_last_offset else [0, 0, 3, 3, 6])
+        psw = torch.tensor(psw, dtype=dtype)
+        args = (False, 0, False)
+        cpu, *_ = torch.ops.aten._embedding_bag(w, idx, off, *args, psw, include_last_offset, -1)
+        neu, *_ = torch.ops.aten._embedding_bag(
+            w.to("neuron"),
+            idx.to("neuron"),
+            off.to("neuron"),
+            *args,
+            psw.to("neuron"),
+            include_last_offset,
+            -1,
+        )
+        torch.testing.assert_close(neu.cpu(), cpu, atol=atol, rtol=0)
+
+    def test_empty_sentinel_ops_python_cpp_in_sync(self):
+        import pathlib
+        import re
+
+        from torch_neuronx.python_ops.shared import EmptySentinelOps
+
+        cpp_src = (
+            pathlib.Path(__file__).parents[2] / "torch_neuronx/csrc/core/dispatch/DispatchUtils.cpp"
+        ).read_text()
+        body = re.search(
+            r"IsEmptySentinelOp[^{]*\{[^}]*kEmptySentinelOps\s*=\s*\{([^}]*)\}",
+            cpp_src,
+            re.DOTALL,
+        )
+        assert body is not None, "could not locate IsEmptySentinelOp allowlist in DispatchUtils.cpp"
+        cpp_names = set(re.findall(r'"([^"]+)"', body.group(1)))
+        assert cpp_names == EmptySentinelOps.OPS, (
+            f"Python and C++ EmptySentinelOps diverged: "
+            f"Python-only={EmptySentinelOps.OPS - cpp_names} "
+            f"C++-only={cpp_names - EmptySentinelOps.OPS}"
+        )

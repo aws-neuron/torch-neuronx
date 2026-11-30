@@ -12,7 +12,7 @@ from torch_neuronx.python_ops.nki_kernels.rng_state import _has_nki_rng
 if _has_nki_rng:
     from torch_neuronx.python_ops.nki_kernels.rng_state import _generate_raw
 
-from ..operation_registry import Preprocessing, register_aten
+from ..operation_registry import Preprocessing, logical_arg_dtype, register_aten
 
 logger = logging.getLogger(__name__)
 
@@ -300,13 +300,15 @@ def _float_cap_value(dtype, to):
     return float(np.nextafter(to_repr, npd(float("-inf"))))
 
 
-# Narrow ints computed on an int32 proxy and cast back (see _factory): uint16/32/64
-# have no NKI dtype-map entry, and int8/int16/uint8 trip codegen assert NCC_IBCG902
-# on the narrow int32->int8/16 convert (Kaena Compiler NCC-9649 / P521512907).
-# int64 is not here — it CPU-falls-back via the int64 dispatch policy instead.
-_INT32_PROXY_DTYPES = {torch.int8, torch.int16, torch.uint8} | {
+# uint16/32/64 have no NKI dtype-map entry, so they are computed on an int32 proxy
+# and cast back (see _factory). int8/int16/uint8 convert from int32 in-graph. int64
+# is not here — it CPU-falls-back via the int64 dispatch policy instead.
+_INT32_PROXY_DTYPES = {
     d for d in (getattr(torch, n, None) for n in ("uint16", "uint32", "uint64")) if d is not None
 }
+
+# The narrow ints the C++ dispatcher widens to int32 before lowering.
+_NARROW_INT_DTYPES = (torch.int8, torch.uint8, torch.int16)
 
 # Torch-MLIR rejects a direct int32->fp16/bf16 convert, so fp16/bf16 route through fp32.
 _FP32_PROXY_DTYPES = (torch.float16, torch.bfloat16)
@@ -323,7 +325,7 @@ def _factory(self, compute_fn, extra_args):
     """Assemble the factory tuple ``(compute_fn, args, kwargs[, post])``.
 
     ``compute_fn(carrier, *extra_args, out=...)``. Ordinary dtypes carry on ``self``
-    in-place; narrow ints carry on a fresh int32 proxy that ``_cast_back`` copies into
+    in-place; uint16/32/64 carry on a fresh int32 proxy that ``_cast_back`` copies into
     ``self``. fp16/bf16 need no proxy — the compute_fn converts int32->fp32->dtype in-graph.
     """
     if self.dtype in _INT32_PROXY_DTYPES:
@@ -455,7 +457,12 @@ def torch_random_(self, from_: int | None = None, to: int | None = None, generat
     if generator is not None:
         raise RuntimeError(_GENERATOR_WARNING)
 
-    dtype = self.dtype  # real destination dtype, before any int32 widening
+    # The C++ dispatcher hands narrow ints over widened to int32, and their
+    # default range ([0, iinfo.max]) must come from the caller's dtype. Other
+    # downcasts (float64 -> float32) keep the dtype they compute in.
+    dtype = logical_arg_dtype(0, self.dtype)
+    if dtype not in _NARROW_INT_DTYPES:
+        dtype = self.dtype
 
     if dtype == torch.bool:
         # Honor explicit bounds: random_(0, 1) can only produce False and

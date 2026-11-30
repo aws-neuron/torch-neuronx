@@ -13,7 +13,6 @@ from nkilib.core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 _FLOAT32_MIN = -3.4028235e38  # used for initialization and masking
 
-{% if static_tile_elimination %}
 # Tile classification constants for static mask optimization
 _TILE_SKIP = 0
 _TILE_PARTIAL = 1
@@ -29,7 +28,6 @@ QK_MASKS_INT8_NPY_PATH = "{{ masks_int8_npy_path|safe }}"
 LAST_COMPUTE_SECTION = {{ last_compute_section|safe }}
 LAST_COMPUTE_SECTION_LEN = {{ section_len }}  # section length that LAST_COMPUTE_SECTION assumes
 MAX_LARGE_TILES_NEEDED = {{ max_large_tiles_needed }}
-{% endif %}
 
 """
 Kernel constraints (based on tested range, values outside range might work in practice)
@@ -71,7 +69,7 @@ def power_of_2(n: int) -> int:
     return p
 
 
-def mask_mod(b_tile, h_tile, q_idx_tile, kv_idx_tile, bufs{% for name in mask_extra_names %}, {{name}}{% endfor %}):
+def mask_mod(b_tile, h_tile, q_idx_tile, kv_idx_tile, bufs):
     {{ render_mask_function(
             b="b_tile",
             h="h_tile",
@@ -80,7 +78,7 @@ def mask_mod(b_tile, h_tile, q_idx_tile, kv_idx_tile, bufs{% for name in mask_ex
             prefix="bufs.mask_tmp",
         ) | indent(width=4)}}
 
-def score_mod(score_tile, b_tile, h_tile, q_idx_tile, kv_idx_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %}):
+def score_mod(score_tile, b_tile, h_tile, q_idx_tile, kv_idx_tile, bufs):
     {{ render_score_function(
             score="score_tile",
             b="b_tile",
@@ -96,9 +94,6 @@ def attention_cte(
     k: nl.ndarray,
     v: nl.ndarray,
     scale: float = 1.0,
-{% for name in all_extra_names %}
-    {{name}}: nl.ndarray = None,
-{% endfor %}
     causal_mask: bool = False,
     k_prior: Optional[nl.ndarray] = None,
     v_prior: Optional[nl.ndarray] = None,
@@ -349,9 +344,6 @@ def attention_cte(
             out_sum_recip=out_sum_recip,
             out_lse=out_softmax_exp_bias,
             cp_offset=cp_offset,
-{% for name in all_extra_names %}
-            {{name}}={{name}},
-{% endfor %}
         )
 
     has_remainder = (bs % num_shard) != 0
@@ -400,9 +392,6 @@ def attention_cte(
                 shard_seqlen_q_start=shard_id * batch_0_grp,
                 shard_seqlen_q_length=batch_length,
                 cp_offset=cp_offset,
-{% for name in all_extra_names %}
-                {{name}}={{name}},
-{% endfor %}
             )
         else:
             # Have core 0 do all the work
@@ -423,9 +412,6 @@ def attention_cte(
                     out_sum_recip=out_sum_recip,
                     out_lse=out_softmax_exp_bias,
                     cp_offset=cp_offset,
-{% for name in all_extra_names %}
-                    {{name}}={{name}},
-{% endfor %}
                 )
 
     if cache_softmax:
@@ -493,9 +479,6 @@ def _attention_cte_impl(
     shard_seqlen_q_start=-1,
     shard_seqlen_q_length=-1,
     cp_offset: Any = None,
-{% for name in all_extra_names %}
-    {{name}}=None,
-{% endfor %}
 ):
     """
     Internal implementation function for attention computation.
@@ -572,7 +555,6 @@ def _attention_cte_impl(
         bufs.lse = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, atp.num_grps), dtype=nl.float32)
 
     # Load precomputed masks via shared_constant (persistent, not re-allocated per section)
-{% if static_tile_elimination %}
     if NUM_UNIQUE_MASKS > 0:
         if ac.scale == 1.0:
             masks_int8_hbm = nl.shared_constant(QK_MASKS_INT8_NPY_PATH)
@@ -584,7 +566,6 @@ def _attention_cte_impl(
             bufs.precomputed_masks_sb = allocator.alloc_sbuf_tensor(
                 shape=(atp.sb_p, NUM_UNIQUE_MASKS * _K_TILE_SZ), dtype=nl.float32)
             nisa.dma_copy(dst=bufs.precomputed_masks_sb, src=masks_hbm)
-{% endif %}
 
     # Mark allocator checkpoint for section-level reset
     sbuf_addr_outer = allocator.get_current_address()
@@ -640,7 +621,7 @@ def _attention_cte_impl(
         if shard_seqlen_q_length <= 1:
             # no pipelining when there's only 1 group
             _load_q_impl(shard_seqlen_q_start, ac, atp, sp, bufs, q, batch_id, sbuf_addr)
-            _qk_and_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+            _qk_and_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs)
             _update_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs, sink)
             _exp_impl(shard_seqlen_q_start, ac, atp, sp, bufs, sink)
             _pv_impl(shard_seqlen_q_start, ac, atp, sp, bufs)
@@ -650,24 +631,18 @@ def _attention_cte_impl(
             # Do software pipelining. We have a group loop and some initial/final calls
             # outside the loop.
             _load_q_impl(shard_seqlen_q_start, ac, atp, sp, bufs, q, batch_id, sbuf_addr)
-            _qk_and_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+            _qk_and_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs)
             _update_max_impl(shard_seqlen_q_start, ac, atp, sp, bufs, sink)
             _exp_impl(shard_seqlen_q_start, ac, atp, sp, bufs, sink)
 
             _load_q_impl(shard_seqlen_q_start + 1, ac, atp, sp, bufs, q, batch_id, sbuf_addr)
-            _qk_and_max_impl(shard_seqlen_q_start + 1, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+            _qk_and_max_impl(shard_seqlen_q_start + 1, ac, atp, sp, bufs)
             _update_max_impl(shard_seqlen_q_start + 1, ac, atp, sp, bufs, sink)
             shard_seqlen_q_end = shard_seqlen_q_start + shard_seqlen_q_length
 
             for grp_i in range(shard_seqlen_q_start, shard_seqlen_q_end - 2):  # for each block of seq_q
-                {% if static_tile_elimination %}
                 for _d_tile in range(atp.num_v_d_tiles if ac.tp_out else atp.num_v_d_tiles_free_dim):
                     nisa.memset(bufs.mm2_sb[grp_i][_d_tile][...], value=0.0)  # tile elimination may skip first large tile
-{% else %}
-                if ac.use_swa and atp.is_causal:
-                    for _d_tile in range(atp.num_v_d_tiles if ac.tp_out else atp.num_v_d_tiles_free_dim):
-                        nisa.memset(bufs.mm2_sb[grp_i][_d_tile][...], value=0.0)  # when use_swa, mm_i == 0 is not the initial tile
-{% endif %}
 
                 # We try to perform software pipelining where the following operations are overlapped:
                 # grp_i   :  PV, write_back
@@ -675,7 +650,7 @@ def _attention_cte_impl(
                 # grp_i+2 :  Load Q, QK+Max
                 _load_q_impl(grp_i + 2, ac, atp, sp, bufs, q, batch_id, sbuf_addr)
                 _exp_impl(grp_i + 1, ac, atp, sp, bufs, sink)
-                _fused_qkmax_and_pv_impl(grp_i, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+                _fused_qkmax_and_pv_impl(grp_i, ac, atp, sp, bufs)
                 _write_back_impl(grp_i, ac, atp, sp, bufs, o, batch_id)
                 _update_max_impl(grp_i + 2, ac, atp, sp, bufs, sink)
 
@@ -778,10 +753,8 @@ class AttnInternalBuffers(nl.NKIObject):
     q_iota_sb = None
     k_iota_sb = None
     mask_sb = None
-{% if static_tile_elimination %}
     precomputed_masks_sb = None  # precomputed masks loaded via shared_constant
     precomputed_masks_int8_sb = None  # int8 (0/1) masks for select_reduce path
-{% endif %}
     #-----------------------------------------------------------------------------------------------------
     # Intermediate Buffers Code Insertion Start
     #-----------------------------------------------------------------------------------------------------
@@ -965,13 +938,11 @@ def _compute_tile_parameters(
         atp.section_len = min(total_seqlen_k, scaled_section_len)
     else:
         atp.section_len = total_seqlen_k
-{% if static_tile_elimination %}
     kernel_assert(
         atp.section_len == LAST_COMPUTE_SECTION_LEN,
         f"section_len={atp.section_len} differs from {LAST_COMPUTE_SECTION_LEN=}. "
         "Update _get_fwd_section_len in flex_attention_nki_lowering.py.",
     )
-{% endif %}
 
     kernel_assert(atp.section_len > 0, f"section_len must be positive, got {atp.section_len}")
     atp.num_sections = math.ceil(total_seqlen_k / atp.section_len)
@@ -1895,9 +1866,6 @@ def _qk_and_max_impl(
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-{% for name in all_extra_names %}
-    {{name}}=None,
-{% endfor %}
 ):
     """Compute QK^T matmul (MM1) and find row-wise maximum for this Q group.
     Also apply masking if relevant.
@@ -1905,7 +1873,7 @@ def _qk_and_max_impl(
     nisa.memset(bufs.mm1_partial_max[grp_i], value=_FLOAT32_MIN)
 
     for large_tile_idx in range(atp.num_large_tiles_per_section):
-        _qk_and_max_large_tile_impl(grp_i, large_tile_idx, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+        _qk_and_max_large_tile_impl(grp_i, large_tile_idx, ac, atp, sp, bufs)
 
 
 def _update_max_impl(
@@ -1995,7 +1963,6 @@ def _exp_impl(
 
             q_start_pos = grp_i * _Q_GRP_SZ
 
-{% if static_tile_elimination %}
             # Classify tile for exp skip (use global index for multi-section correctness)
             k_tile_idx_in_section = large_tile_idx * atp.num_exp_insts_per_large_tile + exp_tile_idx
             k_tile_idx_global_exp = atp.num_k_tiles_per_section * sp.section_idx + k_tile_idx_in_section
@@ -2065,71 +2032,6 @@ def _exp_impl(
                             offset=exp_tile_idx * atp.mm2_grp_sz + num_f_outer * atp.sb_p,
                         ),
                     )
-{% else %}
-            # Step 1: Compute exponential
-            nisa.activation_reduce(
-                bufs.exp_sb[grp_i][large_tile_idx][:num_p, nl.ds(exp_tile_idx * atp.exp_inst_elems, num_f)],
-                op=nl.exp,
-                data=bufs.mm1_masked[grp_i][large_tile_idx][
-                    :num_p, nl.ds(exp_tile_idx * atp.exp_inst_elems, num_f)
-                ],
-                reduce_op=nl.add,
-                reduce_res=bufs.exp_partial_sum[grp_i][
-                    :num_p,
-                    large_tile_idx * atp.num_exp_insts_per_large_tile + exp_tile_idx,
-                ],
-                bias=bufs.mm1_running_max[:num_p, grp_i],
-            )
-
-            # Step 2: Perform DMA transpose
-            num_f_outer = num_f // atp.sb_p
-            num_f_inner = num_f % atp.sb_p
-
-            # Case 1: handle 0:128x
-            if num_f_outer >= 1:
-                nisa.dma_transpose(
-                    dst=bufs.exp_tp_sb[grp_i][large_tile_idx][exp_tile_idx].ap(
-                        [
-                            [atp.mm2_grp_sz, atp.sb_p],
-                            [1, 1],
-                            [atp.sb_p, num_f_outer],
-                            [1, num_p],
-                        ]
-                    ),
-                    src=bufs.exp_sb[grp_i][large_tile_idx].ap(
-                        [
-                            [_LARGE_TILE_SZ, num_p],
-                            [1, 1],
-                            [atp.sb_p, num_f_outer],
-                            [1, atp.sb_p],
-                        ],
-                        offset=exp_tile_idx * atp.mm2_grp_sz,
-                    ),
-                )
-
-            # Case 2: handle num_f - 128x
-            if num_f_inner > 0:
-                nisa.dma_transpose(
-                    dst=bufs.exp_tp_sb[grp_i][large_tile_idx][exp_tile_idx].ap(
-                        [
-                            [atp.mm2_grp_sz, num_f_inner],
-                            [1, 1],
-                            [atp.sb_p, 1],
-                            [1, num_p],
-                        ],
-                        offset=num_f_outer * atp.sb_p,
-                    ),
-                    src=bufs.exp_sb[grp_i][large_tile_idx].ap(
-                        [
-                            [_LARGE_TILE_SZ, num_p],
-                            [1, 1],
-                            [atp.sb_p, 1],
-                            [1, num_f_inner],
-                        ],
-                        offset=exp_tile_idx * atp.mm2_grp_sz + num_f_outer * atp.sb_p,
-                    ),
-                )
-{% endif %}
 
     # If there is sink, subtract max from it, then take its exp, then append it to sums
     if (sink is not None) and (sp.section_idx == 0):
@@ -2163,9 +2065,6 @@ def _fused_qkmax_and_pv_impl(
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-{% for name in all_extra_names %}
-    {{name}}=None,
-{% endfor %}
 ):
     """Fused implementation computing QK+max for group i+2 while computing PV for group i (software pipelining)."""
     qkmax_grp = grp_i + 2
@@ -2174,7 +2073,7 @@ def _fused_qkmax_and_pv_impl(
 
     for large_tile_idx in range(atp.num_large_tiles_per_section):
         _pv_large_tile_impl(grp_i, large_tile_idx, ac, atp, sp, bufs)
-        _qk_and_max_large_tile_impl(qkmax_grp, large_tile_idx, ac, atp, sp, bufs{% for name in all_extra_names %}, {{name}}={{name}}{% endfor %})
+        _qk_and_max_large_tile_impl(qkmax_grp, large_tile_idx, ac, atp, sp, bufs)
 
 
 def _write_back_impl(
@@ -2187,7 +2086,6 @@ def _write_back_impl(
     batch_id,
 ):
     """Finalize output using flash attention: accumulate across sections, apply softmax normalization, write to HBM."""
-{% if static_tile_elimination %}
     # Skip groups where all tiles are SKIP (last_compute_section == -1)
     if LAST_COMPUTE_SECTION[grp_i] < 0:
         if sp.section_idx == 0:
@@ -2211,7 +2109,6 @@ def _write_back_impl(
     if sp.section_idx > LAST_COMPUTE_SECTION[grp_i]:
         return
     is_last_section_with_compute = (sp.section_idx == LAST_COMPUTE_SECTION[grp_i])
-{% endif %}
     # Step 1: Compute/update exp-sum and its reciprocal
     q_seqlen_offset = grp_i * atp.sb_p
     nisa.tensor_reduce(bufs.exp_section_sum[grp_i][...], nl.add, bufs.exp_partial_sum[grp_i], axis=1)
@@ -2231,11 +2128,7 @@ def _write_back_impl(
                 op1=nl.add,
                 operand1=bufs.exp_section_sum[grp_i],
             )
-{% if static_tile_elimination %}
         if (sp.section_idx == atp.num_sections - 1) or is_last_section_with_compute:
-{% else %}
-        if (sp.section_idx == atp.num_sections - 1):
-{% endif %}
             nisa.reciprocal(
                 bufs.exp_sum_reciprocal[:, grp_i],
                 bufs.exp_running_sum[:, grp_i],
@@ -2266,11 +2159,7 @@ def _write_back_impl(
         d_offset = d_tile * d_tile_size
         if atp.num_sections != 1:
             if sp.section_idx == 0:
-{% if static_tile_elimination %}
                 if is_last_section_with_compute:
-{% else %}
-                if sp.section_idx == atp.num_sections - 1:
-{% endif %}
                     _scale_reciprocal_write_back_impl(
                         bufs.mm2_sb[grp_i][d_tile], grp_i, d, d_offset, ac, atp, bufs, o, batch_id, num_p, num_f
                     )
@@ -2325,11 +2214,7 @@ def _write_back_impl(
                         op1=nl.add,
                         operand1=bufs.mm2_sb[grp_i][d_tile][:num_p, :d],
                     )
-{% if static_tile_elimination %}
                 if sp.section_idx == atp.num_sections - 1 or is_last_section_with_compute:
-{% else %}
-                if sp.section_idx == atp.num_sections - 1:
-{% endif %}
                     _scale_reciprocal_write_back_impl(
                         bufs.mm2_accum_flash_attn[grp_i][d_tile], grp_i, d, d_offset, ac, atp, bufs, o, batch_id, num_p, num_f
                     )
@@ -2427,9 +2312,6 @@ def _qk_and_max_large_tile_impl(
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-{% for name in all_extra_names %}
-    {{name}}=None,
-{% endfor %}
 ):
     """Compute QK^T matmul (MM1) and find row-wise maximum for this Q group and large (2048) K tile.
     Also apply masking if relevant.
@@ -2469,7 +2351,6 @@ def _qk_and_max_large_tile_impl(
             num_q_free = min(ac.seqlen_q - q_seqlen_offset, _Q_GRP_SZ)
             num_p = min(ac.seqlen_q - q_seqlen_offset, _Q_GRP_SZ)
 
-{% if static_tile_elimination %}
             # Classify tile at trace time using pre-computed mask_mod analysis (global index)
             k_tile_idx_global = atp.num_k_tiles_per_section * sp.section_idx + k_tile_idx_in_section
             tile_type = QK_TILE_TYPES[qkmax_grp][k_tile_idx_global]
@@ -2502,9 +2383,9 @@ def _qk_and_max_large_tile_impl(
                             op0=nl.multiply,
                             operand0=ac.scale,
                         )
-                        modified_score = score_mod(mm1_copy_sb_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
+                        modified_score = score_mod(mm1_copy_sb_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs)
                     else:
-                        modified_score = score_mod(mm1_psum_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
+                        modified_score = score_mod(mm1_psum_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs)
 
                     nisa.tensor_copy(
                         mm1_copy_sb_tile[:num_p, :num_f],
@@ -2561,9 +2442,9 @@ def _qk_and_max_large_tile_impl(
                             op0=nl.multiply,
                             operand0=ac.scale,
                         )
-                        modified_score = score_mod(mm1_copy_sb_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
+                        modified_score = score_mod(mm1_copy_sb_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs)
                     else:
-                        modified_score = score_mod(mm1_psum_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
+                        modified_score = score_mod(mm1_psum_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs)
 
                     nisa.tensor_scalar_reduce(
                         mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
@@ -2573,86 +2454,6 @@ def _qk_and_max_large_tile_impl(
                         reduce_op=nl.maximum,
                         reduce_res=mm1_partial_max_tile[:num_p, k_tile_idx_in_section],
                     )
-{% endif %}
-{% else %}
-            # Step 1: MM1 matmul (accumulate across d_tiles)
-            for d_tile in range(atp.num_d_tiles):
-                d_chunk = min(atp.d_tile_size_par_dim, ac.d - d_tile * atp.d_tile_size_par_dim)
-                nisa.nc_matmul(
-                    mm1_psum_tile[:num_q_free, :num_f],
-                    bufs.q_sb[qkmax_grp // atp.num_q_grps_per_load][d_tile][
-                        :d_chunk,
-                        nl.ds((qkmax_grp % atp.num_q_grps_per_load) * _Q_GRP_SZ, num_q_free),
-                    ],
-                    bufs.k_sb[k_tile_idx_in_section][d_tile][:d_chunk, :num_f],
-                )
-            #-----------------------------------------------------------------------------------------------------
-            # Generated score_mod
-            #-----------------------------------------------------------------------------------------------------
-            nisa.tensor_scalar(q_indices_sb_tile, bufs.q_iota_sb, nl.add, qkmax_grp * atp.sb_p)
-            nisa.tensor_scalar(k_indices_sb_tile, bufs.k_iota_sb, nl.add, k_start_pos)
-{% if is_identity_score_mod %}
-            # Identity score_mod: apply scale directly into mm1_copy_sb_tile without
-            # routing through score_mod, preserving clarity and avoiding unnecessary aliasing.
-            if ac.scale != 1.0:
-                nisa.tensor_scalar(
-                    mm1_copy_sb_tile[:num_q_free, :num_f],
-                    mm1_psum_tile[:num_q_free, :num_f],
-                    op0=nl.multiply,
-                    operand0=ac.scale,
-                )
-            else:
-                nisa.tensor_copy(
-                    mm1_copy_sb_tile[:num_p, :num_f],
-                    mm1_psum_tile[:num_p, :num_f],
-                )
-{% else %}
-            if ac.scale != 1.0:
-                # Pre-scale qk before score_mod: PyTorch's contract is
-                # softmax(scale*qk + bias).
-                nisa.tensor_scalar(
-                    mm1_copy_sb_tile[:num_q_free, :num_f],
-                    mm1_psum_tile[:num_q_free, :num_f],
-                    op0=nl.multiply,
-                    operand0=ac.scale,
-                )
-                modified_score = score_mod(mm1_copy_sb_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
-            else:
-                modified_score = score_mod(mm1_psum_tile[:num_q_free, :num_f], sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in score_extra_names %}, {{name}}{% endfor %})
-
-            # Step 2: Masking
-            nisa.tensor_copy(
-                mm1_copy_sb_tile[:num_p, :num_f],
-                modified_score[:num_p, :num_f],
-            )
-{% endif %}
-            #-----------------------------------------------------------------------------------------------------
-            # Generated mask_mod
-            #-----------------------------------------------------------------------------------------------------
-            # Pre-load each capture buffer as a (1, S) SBUF row so it broadcasts
-            # to (128, S) inside the mask_mod (nl.broadcast_to requires P=1).
-            # A 1-D (S,) capture (e.g. document_id) is reshaped to (1, S); a 2-D
-            # (B, S) capture is sliced to the current batch row.
-{% for name in mask_extra_names %}
-            _{{name}}_row = nl.load({{name}}.reshape((1, {{name}}.size)) if len({{name}}.shape) == 1 else {{name}}[nl.ds(sp.batch_id % {{name}}.shape[0], 1), :])
-{% endfor %}
-            mask_tile = mask_mod(sp.batch_id // {{nheads_q}}, sp.batch_id % {{nheads_q}}, q_indices_sb_tile, k_indices_sb_tile, bufs{% for name in mask_extra_names %}, _{{name}}_row{% endfor %})
-            nisa.tensor_copy(bufs.mask_sb, mask_tile)
-
-            nisa.tensor_tensor(mm1_affine_select_output_tile[:num_p, :num_f], mm1_copy_sb_tile[:num_p, :num_f], bufs.mask_sb[:num_p, :num_f], nl.multiply)
-            nisa.tensor_scalar(
-                bufs.mask_sb[:num_p, :num_f], bufs.mask_sb[:num_p, :num_f], op0=nl.subtract, operand0=1, reverse0=True, op1=nl.multiply, operand1=_FLOAT32_MIN
-            )
-            nisa.tensor_tensor(mm1_affine_select_output_tile[:num_p, :num_f], mm1_affine_select_output_tile[:num_p, :num_f], bufs.mask_sb[:num_p, :num_f], nl.add)
-
-            nisa.tensor_scalar_reduce(
-                mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
-                data=mm1_affine_select_output_tile[:num_p, :num_f],
-                op0=nl.multiply,
-                operand0=1.0,
-                reduce_op=nl.maximum,
-                reduce_res=mm1_partial_max_tile[:num_p, k_tile_idx_in_section],
-            )
 {% endif %}
 
 
@@ -2701,7 +2502,6 @@ def _pv_large_tile_impl(
                 num_f = min(ac.seqlen_q - q_seqlen_offset, _Q_GRP_SZ)
 
                 if v_tile_idx < atp.num_v_tiles_per_section and num_p > 0 and num_f > 0:
-{% if static_tile_elimination %}
                     pv_tile_type = PV_TILE_TYPES[pv_grp][atp.num_v_tiles_per_section * sp.section_idx + v_tile_idx]
                     if pv_tile_type != _TILE_SKIP:
                         mm2_psum_set = True
@@ -2717,21 +2517,6 @@ def _pv_large_tile_impl(
                                 exp_tp_sb_tile[:num_p, nl.ds(mm2_i * _V_TILE_SZ, num_f)],
                                 bufs.v_sb[v_tile_idx][d_tile][:num_p, : atp.v_d_tile_size_free_dim],
                             )
-{% else %}
-                    mm2_psum_set = True
-                    if ac.tp_out:
-                        nisa.nc_matmul(
-                            mm2_psum_tile[d_tile][: atp.v_d_tile_size_par_dim, :num_f],
-                            bufs.v_sb[v_tile_idx][d_tile][:num_p, : atp.v_d_tile_size_par_dim],
-                            exp_tp_sb_tile[:num_p, nl.ds(mm2_i * _V_TILE_SZ, num_f)],
-                        )
-                    else:
-                        nisa.nc_matmul(
-                            mm2_psum_tile[d_tile][:num_f, : atp.v_d_tile_size_free_dim],
-                            exp_tp_sb_tile[:num_p, nl.ds(mm2_i * _V_TILE_SZ, num_f)],
-                            bufs.v_sb[v_tile_idx][d_tile][:num_p, : atp.v_d_tile_size_free_dim],
-                        )
-{% endif %}
 
         # Step 2: Copy PSUM to SBUF for this d-tile
         if mm2_psum_set:

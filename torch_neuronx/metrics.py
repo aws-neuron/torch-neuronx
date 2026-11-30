@@ -47,7 +47,10 @@ def is_enabled() -> bool:
 
 
 def set_enabled(enabled: bool) -> None:
-    """Enable or disable process-wide metrics collection at runtime.
+    """Enable or disable framework metrics and concat collection.
+
+    Use set_concatenation_metrics_enabled afterward to override concat collection.
+    Profiling remains a separate switch.
 
     Args:
         enabled (bool): Whether to collect metrics.
@@ -56,6 +59,7 @@ def set_enabled(enabled: bool) -> None:
         Disabled metric-recording calls are no-ops with minimal overhead.
     """
     _C._neuron_set_metrics_enabled(enabled)
+    _C._set_concatenation_metrics_enabled(enabled)
 
 
 # =============================================================================
@@ -64,7 +68,7 @@ def set_enabled(enabled: bool) -> None:
 
 
 def get_counter_names() -> list[str]:
-    """Return counter names registered in the process-wide metrics arena.
+    """Return framework and concat counter names.
 
     Returns:
         list[str]: Registered counter names, including counters cleared to zero.
@@ -140,8 +144,9 @@ def report_filtered(
 
 
 def clear_counters() -> None:
-    """Clear all counter values from the process-wide metrics arena."""
+    """Clear framework counters, concat counters, and the completed-group size histogram."""
     _C._neuron_clear_counters()
+    _C._clear_concatenation_counters()
 
 
 def clear_metrics() -> None:
@@ -150,22 +155,66 @@ def clear_metrics() -> None:
 
 
 def clear_all() -> None:
-    """Clear all counters and sampled metrics from the process-wide arena."""
-    _C._neuron_clear_counters()
-    _C._neuron_clear_metrics()
+    """Clear counters, sampled metrics, and group records. Synchronize first."""
+    clear_counters()
+    clear_metrics()
+    _C._clear_concatenation_diagnostics()
 
 
-def set_concatenation_profiling_enabled(enabled: bool) -> None:
-    """Enable or disable detailed per-type concatenation profiling.
+def set_concatenation_metrics_enabled(
+    enabled: bool, *, max_records: int = _C._CONCAT_RECORD_LIMIT
+) -> None:
+    """Enable or disable concat collection. Synchronize before a change.
 
-    Args:
-        enabled (bool): Whether to record per-invocation concatenation details.
-
-    Note:
-        This debug feature records merge times and group sizes in unbounded vectors. Use it
-        only for analysis. ``TORCH_NEURONX_CONCATENATION_PROFILING=1`` also enables it.
+    Collect numeric counters, a completed-group size histogram, and bounded records.
+    Records describe groups, fallback visits, and cached group definitions.
+    Defaults to TORCH_NEURONX_METRICS_ENABLED. Override with
+    TORCH_NEURONX_CONCATENATION_METRICS_ENABLED=0 or 1, or this function.
+    This switch does not enable framework metrics or timing collection.
     """
-    _C._set_concatenation_profiling_enabled(enabled)
+    _C._set_concatenation_metrics_enabled(enabled, max_records)
+
+
+def get_concatenation_metrics() -> dict[str, Any]:
+    """Return the enable flag, counters, completed-group size histogram, and dropped definitions.
+
+    Histogram bins 1 through 64 contain exact sizes. The >64 bin contains larger groups.
+    Synchronize first for a consistent completed-work snapshot.
+    """
+    return _C._get_concatenation_metrics()
+
+
+def get_concatenation_group_metrics() -> dict[str, Any]:
+    """Return group records, buffer fallback records, and the dropped record count.
+
+    Synchronize first to observe completed work. This function does not synchronize.
+    Each group ID identifies one instance. The operation count includes repeated operations.
+    Buffer fallback records describe visits, which can include the same operations again.
+    Reason codes become strings during this call. Existing diagnostics provide operation names.
+    """
+    return _C._get_concatenation_group_metrics()
+
+
+def set_concatenation_profiling_enabled(
+    enabled: bool,
+    *,
+    max_samples: int = _C._CONCAT_SAMPLE_LIMIT,
+    max_types: int = _C._CONCAT_PROFILE_TYPE_LIMIT,
+) -> None:
+    """Set bounded concat timing collection. Synchronize before a change.
+
+    This switch is independent of concat collection and framework metrics.
+    Per-type histories retain the most recent max_samples entries for at most max_types types.
+    Global timing and size histories retain at most 1024 entries each.
+    Sample limit changes retain the newest samples. A smaller type limit keeps names
+    in lexical order and adds removed invocations to dropped_types.
+    """
+    _C._set_concatenation_profiling_enabled(enabled, max_samples, max_types)
+
+
+def get_concatenation_profiling_status() -> dict[str, int]:
+    """Return profile limits, the retained type count, and the dropped type-event count."""
+    return _C._get_concatenation_profiling_status()
 
 
 # =============================================================================
@@ -184,9 +233,9 @@ def get_metrics_dict(prefix: str | None = None) -> dict[str, Any]:
             ``total_samples``, and ``formatted`` fields.
     """
     result = {}
-    for name in get_counter_names():
+    for name in _C._neuron_counter_names():
         if prefix is None or prefix in name:
-            result[name] = get_counter_value(name)
+            result[name] = _C._neuron_counter_value(name)
     for name in get_metric_names():
         if prefix is None or prefix in name:
             data = get_metric_data(name)

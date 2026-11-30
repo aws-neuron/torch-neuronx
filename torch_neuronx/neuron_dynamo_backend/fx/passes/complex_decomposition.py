@@ -9,6 +9,7 @@ Requires PyTorch >= 2.13 for ``decompose_complex_in_graph``.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import nullcontext
 from copy import copy
 from typing import Any
@@ -30,8 +31,17 @@ if _COMPLEX_DECOMP_AVAILABLE:
         decompose_complex_in_graph,
     )
     from torch._subclasses.complex_tensor import WrapComplexMode
+    from torch._subclasses.complex_tensor._ops.common import COMPLEX_TO_REAL
 else:
     decompose_complex_in_graph = None
+
+_COMPLEX_FACTORIES = {
+    torch.ops.aten.ones.default,
+    torch.ops.aten.zeros.default,
+    torch.ops.aten.empty.memory_format,
+    torch.ops.aten.full.default,
+    torch.ops.aten.scalar_tensor.default,
+}
 
 
 def _prepare_graph_for_lowering(gm: fx.GraphModule) -> None:
@@ -57,6 +67,44 @@ def _restore_hierarchy_metadata(original: fx.GraphModule, decomposed: fx.GraphMo
                     node.meta[field] = copy(original_node.meta[field])
 
 
+def _split_complex_factories(gm: fx.GraphModule) -> None:
+    """Build each complex factory op from a real part and an imaginary part.
+
+    ``ComplexTensor`` has no rule for a factory op with a complex dtype, such as
+    ``aten.ones``. The retrace keeps the op, and the lowering then fails. Replace
+    the op with ``aten.complex`` of two real factory ops, which the retrace splits.
+    """
+    aten = torch.ops.aten
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or node.target not in _COMPLEX_FACTORIES:
+            continue
+        real_dtype = COMPLEX_TO_REAL.get(node.kwargs.get("dtype"))
+        if real_dtype is None:
+            continue
+        kwargs = {**node.kwargs, "dtype": real_dtype}
+        if node.target in (aten.full.default, aten.scalar_tensor.default):
+            *lead, value = node.args[:2] if node.target is aten.full.default else node.args[:1]
+            if not isinstance(value, int | float | complex | bool):
+                continue
+            parts = [(*lead, complex(value).real), (*lead, complex(value).imag)]
+            targets = [node.target, node.target]
+        else:
+            parts = [node.args, node.args]
+            real_target = node.target
+            imag_target = aten.zeros.default if node.target is aten.ones.default else node.target
+            targets = [real_target, imag_target]
+        with gm.graph.inserting_before(node):
+            real, imag = (
+                gm.graph.call_function(target, args, kwargs)
+                for target, args in zip(targets, parts, strict=True)
+            )
+            replacement = gm.graph.call_function(aten.complex.default, (real, imag))
+        replacement.meta = copy(node.meta)
+        node.replace_all_uses_with(replacement)
+        gm.graph.erase_node(node)
+    gm.recompile()
+
+
 def _decompose_complex(
     gm: fx.GraphModule,
     flat_args: list[Any],
@@ -73,6 +121,7 @@ def _decompose_complex(
             get_decomposition_table,
         )
 
+        _split_complex_factories(gm)
         # Factory ops need the input fake mode to avoid real tensors during retracing.
         fake_mode = detect_fake_mode(flat_args)
         with fake_mode if fake_mode is not None else nullcontext():
@@ -167,6 +216,52 @@ def _register_complex_new_full() -> None:
     logger.info("Registered ComplexTensor new_full rule.")
 
 
+def _fill_complex_decompositions() -> None:
+    """Fill the decomposition table that ComplexTensor uses for an op with no rule.
+
+    ``lookup_complex`` falls back to ``DECOMPOSITIONS``, but PyTorch builds that table with
+    ``get_decompositions(list(torch.ops.aten))``. ``list(torch.ops.aten)`` gives op names,
+    not ops, so the table is empty, and each op without a rule aborts the retrace. Use the
+    core ATen decompositions: they produce ATen ops, which have rules. The full table also
+    produces prims ops (``prims.neg``, ``prims.var``), which have no rules. ``ldexp`` is not
+    a core decomposition, so add it from the full table.
+    """
+    from torch._decomp import core_aten_decompositions, get_decompositions
+    from torch._subclasses.complex_tensor._ops import common as ct_common
+
+    if ct_common.DECOMPOSITIONS:
+        return
+    ct_common.DECOMPOSITIONS.update(core_aten_decompositions())
+    ct_common.DECOMPOSITIONS.update(get_decompositions([torch.ops.aten.ldexp]))
+    logger.info("Filled the ComplexTensor decomposition table.")
+
+
+def _register_complex_math_rules() -> None:
+    """Add ComplexTensor rules for core ATen math ops that have no decomposition.
+
+    Each rule uses ops that have rules: exp, log, mul, div, add, neg, reciprocal, var, mean.
+    """
+    from torch._subclasses.complex_tensor._ops import common as ct_common
+
+    aten = torch.ops.aten
+
+    def _var_mean(x, dim=None, *, correction=None, keepdim=False):
+        var = aten.var.correction(x, dim, correction=correction, keepdim=keepdim)
+        return var, aten.mean.dim(x, dim, keepdim)
+
+    rules = {
+        aten.sigmoid: lambda x: aten.reciprocal(aten.add(aten.exp(aten.neg(x)), 1)),
+        aten.log2: lambda x: aten.div(aten.log(x), math.log(2)),
+        aten.log10: lambda x: aten.div(aten.log(x), math.log(10)),
+        aten.exp2: lambda x: aten.exp(aten.mul(x, math.log(2))),
+        aten.var_mean: _var_mean,
+    }
+    for op, impl in rules.items():
+        if op not in ct_common.COMPLEX_OPS_TABLE:
+            ct_common.register_complex(op, impl)
+    logger.info("Registered ComplexTensor math rules.")
+
+
 def apply_complex_decomposition_patches() -> None:
     """Register missing ComplexTensor rules for the retrace on Neuron.
 
@@ -177,6 +272,8 @@ def apply_complex_decomposition_patches() -> None:
         return
     try:
         _register_complex_new_full()
+        _fill_complex_decompositions()
+        _register_complex_math_rules()
         WrapComplexMode.supports_higher_order_operators = True
     except Exception:
         logger.exception("Failed to register the ComplexTensor rules.")

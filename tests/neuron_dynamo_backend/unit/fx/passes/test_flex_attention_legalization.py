@@ -834,6 +834,56 @@ class TestCombinedScoreMaskMod:
 
         torch.testing.assert_close(legalized_output, reference_output, rtol=1e-4, atol=1e-5)
 
+    @pytest.mark.parametrize("mask_kind", ["constant_index", "inplace"])
+    def test_mutating_mask_mod_is_functionalized(self, mask_kind):
+        """Legalize a mask_mod whose subgraph has an in-place op.
+
+        FlexAttention does not functionalize the mask_mod. A constant index into a captured
+        buffer, as the context-parallel load balancer does, gives lift_fresh_copy and detach_.
+        """
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        B, H, L, E = 1, 2, 8, 16
+        query, key, value = (torch.randn(B, H, L, E) for _ in range(3))
+        rearrange_indices = torch.randperm(L).unsqueeze(0)
+
+        def rearranged_causal(b, h, q_idx, kv_idx):
+            return rearrange_indices[0][q_idx] >= rearrange_indices[0][kv_idx]
+
+        def shifted_causal(b, h, q_idx, kv_idx):
+            shifted = q_idx.clone()
+            shifted.add_(1)
+            return shifted > kv_idx
+
+        mask_mod = rearranged_causal if mask_kind == "constant_index" else shifted_causal
+        block_mask = create_block_mask(mask_mod, B, H, L, L, device="cpu")
+        with torch.no_grad():
+            reference_output = flex_attention(query, key, value, block_mask=block_mask)
+
+        class Model(torch.nn.Module):
+            def forward(self, q, k, v):
+                return flex_attention(q, k, v, block_mask=block_mask)
+
+        captured_gm_holder = []
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            aot_model = aot_module(Model(), fw_compiler=create_capture_compiler(captured_gm_holder))
+            with torch.no_grad():
+                aot_model(query, key, value)
+        captured_gm = legalize_flex_attention_pass(captured_gm_holder[0])
+
+        targets = [n.target for n in captured_gm.graph.nodes]
+        assert torch.ops.higher_order.flex_attention not in targets
+        mutable = [
+            t for t in targets if isinstance(t, torch._ops.OpOverload) and t._schema.is_mutable
+        ]
+        assert not mutable, mutable
+        with torch.no_grad():
+            legalized_output = captured_gm(query, key, value)
+        if isinstance(legalized_output, tuple):
+            legalized_output = legalized_output[0]
+        torch.testing.assert_close(legalized_output, reference_output, rtol=1e-4, atol=1e-5)
+
     @pytest.mark.parametrize(
         "B,H,L,S,E",
         [

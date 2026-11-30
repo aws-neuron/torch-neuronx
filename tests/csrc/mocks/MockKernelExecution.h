@@ -42,12 +42,22 @@ class MockCompilableKernelExecution
     ON_CALL(*this, CompileToNeff())
         .WillByDefault(::testing::Return(std::vector<uint8_t>{0x01, 0x02, 0x03}));
     ON_CALL(*this, ValidateImpl()).WillByDefault(::testing::Return(true));
+    ON_CALL(*this, ScheduleLoadedModel(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+        .WillByDefault(::testing::Invoke(
+            [this](const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* nrt_status,
+                   nrt::SequenceId* sequence_id, c10::StreamId stream_id) {
+              return Schedule(nrt_status, sequence_id, stream_id);
+            }));
   }
 
   MOCK_METHOD(KernelTypeEnum, GetKernelType, (), (const, override));
   MOCK_METHOD(std::vector<uint8_t>, CompileToNeff, (), (const, override));
   MOCK_METHOD(bool, ValidateImpl, (), (const, override));
   MOCK_METHOD(bool, Schedule, (NRT_STATUS*, nrt::SequenceId*, c10::StreamId), (const, override));
+  MOCK_METHOD(bool, ScheduleLoadedModel,
+              (const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS*, nrt::SequenceId*,
+               c10::StreamId),
+              (const, override));
 };
 
 // GMock-based mock for XLACompilableKernelExecution (for concatenation tests)
@@ -153,6 +163,7 @@ class MockAllocDirectKernelExecution : public AllocDirectKernelExecution {
                                    device_id) {}
 
   MOCK_METHOD(bool, Schedule, (NRT_STATUS*, nrt::SequenceId*, c10::StreamId), (const, override));
+  MOCK_METHOD(bool, PredictAllocFailure, (), (const, override));
 };
 
 }  // namespace at::neuron::testing

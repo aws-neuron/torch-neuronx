@@ -311,6 +311,8 @@ BLOCKLIST: list[SkipGroup] = [
             "test_ci_sanity_check_fail.py",  # CI infrastructure
             "test_import_stats.py",  # CI infrastructure
             "test_determination.py",  # CI test determination
+            "test_cpython_diff_sync.py",  # [PT2.15] CI tooling: imports tools/ scripts
+            "test_reuse_old_whl.py",  # [PT2.15] CI tooling: imports .github/ scripts
             "test_pruning_op.py",  # hypothesis-based, no device
             "python_native",  # DSL native ops registry, CPU-only
             "run_test.py",  # test runner script, not a test file
@@ -406,8 +408,6 @@ BLOCKLIST: list[SkipGroup] = [
             "test_legacy_vmap.py",
             # Sparse tensors not supported on Neuron
             "test_sparse.py",
-            # Variable-length attention
-            "test_varlen_attention.py",
             # Unbacked symints (dynamic shapes) — not supported on Neuron
             "test_ops_unbacked.py",
             # FFT / spectral ops not supported on Neuron
@@ -476,6 +476,10 @@ BLOCKLIST: list[SkipGroup] = [
             "test_throughput_benchmark.py",
             "test_functional_autograd_benchmark.py",  # launches benchmark subprocesses
             "test_compile_benchmark_util.py",  # module: dynamo benchmark utility
+            # Needs benchmarks/dynamo from the PyTorch tree. Its common.py sets
+            # torch.backends.cuda.matmul.allow_tf32 = True at import, which changes
+            # matmul precision for every test in the same worker.
+            "dynamo/test_benchmark_runner.py",
             "test_torch_config_hash_determinism.py",  # config hash strings, CPU only
             "test_file_check.py",  # FileCheck IR string matcher
             "test_function_schema.py",  # ATen schema parsing

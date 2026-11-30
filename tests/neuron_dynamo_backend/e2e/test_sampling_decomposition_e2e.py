@@ -123,3 +123,183 @@ class TestBackward:
         torch.testing.assert_close(out_n.detach().cpu(), out_cpu.detach(), atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(x_n.grad.cpu(), x_cpu.grad, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(g_n.grad.cpu(), g_cpu.grad, atol=1e-3, rtol=1e-3)
+
+
+# --- grid_sampler_2d: the single gather's layouts and nkilib's kernel ---
+def _close_to_float64(got, x, g, mode, padding, align):
+    """``got`` against ATen in float64 on the values the call saw, at the call dtype's precision."""
+    ref = F.grid_sample(
+        x.double(), g.double(), mode=mode, padding_mode=padding, align_corners=align
+    )
+    eps = {torch.float32: 1e-5, torch.bfloat16: 2**-7, torch.float16: 2**-10}[x.dtype]
+    scale = max(1.0, ref.abs().max().item())
+    torch.testing.assert_close(got.cpu().double(), ref, atol=4 * eps * scale, rtol=0)
+
+
+def _kernel_expected():
+    """Whether grid_sampler_2d calls here can run nkilib's kernel: trn2, and an nkilib with it."""
+    from torch_neuronx.python_ops.nki_kernels import grid_sample as nki_grid_sample
+    from torch_neuronx.utils import get_platform_target
+
+    try:
+        return nki_grid_sample._has_nki_grid_sample and get_platform_target() == "trn2"
+    except RuntimeError:
+        return False
+
+
+@pytest.fixture
+def grid_sampler_2d_calls(monkeypatch):
+    """Count the grid_sampler_2d forwards that nkilib's kernel and the single gather run, and
+    the backward decompositions.
+
+    A kernel call counts only when it returns. A failed kernel call falls back to the single
+    gather, which then counts. The counts are of traces: eager lowering is forced to trace
+    again (its HLO caches would skip the decompositions), and each test compiles after
+    ``torch._dynamo.reset``.
+    """
+    from tests.utils.neuron_test_utils import force_cold_hlo_cache
+    from torch_neuronx.neuron_dynamo_backend import decompositions
+    from torch_neuronx.python_ops.nki_kernels import grid_sample as nki_grid_sample
+
+    force_cold_hlo_cache(monkeypatch)
+    calls = {"kernel": 0, "single_gather": 0, "backward": 0}
+    kernel = nki_grid_sample._wrapped_grid_sample
+
+    class CountingKernel:
+        def __getitem__(self, launch_grid):
+            launch = kernel[launch_grid]
+
+            def counting_launch(*args):
+                out = launch(*args)
+                calls["kernel"] += 1
+                return out
+
+            return counting_launch
+
+    monkeypatch.setattr(nki_grid_sample, "_wrapped_grid_sample", CountingKernel())
+    single_gather = decompositions._grid_sampler_2d_single_gather
+
+    def counting_single_gather(*args):
+        calls["single_gather"] += 1
+        return single_gather(*args)
+
+    monkeypatch.setattr(decompositions, "_grid_sampler_2d_single_gather", counting_single_gather)
+    # the backward decomposition's body (the compile table is a copy taken at backend creation)
+    backward = decompositions._grid_sampler_2d_backward_impl
+
+    def counting_backward(*args, **kwargs):
+        calls["backward"] += 1
+        return backward(*args, **kwargs)
+
+    monkeypatch.setattr(decompositions, "_grid_sampler_2d_backward_impl", counting_backward)
+    return calls
+
+
+class TestSingleGatherLayouts:
+    """Forward calls that take each layout of the single gather (nkilib's kernel turned off)."""
+
+    @pytest.mark.parametrize(
+        "shape,mode",
+        [
+            ((1, 3, 33, 47, 33, 47), "bilinear"),  # quad: narrow rows, odd width
+            ((2, 4, 16, 20, 16, 20), "bilinear"),  # quad: narrow rows, even width
+            ((1, 3, 300, 400, 10, 12), "bilinear"),  # plain: a large input for few samples
+            ((1, 288, 8, 10, 6, 7), "bilinear"),  # plain: rows past 512 bytes, even width
+            ((1, 288, 8, 9, 6, 7), "bilinear"),  # quad: rows past 512 bytes, odd width
+            ((2, 3, 5, 6, 7, 8), "nearest"),  # one row of C per sample
+            ((1, 288, 8, 9, 6, 7), "nearest"),  # the quad's first C: rows past 512 bytes, odd width
+        ],
+    )
+    @pytest.mark.parametrize("padding", PADDING)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_forward(self, monkeypatch, shape, mode, padding, dtype):
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        monkeypatch.setattr(decompositions, "grid_sample_nki_eligible", lambda *args: False)
+
+        def fn(x, g):
+            return F.grid_sample(x, g, mode=mode, padding_mode=padding, align_corners=False)
+
+        n, c, h, w, oh, ow = shape
+        torch.manual_seed(0)
+        x = torch.randn(n, c, h, w).to(dtype)
+        g = (torch.rand(n, oh, ow, 2) * 2.4 - 1.2).to(dtype)
+        _close_to_float64(_compiled(fn)(x.to("neuron"), g.to("neuron")), x, g, mode, padding, False)
+
+
+# (shape, mode, padding, align_corners) of the fast path's forward and training checks
+_FAST_PATH_CASES = [
+    ((1, 3, 48, 64, 48, 64), "bilinear", "border", True),
+    ((2, 16, 32, 40, 24, 30), "bilinear", "zeros", False),
+    ((1, 8, 33, 47, 20, 25), "nearest", "reflection", False),
+]
+
+
+@pytest.mark.skipif(
+    not _kernel_expected(), reason="needs trn2 and an nkilib with grid_sample_supported"
+)
+class TestNkiFastPath:
+    """On trn2 the forward runs nkilib's grid_sample kernel; the backward stays on the
+    grid_sampler_2d_backward decomposition (autograd records it above the forward decomposition)."""
+
+    @pytest.mark.parametrize(
+        "shape,dtype,taken",
+        [
+            ((1, 3, 720, 1280, 720, 1280), torch.float32, True),
+            ((2, 16, 32, 40, 24, 30), torch.bfloat16, True),
+            ((1, 8, 33, 47, 20, 25), torch.float16, True),
+            ((1, 511, 8, 8, 8, 8), torch.float32, True),  # 2044-byte rows
+            ((1, 512, 8, 8, 8, 8), torch.float32, False),  # 2048-byte rows: the single gather
+            ((1, 3, 8, 8, 8, 8), torch.float64, False),  # float64: the single gather
+        ],
+    )
+    def test_routing(self, shape, dtype, taken):
+        from torch_neuronx.python_ops.nki_kernels.grid_sample import grid_sample_nki_eligible
+
+        n, c, h, w, oh, ow = shape
+        x = torch.empty(n, c, h, w, dtype=dtype, device="neuron")
+        g = torch.empty(n, oh, ow, 2, dtype=dtype, device="neuron")
+        assert grid_sample_nki_eligible(x, g, 0, 0) is taken
+        assert grid_sample_nki_eligible(x, g, 2, 0) is False  # bicubic
+
+    @pytest.mark.parametrize("shape,mode,padding,align", _FAST_PATH_CASES)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_forward(self, grid_sampler_2d_calls, shape, mode, padding, align, dtype):
+        def fn(x, g):
+            return F.grid_sample(x, g, mode=mode, padding_mode=padding, align_corners=align)
+
+        n, c, h, w, oh, ow = shape
+        torch.manual_seed(0)
+        x = torch.randn(n, c, h, w).to(dtype)
+        g = (torch.rand(n, oh, ow, 2) * 2.2 - 1.1).to(dtype)
+        _close_to_float64(_compiled(fn)(x.to("neuron"), g.to("neuron")), x, g, mode, padding, align)
+        assert grid_sampler_2d_calls["kernel"] >= 1
+        assert grid_sampler_2d_calls["single_gather"] == 0
+
+    @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compile"])
+    @pytest.mark.parametrize("shape,mode,padding,align", _FAST_PATH_CASES)
+    def test_training(self, grid_sampler_2d_calls, compiled, shape, mode, padding, align):
+        def loss_fn(x, g, weight):
+            out = F.grid_sample(x, g, mode=mode, padding_mode=padding, align_corners=align)
+            return (out * weight).sum()
+
+        n, c, h, w, oh, ow = shape
+        torch.manual_seed(0)
+        x = torch.randn(n, c, h, w, dtype=torch.float64)
+        g = torch.rand(n, oh, ow, 2, dtype=torch.float64) * 2.2 - 1.1
+        weight = torch.randn(n, c, oh, ow, dtype=torch.float64)
+        x_ref = x.clone().requires_grad_(True)
+        g_ref = g.clone().requires_grad_(True)
+        loss_fn(x_ref, g_ref, weight).backward()
+
+        x_n = x.float().to("neuron").requires_grad_(True)
+        g_n = g.float().to("neuron").requires_grad_(True)
+        fn = _compiled(loss_fn) if compiled else loss_fn
+        fn(x_n, g_n, weight.float().to("neuron")).backward()
+
+        for got, ref in ((x_n.grad, x_ref.grad), (g_n.grad, g_ref.grad)):
+            atol = 1e-4 * max(1.0, ref.abs().max().item())
+            torch.testing.assert_close(got.cpu().double(), ref, atol=atol, rtol=1e-4)
+        assert grid_sampler_2d_calls["kernel"] >= 1
+        assert grid_sampler_2d_calls["single_gather"] == 0
+        assert grid_sampler_2d_calls["backward"] >= 1

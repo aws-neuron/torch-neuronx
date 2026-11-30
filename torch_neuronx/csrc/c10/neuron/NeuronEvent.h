@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -25,6 +26,7 @@ struct EventImpl {
   std::chrono::steady_clock::time_point record_time;
   std::atomic<bool> is_recorded{false};
   std::atomic<bool> is_completed{false};
+  std::exception_ptr error;
   c10::DeviceIndex device_index = -1;
   // Written by Python thread in record(), read by runtime worker. Pointer
   // identity is the canonical same-stream check (c10::StreamId is
@@ -52,6 +54,15 @@ struct EventImpl {
       is_completed.store(true, std::memory_order_release);
     }
     sync_cv.notify_all();
+  }
+
+  // Complete with an error. Waiters wake as for a success, then query() and
+  // synchronize() rethrow the error. A complete record keeps its first result.
+  void complete_event_with_error(std::exception_ptr err);
+
+  std::exception_ptr get_error() const {
+    std::lock_guard<std::mutex> lock(sync_mutex);
+    return error;
   }
 };
 
@@ -115,8 +126,19 @@ class NeuronEvent {
     return get_impl()->recorded_stream_impl.load(std::memory_order_relaxed);
   }
 
+  /// Arm an event that no stream position completes, for work that finishes off-stream
+  void arm_off_stream() const { get_impl()->is_recorded.store(true, std::memory_order_release); }
+
   /// Complete the event (used by stream for async completion)
   void complete_event() const { get_impl()->complete_event(); }
+
+  /// Complete the event with an error.
+  void complete_event_with_error(std::exception_ptr error) const {
+    get_impl()->complete_event_with_error(std::move(error));
+  }
+
+  /// Return the stored event error.
+  std::exception_ptr get_error() const { return get_impl()->get_error(); }
 
   std::shared_ptr<EventImpl> get_impl() const {
     std::lock_guard<std::mutex> lock(handle_->mutex);

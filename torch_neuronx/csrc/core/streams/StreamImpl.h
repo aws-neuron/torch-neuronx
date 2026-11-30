@@ -152,6 +152,13 @@ struct StreamImpl : public std::enable_shared_from_this<StreamImpl> {
   std::exception_ptr stashed_exception_;
   std::mutex stashed_exception_mutex_;
 
+  // Failure state. The first Fail() wins and is sticky: the stream rejects
+  // new work and Synchronize() rethrows failure_ on every call.
+  std::atomic<bool> failed_{false};
+  std::exception_ptr failure_;
+  // Serialize the first failure with concurrent operation submission.
+  std::mutex failure_mutex_;
+
   // Completion tracking for synchronization
   std::condition_variable completion_cv_;
   std::mutex completion_mutex_;
@@ -165,6 +172,11 @@ struct StreamImpl : public std::enable_shared_from_this<StreamImpl> {
 
   bool Query() const;
   void Synchronize();
+
+  // Fail the stream with the first ordered error. Wake all stream waiters.
+  bool Fail(std::exception_ptr error);
+  bool IsFailed() const { return failed_.load(std::memory_order_acquire); }
+  std::exception_ptr GetFailure() const;
 
   // Waits for the stream to drain without reporting operation errors. Safe in a
   // destructor, where a rethrow from Synchronize() would call std::terminate.
@@ -274,5 +286,8 @@ struct StreamImpl : public std::enable_shared_from_this<StreamImpl> {
 // (e.g. the cache entry was evicted).
 std::string ResolvePersistentCacheKey(const CompilableKernelExecution& kernel,
                                       CompilationCache& compilation_cache);
+
+void CompleteOperationEventWithError(OperationContext* op, const std::exception_ptr& error);
+void CompleteRejectedOperation(OperationContext* op, const std::exception_ptr& error);
 
 }  // namespace at::neuron

@@ -65,3 +65,10 @@ inline std::vector<at::neuron::TensorDataRef> create_fake_tensor_refs(
 }
 
 }  // namespace at::neuron::testing
+
+namespace torch_neuronx {
+
+// Clear the teardown flag that a confirmed stall or a worker replacement sets.
+void reset_teardown_unsafe_for_testing();
+
+}  // namespace torch_neuronx

@@ -5,6 +5,42 @@ from tests.pytorch_tests_native.neuron_test_registry import SkipGroup
 XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason=(
+            "[test inputs] Device-generated inputs expose float32 cancellation differences"
+            " between sharded and unsharded gradients. TODO: stabilize test inputs and review"
+            " reference precision, then remove this xfail."
+        ),
+        tests=[
+            "test_fully_shard_clip_grad_norm_.py::TestClipGradNormWorldSize4::test_clip_grad_norm_2d",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "[runtime] The threaded process group's cross-device copy fails with NRT status 1"
+            " (Non-specific failure) in aten::add_ on Neuron. TODO: root-cause the NRT"
+            " failure and remove this xfail."
+        ),
+        tests=[
+            "test_functional_api.py::TestTraceableCollectives::test_reduce_scatter_tensor_device_neuron",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "[stream lifetime] P541171788: the hook's dequantize fut.then callback reads "
+            "the first all_gather's outputs (all_ranks_s_and_z) through its closure on "
+            "another stream, with no record_stream, so they are freed on their own stream "
+            "while the callback's kernels still read them. Neuron's deferred free unregisters "
+            'the VA ("Tensor not bound"); on CUDA the block stays mapped, so the race is '
+            "latent. Reproduces on main with a float-only copy of the hook; on main this test "
+            "passes only because the hook's uint8->float32 cast is a host round trip that "
+            "drains the device first, and narrow-int casts now run on device. "
+            "Fixed upstream by pytorch/pytorch#201663. TODO: remove once the torch we ship has it."
+        ),
+        tests=[
+            "test_ddp_hooks.py::DistributedDataParallelCommHookTest*::test_ddp_comm_hook_quantize_per_tensor_hook*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
             "[accuracy] check_sharded_parity compares the FSDP reduce_scatter grad/param "
             "path against an unsharded reference; fp32 reduce-order non-associativity "
             "(compounded over Adam steps) lands ~1e-5 off, just over the strict "
@@ -115,6 +151,22 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ),
         tests=[
             "test_state_dict_utils.py::TestStateDictUtils::test_create_cpu_state_dict",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Neuron supports one device for each process. MultiThreadedTestCase runs each rank"
+            " in a thread of one process, so the kernel launch fails with 'Inconsistent device"
+            " IDs found in kernel inputs: expected device 0 but found device 1'."
+        ),
+        tests=[
+            "test_functional_api.py::TestTraceableCollectives::test_all_reduce_eager_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_all_reduce_coalesced_eager_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_all_gather_tensor_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_all_gather_into_tensor_coalesced_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_reduce_scatter_tensor_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_reduce_scatter_into_tensor_coalesced_device_neuron",
+            "test_functional_api.py::TestTraceableCollectives::test_broadcast_device_neuron",
         ],
     ),
     SkipGroup(
@@ -232,14 +284,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ],
     ),
     SkipGroup(
-        reason="Neuron does not support fp16 linear — CPU fallback disabled",
-        tests=[
-            "TestFSDPMixedPrecisionIgnoredModules::test_mixed_precision_with_ignored_module",
-            "TestFSDPDifferentSubmodulePrecision::test_float16_on_one_submodule_skip_inputs_error",
-            "TestFSDPDifferentSubmodulePrecision::test_submodules_with_different_precisions_error",
-        ],
-    ),
-    SkipGroup(
         reason="Neuron _to_copy fallback disabled for mixed precision optim state",
         tests=[
             "TestFSDPOptimState::test_scatter_full_optim_state_dict_transformer",
@@ -253,27 +297,13 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ],
     ),
     SkipGroup(
-        reason="Neuron allocator is not a CachingDeviceAllocator — memory_allocated() fails",
+        reason=(
+            "memory_allocated() on Neuron differs from the fixed values that the test expects"
+            " (it skips HPU for the same reason): iter 0 after fwd is 104 MiB, expected 51"
+        ),
         tests=[
             "TestFSDPMemory::test_fsdp_memory_ckpt_ckpt",
             "TestFSDPMemory::test_fsdp_memory_ckpt_no_ckpt",
-            "test_embedding_error_msg",
-            "test_tensor_hash_redistribute",
-        ],
-    ),
-    SkipGroup(
-        reason=(
-            "NRT all_gather fails with invalid DMA block size for the tensor "
-            "shape used in FSDP fine tuning pretrain step"
-        ),
-        tests=[
-            "TestFineTuning::test_fine_tuning",
-        ],
-    ),
-    SkipGroup(
-        reason="Unwaited collective stress test exceeds default 600s timeout on Neuron",
-        tests=[
-            "CommTest::test_unwaited",
         ],
     ),
     SkipGroup(
@@ -460,3 +490,19 @@ if (
             ],
         )
     )
+
+
+if (
+    os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC") == "1"
+    and os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") == "2"
+):
+    from torch_neuronx.utils import get_platform_target
+
+    if get_platform_target() in ("trn2", "trn3"):
+        XFAIL_GROUPS.append(
+            SkipGroup(
+                reason="HostCC all-gather reuses an aliased-buffer plan for separate buffers "
+                "after FSDPv2 then FSDPv1.",
+                tests=["test_state_dict.py::TestStateDict::test_broadcast_from_rank0"],
+            )
+        )

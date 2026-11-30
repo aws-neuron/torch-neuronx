@@ -228,25 +228,28 @@ data-dependent and dynamic.
 
 ```python
 @register_aten(
-    [
-    ],
-    static_argnums=(2,),
+    ["aten::repeat_interleave.Tensor"],
     static_argnames=("output_size",),
-    # output_size is read from repeats, so the lowering cannot be cached
+    # Without output_size, the size is read from repeats, so that call is not cached
     preprocessing=Preprocessing.VALUE_DEPENDENT,
+    cache_if_set_argnames=("output_size",),
 )
-def torch_repeat_interleave_self_tensor(input, repeats, dim=None, output_size=None):
-    output_size = get_repeat_interleave_output_size(repeats, input, dim, output_size)
-    return compute_repeat_interleave, (input, repeats, dim), {"output_size": output_size}
+def torch_repeat_interleave_tensor(repeats, output_size=None, out=None):
+    if output_size is None:
+        output_size = int(repeats.sum().item())
+    return repeat_interleave_fn, (repeats,), {"output_size": output_size}
 ```
 
 The preprocessing function calculates the `output_size`, then returns:
 
-- The actual computation function (`compute_repeat_interleave`)
+- The actual computation function (`repeat_interleave_fn`)
 - Preprocessed inputs
 - Additional keyword arguments
 
 This allows the kernel to call the actual function with preprocessed inputs.
+
+A `VALUE_DEPENDENT` op lowers again on each call. With `cache_if_set_argnames`, the dispatcher
+caches a call when each named static argument is set, because the cache key then holds the value.
 
 ## Operations
 

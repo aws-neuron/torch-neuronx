@@ -436,6 +436,48 @@ def neuron_comparison_op(aten_name: str, priority: int = 50):
     return decorator
 
 
+def _can_handle_args(args):
+    """Return the positional args that ``can_handle`` sees during C++ lowering.
+
+    C++ dispatch keeps a broadcast int64 input strided. Some ``can_handle`` checks read
+    strides, so each such input is replaced by a contiguous fake tensor. Then the
+    implementation choice is the same as for the contiguous input that C++ passed before.
+
+    Args:
+        args (tuple): Positional operation arguments.
+
+    Returns:
+        tuple: ``args``, or a copy with each broadcast int64 tensor replaced.
+    """
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from .torch_mlir.kernel import _broadcast_int64_base_shape
+
+    def has_broadcast(obj):
+        if isinstance(obj, list | tuple):
+            return any(has_broadcast(item) for item in obj)
+        return _broadcast_int64_base_shape(obj) is not None
+
+    if not any(has_broadcast(a) for a in args):
+        return args
+    mode = FakeTensorMode(allow_non_fake_inputs=True)
+
+    def replace(obj):
+        if isinstance(obj, list | tuple):
+            return type(obj)(replace(item) for item in obj)
+        if _broadcast_int64_base_shape(obj) is None:
+            return obj
+        with mode:
+            return torch.empty(obj.shape, dtype=obj.dtype, device=obj.device)
+
+    return tuple(replace(a) for a in args)
+
+
+# Returned by a composite lowering when the handling implementation has no kernel. The C++
+# dispatcher then runs the op's Python wrapper. NeuronDispatcher.cpp has the same value.
+PYTHON_FALLBACK = "python_fallback"
+
+
 def make_composite_lower(operation):
     """Create a composite lowering callable for an operation.
 
@@ -444,9 +486,9 @@ def make_composite_lower(operation):
 
     Returns:
         Callable: Dynamo-disabled lowerer used by the C++ Neuron dispatcher on a
-            cache miss. It returns ``None`` when the first handling implementation
-            has no lowerable function or kernel, or when no implementation handles
-            the arguments.
+            cache miss. It returns ``None`` when no implementation handles the
+            arguments, or ``PYTHON_FALLBACK`` when the first handling implementation has
+            no lowerable function or kernel.
 
     Note:
         The lowerer follows ``Operation.__call__`` order, preserves the prior Dynamo
@@ -472,9 +514,14 @@ def make_composite_lower(operation):
             original_args = kwargs.pop("original_args", None)
             original_kwargs = kwargs.pop("original_kwargs", None)
 
+            probe_args = _can_handle_args(args)
             for impl in operation._implementations:
                 impl_args, impl_kwargs = impl.translate_args(*args, **kwargs)
-                can_handle_result = impl.can_handle(*impl_args, **impl_kwargs)
+                if probe_args is not args:
+                    probe_impl_args, probe_impl_kwargs = impl.translate_args(*probe_args, **kwargs)
+                    can_handle_result = impl.can_handle(*probe_impl_args, **probe_impl_kwargs)
+                else:
+                    can_handle_result = impl.can_handle(*impl_args, **impl_kwargs)
                 if isinstance(can_handle_result, tuple):
                     can_handle_ok = can_handle_result[0]
                 else:
@@ -498,8 +545,8 @@ def make_composite_lower(operation):
                         **impl_kwargs,
                     )
 
-                # This impl can handle but has no kernel — can't lower via C++.
-                return None
+                # This impl can handle but has no kernel: run the op's Python wrapper.
+                return PYTHON_FALLBACK
 
             return None
         finally:

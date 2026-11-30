@@ -202,3 +202,45 @@ class TestThresholdEdgeCases:
         expected = torch.ops.aten.threshold(x, threshold=0.0, value=0.0)
         torch.testing.assert_close(result.cpu(), expected.cpu())
         torch.testing.assert_close(out.cpu(), expected.cpu())
+
+    # NaN, +-inf and x == threshold. CPU replaces only x <= threshold, and
+    # NaN <= threshold is false, so a NaN is kept (forward) and keeps its
+    # gradient (backward).
+    _EDGE = (float("nan"), float("inf"), -float("inf"), 0.5, 0.4, 0.6, 0.0, -3.0, 3.0)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_threshold_nan_inf_boundary_matches_cpu(self, dtype):
+        """threshold keeps NaN and replaces x == threshold, like CPU."""
+        x = torch.tensor(self._EDGE, dtype=dtype)
+        expected = torch.nn.functional.threshold(x, 0.5, 9.0)
+
+        with track_neuron_ops():
+            actual = torch.nn.functional.threshold(x.to("neuron"), 0.5, 9.0)
+            assert_op_runs_on_neuron("aten::threshold")
+
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_threshold_int32_matches_cpu(self):
+        """Integer inputs skip the isnan branch; x == threshold is replaced."""
+        x = torch.tensor([-3, 0, 1, 2, 3, 5], dtype=torch.int32)
+        expected = torch.nn.functional.threshold(x, 2, -7)
+
+        with track_neuron_ops():
+            actual = torch.nn.functional.threshold(x.to("neuron"), 2, -7)
+            assert_op_runs_on_neuron("aten::threshold")
+
+        assert actual.dtype == torch.int32
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_threshold_backward_nan_inf_boundary_matches_cpu(self, dtype):
+        """threshold_backward keeps the gradient of a NaN input, like CPU."""
+        x = torch.tensor(self._EDGE, dtype=dtype)
+        grad = torch.arange(1, len(self._EDGE) + 1, dtype=dtype)
+        expected = torch.ops.aten.threshold_backward(grad, x, 0.5)
+
+        with track_neuron_ops():
+            actual = torch.ops.aten.threshold_backward(grad.to("neuron"), x.to("neuron"), 0.5)
+            assert_op_runs_on_neuron("aten::threshold_backward")
+
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

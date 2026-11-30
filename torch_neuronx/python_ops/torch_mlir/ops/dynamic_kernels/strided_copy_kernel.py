@@ -232,8 +232,11 @@ def make_strided_copy_kernel(out_dtype, tile_m=_TILE_M):
                 dt,
                 convert,
             )
-            nisa.tensor_scalar(in_cur, in_cur, nl.add, tile_m * dyn_stride)
-            nisa.tensor_scalar(out_cur, out_cur, nl.add, tile_m)
+            # An int32 add alone runs in fp32; the multiply-add pattern stays exact.
+            for cur, step in ((in_cur, tile_m * dyn_stride), (out_cur, tile_m)):
+                nisa.tensor_scalar(
+                    dst=cur, data=cur, op0=nl.multiply, operand0=1, op1=nl.add, operand1=step
+                )
 
         nl.fori_loop(0, trips_reg, body)
 

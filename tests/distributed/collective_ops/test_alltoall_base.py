@@ -295,6 +295,42 @@ def run_uneven_split_sizes_alltoall_base_test(rank, world_size, kwargs):
     ), f"Rank {rank}: expected {expected} (from rank {src}), got {actual}"
 
 
+def run_uneven_split_cross_stream_consumer_test(rank, world_size, kwargs):
+    """A consumer on another stream must read the unpadded output after work.wait().
+
+    The padded fallback copies the received rows into the output after the collective.
+    The work must cover these copies. A large tensor makes the copies slow enough to race
+    the consumer when the end event comes before them.
+    """
+    n = 1 << 22
+    dst = (rank + 1) % world_size
+    src = (rank - 1) % world_size
+    input_split_sizes = [0] * world_size
+    input_split_sizes[dst] = n
+    output_split_sizes = [0] * world_size
+    output_split_sizes[src] = n
+    input_tensor = torch.full((n,), float(rank + 1), dtype=torch.float32, device="neuron")
+    output_tensor = torch.zeros(n, dtype=torch.float32, device="neuron")
+
+    side = torch.neuron.Stream()
+    side.wait_stream(torch.neuron.current_stream())
+    with torch.neuron.stream(side):
+        work = dist.all_to_all_single(
+            output_tensor,
+            input_tensor,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            async_op=True,
+        )
+    work.wait()
+    consumed = output_tensor * 2
+
+    expected = torch.full((n,), 2.0 * (src + 1), dtype=torch.float32)
+    assert torch.equal(
+        consumed.cpu(), expected
+    ), f"Rank {rank}: the consumer read the output before the unpad copies completed."
+
+
 def run_invalid_split_sizes_test(rank, world_size, kwargs):
     """Test alltoall_base error handling with invalid split sizes (wrong length)."""
     input_tensor = torch.ones(world_size * 2).to("neuron")
@@ -305,12 +341,33 @@ def run_invalid_split_sizes_test(rank, world_size, kwargs):
     dist.all_to_all_single(output_tensor, input_tensor, input_split_sizes=bad_split_sizes)
 
 
+def full_range_int64(k):
+    """Return int64 values that use both int32 words. Each k gives different values."""
+    return torch.tensor([-1 - k, -(2**63) + k, 2**63 - 1 - k, (1 << 40) + (1 << 31) + k])
+
+
+def run_int64_large_values_alltoall_base_test(rank, world_size, kwargs):
+    """Test alltoall_base with int64 values that do not fit in 32 bits."""
+    chunks = [full_range_int64(rank * world_size + dst) for dst in range(world_size)]
+    input_tensor = torch.cat(chunks).to("neuron")
+    output_tensor = torch.zeros_like(input_tensor)
+
+    dist.all_to_all_single(output_tensor, input_tensor)
+
+    expected = torch.cat([full_range_int64(src * world_size + rank) for src in range(world_size)])
+    assert torch.equal(output_tensor.cpu(), expected)
+
+
 class TestAllToAllBase(BaseCollectiveOpTest):
     """Test cases for torch.distributed.all_to_all_single (alltoall_base)."""
 
     @property
     def world_size(self) -> int:
         return 4
+
+    def test_int64_large_values_alltoall_base(self):
+        """Test alltoall_base with int64 values that do not fit in 32 bits."""
+        self.distributed_tester.run_test(run_int64_large_values_alltoall_base_test)
 
     def test_basic_alltoall_base(self):
         """Test basic alltoall_base functionality."""
@@ -423,6 +480,10 @@ class TestAllToAllBaseWorldSize2(BaseCollectiveOpTest):
             run_uneven_split_sizes_alltoall_base_test,
             use_nki=use_nki,
         )
+
+    def test_uneven_split_sizes_alltoall_base_cross_stream_consumer(self):
+        """The padded fallback work covers the unpad copies for a consumer on another stream."""
+        self.distributed_tester.run_test(run_uneven_split_cross_stream_consumer_test)
 
 
 @pytest.mark.neuron_cores(8)

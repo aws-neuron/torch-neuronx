@@ -6,9 +6,8 @@ to route an ATen op to a pre-compiled dynamic NKI NEFF instead of the default
 MLIR/PyTorch lowering. Per-op adapters register themselves here when the feature
 is enabled; this package ships the framework, adapters build on it.
 
-Enabled by ``TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1``. With the flag off
-(default) nothing here changes behaviour — the registry stays empty and the
-dispatch path is inert.
+On by default. ``TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=0`` turns it off: the
+registry stays empty and the dispatch path is inert.
 """
 
 from torch_neuronx.utils import use_dynamic_nki_kernels

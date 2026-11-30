@@ -59,5 +59,10 @@ class MatMulToMatMulStrategy : public AbstractIrConcatStrategy {
   virtual ~MatMulToMatMulStrategy() = default;
 };
 
+class NoFusibleBoundaryStrategy : public AbstractIrConcatStrategy {
+ public:
+  bool IsFusibleBoundaryOperation(const std::string& op_name) override;
+};
+
 }  // namespace torch_neuronx
 #endif  // TORCH_NEURONX_IR_CONCAT_STRATEGY_H_

@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -103,3 +105,61 @@ class TestSliceBackward:
             sliced_neuron.backward(grad_output_neuron)
 
             torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "grad_shape,input_sizes,dim,start,end,step",
+        [
+            ((4, 720), [4, 1440], -1, 0, 1440, 2),
+            ((4, 720), [4, 1440], -1, 1, sys.maxsize, 2),
+            ((3, 5), [3, 15], 1, 2, 100, 3),
+            ((3, 4), [3, 15], 1, 2, 12, 3),
+            ((2, 7), [2, 7], 1, -9, sys.maxsize, 1),
+            ((1, 3, 4), [5, 3, 4], 0, 4, 9, 2),
+            ((0, 3), [5, 3], 0, 4, 2, 2),
+            ((2, 0, 4), [2, 0, 4], 1, 0, 9, 2),
+            ((1, 2), [1, 2], 0, -1, 1, 4),
+            ((256, 8), [256, 32], 1, 3, 32, 4),
+            ((4, 1), [4, 1440], -1, 3, sys.maxsize, 10**7),
+        ],
+    )
+    def test_slice_backward_direct(self, grad_shape, input_sizes, dim, start, end, step):
+        """Call the op directly. Cover clamped, empty, uneven, and strided slices."""
+        grad_cpu = torch.randn(grad_shape)
+        expected = torch.ops.aten.slice_backward.default(
+            grad_cpu, input_sizes, dim, start, end, step
+        )
+        with track_neuron_ops():
+            actual = torch.ops.aten.slice_backward.default(
+                grad_cpu.to("neuron"), input_sizes, dim, start, end, step
+            )
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::slice_backward")
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64, torch.bool],
+    )
+    @pytest.mark.parametrize("step", [1, 2])
+    def test_slice_backward_direct_dtypes(self, dtype, step):
+        grad_cpu = (torch.randn(6, 16 // step) * 8).to(dtype)
+        expected = torch.ops.aten.slice_backward.default(grad_cpu, [6, 20], 1, 1, 17, step)
+        with track_neuron_ops():
+            actual = torch.ops.aten.slice_backward.default(
+                grad_cpu.to("neuron"), [6, 20], 1, 1, 17, step
+            )
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::slice_backward")
+        assert actual.dtype == dtype
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    def test_slice_backward_non_contiguous_grad(self):
+        grad_cpu = torch.randn(9, 4).t()
+        expected = torch.ops.aten.slice_backward.default(grad_cpu, [4, 18], 1, 0, 18, 2)
+        with track_neuron_ops():
+            actual = torch.ops.aten.slice_backward.default(
+                grad_cpu.to("neuron"), [4, 18], 1, 0, 18, 2
+            )
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::slice_backward")
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

@@ -74,7 +74,9 @@ To run the Qwen3 group without enforcing a hardware golden:
 python run_group.py --config group_configs/qwen3.json --platform trn2 --skip-mfu-threshold
 ```
 
-Every group run automatically hydrates a higher validated baseline from the repo-scoped persistent cache when storage is available. Each threshold contains its per-test, per-platform tolerance band, with a `1.0` workflow multiplier. A failed MFU gate runs once more before the group result. The canonical nightly additionally passes `--refresh-persistent-goldens`; on `main`, it updates each passing test with a median-of-5 history while preserving a monotone baseline floor. A failed cache write is reported as a warning and readers continue to fall back to the checked-in seed. See [group_configs/README.md](group_configs/README.md) for the seed, fallback, and refresh rules.
+Every group run loads validated persistent goldens when storage is available. Streams MFU uses the third-fastest measured iteration. HostCC MFU uses the median of all measured iterations. Per-test, per-platform tolerances apply with a `1.0` workflow multiplier. A failed MFU gate runs once more. The canonical nightly records first-attempt outcomes in `block-perf-goldens/v2`. Five consecutive recorded first passes must meet the baseline before promotion to their median. A retry cannot promote a golden. Failed first attempts clear history while preserving the baseline. See [group_configs/README.md](group_configs/README.md) for seed updates, cache migration, and refresh rules.
+
+Each cached object retains at most 256 workflow run IDs to prevent reruns from counting twice. IDs are ordered numerically. The highest discarded ID becomes a persistent cutoff: runs at or below it cannot refresh goldens, even if unseen. Out-of-order completions above the cutoff can still count once. This bounds storage separately from the five-result promotion history. The cutoff lasts with the cached object; cache expiry also removes its deduplication state.
 
 ### Run with TP
 
@@ -89,7 +91,7 @@ torchrun --nproc-per-node=8 run_benchmarks.py --tp_size=8
 - `--batch_size`: Batch size (default: 1)
 - `--seq_len`: Sequence length (default: 2048)
 - `--warmup_runs`: Number of warmup runs (default: 1)
-- `--benchmark_runs`: Number of benchmark runs (default: 3)
+- `--benchmark_runs`: Number of benchmark runs (default: 5)
 - `--device`: Device to run on [neuron, cpu, cuda] (default: neuron)
 - `--forward-only`: Profile only the forward pass (default profiles forward + loss + backward)
 - `--save_results`: Save results to JSON file (flag)
@@ -107,6 +109,34 @@ torchrun --nproc-per-node=8 run_benchmarks.py --tp_size=8
 | llama-70b  | 8192    | 64      | 128    | 32768  |
 
 ## Metrics
+
+Metrics options preserve environment defaults when omitted. Explicit options override those defaults.
+
+| Option | Collection |
+|--------|------------|
+| `--metrics` | Framework counters and samples, plus concat collection |
+| `--concat-metrics` | Concat counters, a completed-group size histogram, bounded records, and cached group definitions |
+| `--concat-profile` | Bounded concat timing samples and per-type histories |
+
+Use `--no-metrics --no-concat-metrics --no-concat-profile` to disable collection for performance comparisons.
+Collect diagnostics in a separate run.
+The benchmark exports diagnostic data after the timed steps.
+`--metrics` preserves the existing concat-counter behavior. Profiling stays separate.
+Use `--no-metrics`, `--no-concat-metrics`, or `--no-concat-profile` for explicit disable options.
+`TORCH_NEURONX_CONCATENATION_METRICS_ENABLED` overrides the framework environment default for concat collection.
+`TORCH_NEURONX_CONCATENATION_PROFILING=1` enables profiling unless `--no-concat-profile` overrides it.
+
+For correctness tests, use `torch_neuronx.metrics.set_concatenation_metrics_enabled(True)`.
+Synchronize before each configuration change and snapshot.
+Require a group with `state == "completed"`, `device_submitted == True`, and `original_op_count > 1`.
+Group formation alone does not prove device execution.
+
+The histogram has exact bins for sizes 1 through 64 and one larger-size bin.
+Collection retains at most 1,024 groups, fallback visits, and group definitions by default.
+Cached definitions reuse names on cache hits. Group records contain scalar fields.
+Check the dropped counts when a test needs all records.
+Per-type profiles retain at most 1,024 samples for each of 128 types by default.
+Profile averages describe the retained samples.
 
 The benchmark provides comprehensive performance metrics:
 

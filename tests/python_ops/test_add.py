@@ -317,3 +317,57 @@ class TestAddDtypePromotion:
         c10::promoteTypes."""
         x = torch.tensor([5, 5, 5], dtype=dtype, device="neuron")
         torch.testing.assert_close(x, x.clone(), rtol=0, atol=0)
+
+
+class TestAddRuntimeAlpha:
+    """alpha is a runtime NEFF input. A new alpha value must not recompile."""
+
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda x, y, alpha: torch.add(x, y, alpha=alpha),
+            lambda x, y, alpha: x.clone().add_(y, alpha=alpha),
+            lambda x, y, alpha: torch.ops.aten.add.Scalar(x, 2.0, alpha=alpha),
+        ],
+        ids=["add", "add_", "add.Scalar"],
+    )
+    def test_add_new_alpha_no_recompilation(self, op):
+        x_cpu, y_cpu = torch.randn(8, 16), torch.randn(8, 16)
+        x, y = x_cpu.to("neuron"), y_cpu.to("neuron")
+        op(x, y, 0.5)
+        torch.neuron.synchronize()
+        before = torch_neuronx._C._get_compilation_cache_stats()["total_entries"]
+        result = op(x, y, 0.25)
+        torch.neuron.synchronize()
+        after = torch_neuronx._C._get_compilation_cache_stats()["total_entries"]
+        assert after == before, "a new alpha value caused a recompilation"
+        torch.testing.assert_close(result.cpu(), op(x_cpu, y_cpu, 0.25))
+
+    @pytest.mark.parametrize(
+        "dtype, alpha",
+        [(torch.float32, 0.3), (torch.bfloat16, -1.5), (torch.float16, 2.0), (torch.int32, 3)],
+    )
+    def test_add_alpha_dtypes(self, dtype, alpha):
+        x_cpu = torch.arange(-8, 8).reshape(4, 4).to(dtype)
+        y_cpu = torch.arange(4).reshape(1, 4).to(dtype)
+        result = torch.add(x_cpu.to("neuron"), y_cpu.to("neuron"), alpha=alpha)
+        expected = torch.add(x_cpu, y_cpu, alpha=alpha)
+        assert result.dtype == expected.dtype
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_add_alpha_promotes_int_and_float(self):
+        x_cpu = torch.arange(6, dtype=torch.int32)
+        y_cpu = torch.linspace(0, 1, 6, dtype=torch.bfloat16)
+        result = torch.add(x_cpu.to("neuron"), y_cpu.to("neuron"), alpha=0.5)
+        expected = torch.add(x_cpu, y_cpu, alpha=0.5)
+        assert result.dtype == expected.dtype
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_add_inplace_alpha_int64_operand(self):
+        x_cpu = torch.arange(6, dtype=torch.int32)
+        y_cpu = torch.arange(6, dtype=torch.int64)
+        x = x_cpu.to("neuron")
+        x.add_(y_cpu.to("neuron"), alpha=-2)
+        x_cpu.add_(y_cpu, alpha=-2)
+        assert x.dtype == torch.int32
+        torch.testing.assert_close(x.cpu(), x_cpu)

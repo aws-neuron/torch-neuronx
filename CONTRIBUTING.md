@@ -20,21 +20,21 @@ runs with the released Neuron SDK, so you can test your change with packages tha
 
 | Branch or tag | What it holds | Accepts pull requests |
 |---|---|---|
-| `release-N.M` | The source of release line N.M, including its patch releases | No |
-| `contribute-N.M` | Contributions for release line N.M | **Yes** |
+| `main` | The latest release, and the pull requests merged after that release | **Yes** |
+| `release-N.M` | The source of Neuron SDK release N.M | No |
+| `release-N.M.P` | The source of Neuron SDK patch release N.M.P | No |
+| `vN.M.P` tag | The source of Neuron SDK release N.M.P. A tag does not change. | No |
 
 To contribute:
 
 1. Fork the repository.
-2. Create your branch from the latest `contribute-N.M` branch.
+2. Create your branch from `main`.
 3. Make one atomic change in each pull request. Do not reformat code that you do not change.
-4. Open a pull request against the same `contribute-N.M` branch. Fill in the pull request template.
+4. Open a pull request against `main`. Fill in the pull request template.
 5. A maintainer reviews your change and starts CI. See [Continuous integration](#continuous-integration).
 6. When the review is complete and CI passes, a maintainer merges your pull request.
 
-When a new release line ships, we create a new `contribute-N.M` branch from that release. We do not
-merge the new release into the old branch. Maintainers will lock the old branch. Please move your open
-pull requests to the new branch.
+If your pull request has had no review for a week, feel free to leave a comment that mentions the reviewers.
 
 ## AI-assisted contributions
 
@@ -52,7 +52,6 @@ already has the Neuron driver, runtime, tools, compiler (`neuronx-cc`), and NKI.
 ```sh
 git clone https://github.com/<your-github-user>/torch-neuronx.git
 cd torch-neuronx
-git checkout contribute-N.M
 ```
 
 ### 2. Prepare the Neuron environment
@@ -216,6 +215,7 @@ regular issue, or just open the RFC — it's cheaper than a rejected PR.
 1. **Open an issue** with the **RFC (Design Proposal)** template. If the design is long, you may link it as a doc,
    but keep the summary, motivation and proposal in the issue.
 2. **Bring in the right reviewers.** Check [.github/CODEOWNERS](.github/CODEOWNERS) and tag the relevant owner groups.
+   If nobody has replied after a week, feel free to leave a comment that mentions them.
 3. **Revise until the affected owners agree on a path forward.** Strikethrough the changed sentences
    and update the issue body as the design changes.
 4. **Write down the outcome** when review settles: what was decided, who agreed, and what is next.

@@ -9,9 +9,8 @@ stalling on each tile's subtract. Each trip pays a fixed ~7us back-edge fence th
 does not scale with the data it moves, so folding more row tiles into one trip
 is the only lever against that overhead.
 
-M-dim LNC sharding is owned by the adapter (elementwise.py): the launch grid is
-`logical_neuron_cores` wide and each program processes an interleaved set of
-128-row tiles via `program_row_offset` + a stride of `tile_size_m * num_programs`.
+The hidden dimension is sharded across LNC programs so every program handles the
+same runtime row count, including a ragged final tile.
 """
 
 import nki
@@ -39,23 +38,21 @@ def _run_sub_loop(
     result,
     hidden,
     tile_size_m,
-    num_programs,
     h_starts,
     h_widths,
     m_tile_start,
     row_start,
 ):
-    """One nl.fori_loop that subtracts `tiles_per_trip` interleaved 128-row tiles per trip.
+    """One nl.fori_loop that subtracts `tiles_per_trip` consecutive 128-row tiles per trip.
 
     Slot 0 addresses rows straight off the carried `m_tile_start`; slot k>0 off its
-    own `row_start[k]` = cursor + k*(tile_size_m*num_programs), so the slots stay
-    independent and honor the adapter's row-interleaved LNC sharding.
+    own `row_start[k]` = cursor + k*tile_size_m.
 
     The body is batched by phase -- every load, then every subtract, then every store --
     so the DMA engine can burst back-to-back loads/stores while the Vector engine
     runs the subtracts, instead of load-sub-store per slot serializing the pipeline.
     """
-    slot_stride = tile_size_m * num_programs
+    slot_stride = tile_size_m
 
     def body(_i):
         """Subtract one unrolled group of interleaved row tiles.
@@ -148,38 +145,42 @@ def _run_sub_loop(
 
 
 @nki.jit()
-def sub_kernel(input_a, input_b, num_m_tiles):
+def sub_kernel(input_a, input_b, num_rows):
     """Subtract tensors over dynamic row tiles.
 
     Args:
         input_a (nki.language.ndarray): Minuend with shape ``[m_static, hidden]``.
         input_b (nki.language.ndarray): Subtrahend with the same shape.
-        num_m_tiles (nki.language.ndarray): Number of 128-row tiles per program.
+        num_rows (nki.language.ndarray): Number of rows to process.
 
     Returns:
         nki.language.ndarray: Static-shaped ``input_a - input_b`` in the
         ``input_a`` dtype.
 
     Note:
-        Rows not covered by the per-program tile count are not initialized.
+        Rows beyond ``num_rows`` are not initialized.
     """
     m_static, hidden = input_a.shape
 
     tile_size_m = 128
-    # Programs process interleaved row tiles; the adapter equalizes loop counts.
     num_programs = nl.num_programs(axes=0)
     program_id = nl.program_id(axis=0)
-    program_row_offset = program_id * tile_size_m * hidden
+    if hidden % num_programs == 0:
+        h_span = hidden // num_programs
+        h_base = program_id * h_span
+    else:
+        h_span = hidden
+        h_base = 0
     # Free-dim tile width ~4 KB/partition (DMA saturation knee): bf16/fp16 -> 2048,
     # fp32 -> 1024. H compile-time constant -> resolved at trace time; tile_size_h-
     # wide tiles plus a final short tile of `hidden % tile_size_h` — arbitrary H.
     _dtype_bytes = {"bfloat16": 2, "float16": 2, "float32": 4}.get(str(input_a.dtype), 2)
-    tile_size_h = min(hidden, 4096 // _dtype_bytes)
+    tile_size_h = min(h_span, 4096 // _dtype_bytes)
     h_starts, h_widths = [], []
     _off = 0
-    while _off < hidden:
-        _w = min(tile_size_h, hidden - _off)
-        h_starts.append(program_row_offset + _off)
+    while _off < h_span:
+        _w = min(tile_size_h, h_span - _off)
+        h_starts.append(h_base + _off)
         h_widths.append(_w)
         _off += _w
 
@@ -196,8 +197,11 @@ def sub_kernel(input_a, input_b, num_m_tiles):
 
     result = nl.ndarray((m_static, hidden), input_a.dtype, nl.shared_hbm)
 
-    num_m_tiles_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_m_tiles_sbuf, src=num_m_tiles[0])
+    num_rows_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=num_rows_sbuf, src=num_rows[0])
+    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_rows_sbuf, op0=nl.add, operand0=-1)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_full_sbuf, op0=nl.right_shift, operand0=7)
 
     m_tile_start = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
     nisa.memset(m_tile_start, 0.0)
@@ -207,7 +211,7 @@ def sub_kernel(input_a, input_b, num_m_tiles):
     for k in range(1, unroll):
         row_start.append(nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"row_start_{k}"))
 
-    # Trip-count split, on device because num_m_tiles is a runtime value: stage 0
+    # Trip-count split, on device because the full-tile count is a runtime value: stage 0
     # runs n>>log2(unroll) full-width trips, each later wide stage runs 0 or 1 trips
     # (one bit of the leftover), a final width-1 stage mops up, and every stage shares
     # the carried cursor so each resumes where the last stopped. Each stage is another
@@ -236,7 +240,7 @@ def sub_kernel(input_a, input_b, num_m_tiles):
         masks.append(3)
 
     for stage in range(len(widths)):
-        count_sbuf = num_m_tiles_sbuf
+        count_sbuf = num_full_sbuf
         if shifts[stage] > 0:
             shifted = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"n_shr{stage}")
             nisa.tensor_scalar(
@@ -260,11 +264,59 @@ def sub_kernel(input_a, input_b, num_m_tiles):
             result,
             hidden,
             tile_size_m,
-            num_programs,
             h_starts,
             h_widths,
             m_tile_start,
             row_start,
+        )
+
+    full_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=full_rows, data=num_full_sbuf, op0=nl.multiply, operand0=tile_size_m)
+    tail_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=tail_rows,
+        data1=num_rows_sbuf,
+        data2=full_rows,
+        op=nl.subtract,
+    )
+    tail_rows_reg = nisa.register_alloc()
+    nisa.register_load(dst=tail_rows_reg, src=tail_rows)
+
+    for seg in range(len(h_starts)):
+        h_start = h_starts[seg]
+        h_width = h_widths[seg]
+        a_tile = nl.ndarray((tile_size_m, h_width), input_a.dtype, nl.sbuf)
+        b_tile = nl.ndarray((tile_size_m, h_width), input_b.dtype, nl.sbuf)
+        nisa.memset(dst=a_tile, value=0.0)
+        nisa.memset(dst=b_tile, value=0.0)
+        nisa.dma_copy(
+            dst=a_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_a.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        nisa.dma_copy(
+            dst=b_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_b.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        out_tile = nl.ndarray((tile_size_m, h_width), input_a.dtype, nl.sbuf)
+        nisa.tensor_tensor(dst=out_tile, data1=a_tile, data2=b_tile, op=nl.subtract)
+        nisa.dma_copy(
+            dst=result.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+            src=out_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
         )
 
     return result

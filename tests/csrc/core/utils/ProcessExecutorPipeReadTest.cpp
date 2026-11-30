@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -148,4 +149,32 @@ TEST_F(ProcessExecutorPipeReadTest, UsesStableEnvironSpawnHelperWhenAvailable) {
   int calls_before = stable_spawn_calls.load(std::memory_order_relaxed);
   ASSERT_NO_THROW(ProcessExecutor::Execute({"true"}, "stable environ helper test"));
   EXPECT_EQ(stable_spawn_calls.load(std::memory_order_relaxed), calls_before + 1);
+}
+
+// Two pipes and a socket, each with more data than one read takes.
+TEST_F(ProcessExecutorPipeReadTest, ReadUntilEofReadsEachFdToItsEnd) {
+  PipeManager a, b;
+  int sv[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+  FdGuard sock_read(sv[0]), sock_write(sv[1]);
+  const std::string text_a(5000, 'a'), text_b(3000, 'b'), text_s(4000, 's');
+  ASSERT_EQ(write(a.write_fd(), text_a.data(), text_a.size()), ssize_t(text_a.size()));
+  ASSERT_EQ(write(b.write_fd(), text_b.data(), text_b.size()), ssize_t(text_b.size()));
+  ASSERT_EQ(write(sock_write.fd, text_s.data(), text_s.size()), ssize_t(text_s.size()));
+  a.CloseWrite();
+  b.CloseWrite();
+  close(sock_write.release());
+
+  std::vector<std::string> out;
+  ASSERT_TRUE(ProcessExecutor::ReadUntilEof({a.read_fd(), b.read_fd(), sock_read.fd}, out, "test"));
+  ASSERT_EQ(out.size(), 3u);
+  EXPECT_EQ(out[0], text_a);
+  EXPECT_EQ(out[1], text_b);
+  EXPECT_EQ(out[2], text_s);
+}
+
+TEST_F(ProcessExecutorPipeReadTest, FailureMessageNamesContextExitCodeAndStderr) {
+  EXPECT_EQ(ProcessExecutor::FailureMessage("ctx", 3, "boom"),
+            "Command failed (ctx) with exit code 3: boom");
+  EXPECT_EQ(ProcessExecutor::FailureMessage("", 1, ""), "Command failed with exit code 1");
 }

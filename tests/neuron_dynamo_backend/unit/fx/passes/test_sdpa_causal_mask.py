@@ -11,7 +11,11 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from torch.fx.passes.infra.pass_manager import PassManager
 
-from tests.neuron_dynamo_backend.unit.utils.test_utils import get_aot_graphs
+from tests.neuron_dynamo_backend.unit.utils.test_utils import (
+    CapturedGraphs,
+    _make_capture_backend,
+    get_aot_graphs,
+)
 from torch_neuronx.neuron_dynamo_backend.decompositions import _can_use_nki_flash_attention
 from torch_neuronx.neuron_dynamo_backend.fx.passes import sdpa_causal_mask
 from torch_neuronx.neuron_dynamo_backend.fx.passes.sdpa_causal_mask import (
@@ -816,6 +820,46 @@ class TestPipeline:
         """
         result = preprocess_graph(_pre_aot(CausalMask(), *_qkv()))
         assert _fired(_sdpa_node(result.graph_module))
+
+
+class Checkpointed(nn.Module):
+    """The attention runs inside a torch.utils.checkpoint region."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, q, k, v):
+        return torch.utils.checkpoint.checkpoint(self.inner, q, k, v, use_reentrant=False)
+
+
+class TestCheckpointRegion:
+    """Dynamo puts a checkpoint region in a tag_activation_checkpoint body."""
+
+    @staticmethod
+    def _run(inner):
+        """Capture with grad enabled, so that the region stays a region. Return the body."""
+        q, k, v = (x.requires_grad_(True) for x in _qkv())
+        captured = CapturedGraphs()
+        torch.compile(Checkpointed(inner), backend=_make_capture_backend(captured))(q, k, v)
+        result = PassManager(passes=[SdpaCausalMaskRewrite()])(captured.pre_aot_graph)
+        gm = result.graph_module
+        (hop,) = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.tag_activation_checkpoint
+        )
+        body = operator.attrgetter(hop.args[0].target)(gm)
+        body.graph.lint()
+        return _sdpa_node(body), result.modified
+
+    def test_a_causal_mask_in_the_region_is_rewritten(self):
+        node, modified = self._run(CausalMask())
+        assert modified is True
+        assert _fired(node)
+
+    def test_a_non_causal_mask_in_the_region_is_kept(self):
+        node, modified = self._run(BidirectionalMask())
+        assert modified is False
+        assert _kept(node)
 
 
 class TestNkiGate:

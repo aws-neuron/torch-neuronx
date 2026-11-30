@@ -178,6 +178,29 @@ TEST_F(KernelExecutionTest, XLAKernelCompilation) {
   EXPECT_THROW(kernel.CompileToNeff(), std::exception);
 }
 
+TEST_F(KernelExecutionTest, XLAKernelSchedulesWithLoadedModel) {
+  auto* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xABCD);
+  auto model = std::shared_ptr<nrt::ModelHandle>(fake_model, [](nrt::ModelHandle*) {});
+  auto* fake_input_set = reinterpret_cast<nrt::TensorSetHandle*>(0x1111);
+  auto* fake_output_set = reinterpret_cast<nrt::TensorSetHandle*>(0x2222);
+  NRT_STATUS nrt_status = NRT_SUCCESS;
+  nrt::SequenceId sequence_id = 0;
+
+  EXPECT_CALL(*mock_nrt_, nrt_load(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_nrt_, nrt_load_collectives(_, _, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_nrt_, nrt_allocate_tensor_set(_))
+      .WillOnce(DoAll(SetArgPointee<0>(fake_input_set), Return(NRT_SUCCESS)))
+      .WillOnce(DoAll(SetArgPointee<0>(fake_output_set), Return(NRT_SUCCESS)));
+  EXPECT_CALL(*mock_nrt_, nrt_destroy_tensor_set(_)).Times(2);
+  EXPECT_CALL(*mock_nrt_,
+              nrta_execute_schedule(fake_model, fake_input_set, fake_output_set, 0, &nrt_status, _))
+      .WillOnce(Return(NRT_SUCCESS));
+
+  XLACompilableKernelExecution kernel("xla_op", {}, {}, {}, {}, "cache_key", {0x01}, false, 0);
+
+  EXPECT_TRUE(kernel.ScheduleLoadedModel(model, &nrt_status, &sequence_id, 0));
+}
+
 TEST_F(KernelExecutionTest, CollectiveKernelConstruction) {
   std::vector<std::vector<int>> replica_groups = {{0, 1}};
   CollectiveDirectKernelExecution kernel(
@@ -338,6 +361,31 @@ TEST_F(KernelExecutionTest, CompilableKernelAccessors) {
 
   // Default optimization level should be -O1
   EXPECT_EQ(kernel.GetOptimizationLevel(), "-O1");
+}
+
+TEST_F(KernelExecutionTest, XLAGroupedMMDisablesBoundCheck) {
+  const std::string flag = "--disable-internal-gather-scatter-bound-check";
+  auto count = [&](const std::string& args) {
+    size_t n = 0;
+    for (size_t pos = args.find(flag); pos != std::string::npos; pos = args.find(flag, pos + 1)) {
+      ++n;
+    }
+    return n;
+  };
+  unsetenv("NEURON_CC_FLAGS");
+
+  EXPECT_EQ(count(XLACompilableKernelExecution::GetXLAAdditionalArgs("aten::_grouped_mm", false)),
+            1u);
+  EXPECT_EQ(count(XLACompilableKernelExecution::GetXLAAdditionalArgs("aten::mm", false)), 0u);
+  EXPECT_EQ(count(XLACompilableKernelExecution::GetXLAAdditionalArgs("", false)), 0u);
+
+  // A flag that NEURON_CC_FLAGS already sets is not added twice.
+  setenv("NEURON_CC_FLAGS", flag.c_str(), 1);
+  EXPECT_EQ(count(XLACompilableKernelExecution::GetXLAAdditionalArgs("aten::_grouped_mm", false)),
+            1u);
+  EXPECT_EQ(count(XLACompilableKernelExecution::GetXLAAdditionalArgs("aten::mm", false)), 1u);
+
+  unsetenv("NEURON_CC_FLAGS");
 }
 
 TEST_F(KernelExecutionTest, XLAEnvironmentVariableSupport) {
@@ -510,7 +558,7 @@ TEST_F(KernelExecutionTest, EventWaitKernelReadinessFollowsEvent) {
   EventDirectKernelExecution kernel("event_wait", event,
                                     EventDirectKernelExecution::EventAction::kWait, 0);
 
-  // Wait kernel is ready when event is not recorded (query returns true)
+  // An unrecorded event is ready.
   EXPECT_TRUE(kernel.IsReady());
 
   // Simulate event being recorded but not completed
@@ -525,6 +573,18 @@ TEST_F(KernelExecutionTest, EventWaitKernelReadinessFollowsEvent) {
 
   // Now wait kernel should be ready
   EXPECT_TRUE(kernel.IsReady());
+}
+
+// Verify that Schedule reports an incomplete event as an execution error.
+TEST_F(KernelExecutionTest, EventWaitKernelNotReadyThrowsExecutionRuntimeException) {
+  NeuronEvent event;
+  event.get_impl()->is_recorded.store(true, std::memory_order_release);
+  event.get_impl()->is_completed.store(false, std::memory_order_release);
+
+  EventDirectKernelExecution kernel("event_wait", event,
+                                    EventDirectKernelExecution::EventAction::kWait, 0);
+
+  EXPECT_THROW(kernel.Schedule(nullptr, nullptr, 0), torch_neuronx::ExecutionRuntimeException);
 }
 
 TEST_F(KernelExecutionTest, EventSignalKernelExecuteCompletesEvent) {
@@ -555,6 +615,77 @@ TEST_F(KernelExecutionTest, EventWaitKernelExecuteWhenReady) {
 
   // Execute should not throw when event is ready
   EXPECT_NO_THROW(kernel.Schedule(nullptr, nullptr, 0));
+}
+
+// The runtime worker readiness check must not throw on an errored event.
+TEST_F(KernelExecutionTest, EventErrorIsReadyWithoutThrowingOnRuntimePath) {
+  NeuronEvent event;
+  auto error = std::make_exception_ptr(std::runtime_error("The producer stream failed."));
+  event.complete_event_with_error(error);
+
+  EventDirectKernelExecution kernel("event_wait", event,
+                                    EventDirectKernelExecution::EventAction::kWait, 0);
+
+  // IsReady() runs on the runtime worker. A throw there would kill the worker,
+  // so the poisoned event must report ready and hold the error for Schedule().
+  EXPECT_TRUE(kernel.IsReady());
+  try {
+    kernel.Schedule(nullptr, nullptr, 0);
+    FAIL() << "Expected the producer stream error";
+  } catch (const std::runtime_error& caught_error) {
+    EXPECT_STREQ(caught_error.what(), "The producer stream failed.");
+  }
+}
+
+// The user-facing event entry points rethrow the stored event error.
+TEST_F(KernelExecutionTest, EventErrorPropagatesToUserOperations) {
+  NeuronEvent event(true);
+  auto error = std::make_exception_ptr(std::runtime_error("The producer stream failed."));
+  event.complete_event_with_error(error);
+
+  // Each user-facing entry point must raise the stall error. A silent success
+  // here would let the user read a tensor that the device never wrote.
+  EXPECT_THROW(event.query(), std::runtime_error);
+  EXPECT_THROW(event.synchronize(), std::runtime_error);
+  EXPECT_THROW(event.elapsed_time(event), std::runtime_error);
+}
+
+TEST_F(KernelExecutionTest, EventErrorWakesSynchronizeWaiter) {
+  NeuronEvent event;
+  event.get_impl()->is_recorded.store(true, std::memory_order_release);
+
+  auto waiter = std::async(std::launch::async, [&event] {
+    try {
+      event.synchronize();
+      return std::string();
+    } catch (const std::runtime_error& error) {
+      return std::string(error.what());
+    }
+  });
+  EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+
+  event.complete_event_with_error(
+      std::make_exception_ptr(std::runtime_error("The producer stream failed.")));
+
+  EXPECT_EQ(waiter.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(waiter.get(), "The producer stream failed.");
+}
+
+// The first completion wins; a later error cannot overwrite success.
+TEST_F(KernelExecutionTest, EventCompletionUsesFirstResult) {
+  // A late stream error must not turn a finished operation into a failure.
+  NeuronEvent successful_event;
+  successful_event.complete_event();
+  successful_event.complete_event_with_error(
+      std::make_exception_ptr(std::runtime_error("A late error occurred.")));
+  EXPECT_TRUE(successful_event.query());
+
+  // The reverse order matters too. A late completion must not hide the error.
+  NeuronEvent failed_event;
+  failed_event.complete_event_with_error(
+      std::make_exception_ptr(std::runtime_error("The first result failed.")));
+  failed_event.complete_event();
+  EXPECT_THROW(failed_event.query(), std::runtime_error);
 }
 
 TEST_F(KernelExecutionTest, EventKernelGetEventReturnsCorrectEvent) {
@@ -947,6 +1078,27 @@ TEST_F(KernelExecutionTest, CompileOnlyKernelEnvironmentVariables) {
   unsetenv("NEURON_COMPILER_OPT_LEVEL");
 }
 
+TEST_F(KernelExecutionTest, CompileOnlyKernelExtraArgs) {
+  std::vector<uint8_t> stablehlo_bytes = {0x53, 0x48, 0x4C, 0x4F};
+  unsetenv("NEURON_CC_FLAGS");
+
+  CompileOnlyKernelExecution plain("key", stablehlo_bytes, false);
+  CompileOnlyKernelExecution extra("key", stablehlo_bytes, false, CompileMode::kStandard,
+                                   "--extra-flag");
+  EXPECT_EQ(plain.GetAdditionalArgs().find("--extra-flag"), std::string::npos);
+  EXPECT_EQ(extra.GetAdditionalArgs(), plain.GetAdditionalArgs() + " --extra-flag");
+  EXPECT_EQ(extra.GetCompileKey(), "key");
+
+  // A flag that NEURON_CC_FLAGS already sets is not added twice.
+  setenv("NEURON_CC_FLAGS", "--extra-flag", 1);
+  CompileOnlyKernelExecution env_plain("key", stablehlo_bytes, false);
+  CompileOnlyKernelExecution env_extra("key", stablehlo_bytes, false, CompileMode::kStandard,
+                                       "--extra-flag");
+  EXPECT_EQ(env_extra.GetAdditionalArgs(), env_plain.GetAdditionalArgs());
+
+  unsetenv("NEURON_CC_FLAGS");
+}
+
 TEST_F(KernelExecutionTest, CompileOnlyKernelExplicitConfigOverridesEnv) {
   std::vector<uint8_t> stablehlo_bytes = {0x53, 0x48, 0x4C, 0x4F};
 
@@ -965,6 +1117,71 @@ TEST_F(KernelExecutionTest, CompileOnlyKernelExplicitConfigOverridesEnv) {
 
   unsetenv("NEURON_CC_FLAGS");
   unsetenv("NEURON_COMPILER_OPT_LEVEL");
+}
+
+TEST_F(KernelExecutionTest, CompileOnlyKernelCallerArgsComeLast) {
+  std::vector<uint8_t> bytes = {0x53, 0x48, 0x4C, 0x4F};
+  setenv("NEURON_CC_FLAGS", "--env-flag", 1);
+  setenv("NEURON_COMPILER_OPT_LEVEL", "-O3", 1);
+
+  CompileOnlyKernelExecution kernel("key", bytes, false, CompileMode::kStandard, "",
+                                    "--model-type=generic -O1 --scratchpad 'a b'");
+  CompileOnlyKernelExecution auto_cast_kernel("key2", bytes, false, CompileMode::kStandard, "",
+                                              "--auto-cast all");
+  unsetenv("NEURON_CC_FLAGS");
+  unsetenv("NEURON_COMPILER_OPT_LEVEL");
+
+  // The graph flags come after the defaults and NEURON_CC_FLAGS, as they are; neuronx-cc keeps
+  // the last --model-type and --auto-cast.
+  EXPECT_EQ(kernel.GetAdditionalArgs(),
+            "--model-type transformer --auto-cast=none --env-flag --model-type=generic -O1 "
+            "--scratchpad 'a b'");
+  EXPECT_EQ(auto_cast_kernel.GetAdditionalArgs(),
+            "--model-type transformer --auto-cast=none --env-flag --auto-cast all");
+  // The frontend tags base_cache_key with the graph flags; the kernel keeps it as it is.
+  EXPECT_EQ(kernel.GetCompileKey(), "key");
+}
+
+TEST_F(KernelExecutionTest, CompileOnlyKernelCallerArgsComeAfterExtraArgs) {
+  std::vector<uint8_t> bytes = {0x53, 0x48, 0x4C, 0x4F};
+  // extra_args keeps its rule (not added when NEURON_CC_FLAGS holds it). The graph flags come
+  // after it, as they are, even when a default or NEURON_CC_FLAGS holds the same text: a graph
+  // --auto-cast=none after NEURON_CC_FLAGS --auto-cast=all must be last, since neuronx-cc keeps the
+  // last value.
+  setenv("NEURON_CC_FLAGS", "--auto-cast=all --extra-flag", 1);
+  CompileOnlyKernelExecution kernel("key", bytes, false, CompileMode::kStandard, "--extra-flag",
+                                    "--auto-cast=none");
+  CompileOnlyKernelExecution both("key", bytes, false, CompileMode::kStandard, "--other-extra",
+                                  "-O1");
+  unsetenv("NEURON_CC_FLAGS");
+
+  EXPECT_EQ(kernel.GetAdditionalArgs(),
+            "--model-type transformer --auto-cast=none --auto-cast=all --extra-flag "
+            "--auto-cast=none");
+  EXPECT_EQ(both.GetAdditionalArgs(),
+            "--model-type transformer --auto-cast=none --auto-cast=all --extra-flag --other-extra "
+            "-O1");
+  // extra_args keeps main's rule wherever NEURON_CC_FLAGS holds it, also before other flags: a
+  // compile without compiler_args (a dynamic-NKI adapter) gets main's flags and persistent key.
+  setenv("NEURON_CC_FLAGS", "--extra-flag --other", 1);
+  CompileOnlyKernelExecution env_first("key", bytes, false, CompileMode::kStandard, "--extra-flag");
+  CompileOnlyKernelExecution env_first_plain("key", bytes, false);
+  unsetenv("NEURON_CC_FLAGS");
+  EXPECT_EQ(env_first.GetAdditionalArgs(), env_first_plain.GetAdditionalArgs());
+}
+
+TEST_F(KernelExecutionTest, CompileOnlyKernelWithoutCallerArgsKeepsDefaults) {
+  std::vector<uint8_t> bytes = {0x53, 0x48, 0x4C, 0x4F};
+  setenv("NEURON_CC_FLAGS", "--model-type=generic", 1);
+  unsetenv("NEURON_COMPILER_OPT_LEVEL");
+
+  // NEURON_CC_FLAGS gives the same flags as before, so the persistent keys do not change.
+  CompileOnlyKernelExecution kernel("key", bytes, false);
+  EXPECT_EQ(kernel.GetAdditionalArgs(),
+            "--model-type transformer --auto-cast=none --model-type=generic");
+  EXPECT_EQ(kernel.GetOptimizationLevel(), "-O2");
+
+  unsetenv("NEURON_CC_FLAGS");
 }
 
 TEST_F(KernelExecutionTest, CompileOnlyKernelDoesNotForceFmaFlag) {
@@ -1056,6 +1273,29 @@ TEST_F(KernelExecutionTest, NeffDirectKernelRequiresCompilation) {
 
   // RequiresCompilation returns true to force cache lookup
   EXPECT_TRUE(kernel.RequiresCompilation());
+}
+
+TEST_F(KernelExecutionTest, NeffDirectKernelSchedulesWithLoadedModel) {
+  auto* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xABCD);
+  auto model = std::shared_ptr<nrt::ModelHandle>(fake_model, [](nrt::ModelHandle*) {});
+  auto* fake_input_set = reinterpret_cast<nrt::TensorSetHandle*>(0x1111);
+  auto* fake_output_set = reinterpret_cast<nrt::TensorSetHandle*>(0x2222);
+  NRT_STATUS nrt_status = NRT_SUCCESS;
+  nrt::SequenceId sequence_id = 0;
+
+  EXPECT_CALL(*mock_nrt_, nrt_load(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_nrt_, nrt_load_collectives(_, _, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_nrt_, nrt_allocate_tensor_set(_))
+      .WillOnce(DoAll(SetArgPointee<0>(fake_input_set), Return(NRT_SUCCESS)))
+      .WillOnce(DoAll(SetArgPointee<0>(fake_output_set), Return(NRT_SUCCESS)));
+  EXPECT_CALL(*mock_nrt_, nrt_destroy_tensor_set(_)).Times(2);
+  EXPECT_CALL(*mock_nrt_,
+              nrta_execute_schedule(fake_model, fake_input_set, fake_output_set, 0, &nrt_status, _))
+      .WillOnce(Return(NRT_SUCCESS));
+
+  NeffDirectKernelExecution kernel("graph", "key", {}, {}, {}, {}, 0, false);
+
+  EXPECT_TRUE(kernel.ScheduleLoadedModel(model, &nrt_status, &sequence_id, 0));
 }
 
 TEST_F(KernelExecutionTest, WriteKernelBoolConstruction) {

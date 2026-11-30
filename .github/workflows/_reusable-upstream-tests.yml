@@ -8,7 +8,7 @@ name: PyTorch Upstream Test Suite
 # the same job as the matrix generator):
 #   compute-pytorch-upstream-matrix (Neuron gate runner)
 #     ↓ outputs matrix
-#   pytorch-upstream-test-suite (26 parallel trn2 nodes)
+#   pytorch-upstream-test-suite (24 trn2 nodes, plus one mandatory HostCC node)
 #     ↓ uploads per-node artifacts
 #   aggregate-pytorch-upstream (gate runner)
 #     ↓ downloads all artifacts, prints summary, writes GH job summary
@@ -53,7 +53,7 @@ on:
         description: >
           Override that forces the full dist config even when ``labels``
           is set. Used by the merge-queue gate to honor the
-          ``ciflow:run-full-suite`` manual PR label. Other callers
+          ``ciflow:full-suite`` manual PR label. Other callers
           leave it as default ``false`` and just pass empty ``labels``.
         required: false
         type: boolean
@@ -90,6 +90,21 @@ on:
           Upload the local NEFF cache back to the shared store after the run.
           Default false. Set true for main Nightly or main Dependency Guard.
           The runner permits uploads only from main.
+        required: false
+        type: boolean
+        default: false
+      standalone-dashboard-upload:
+        description: >
+          Upload the parquet under the exact ``custom-test-artifacts`` name.
+          Default true. Pass false when a caller consolidates suites into one
+          shared upload.
+        required: false
+        type: boolean
+        default: true
+      report-pytorch-crcr:
+        description: >
+          Report the aggregate result to the PyTorch CRCR HUD. Enable this only
+          for the full upstream suite in the scheduled main nightly workflow.
         required: false
         type: boolean
         default: false
@@ -208,6 +223,7 @@ jobs:
             export GITHUB_RUN_ID='${{ github.run_id }}'
             export GITHUB_SHA='${{ github.sha }}'
             python3 tests/pytorch_tests_native/runner/run_upstream_tests.py \
+              ${{ matrix.execution_args || '--execution-config streams' }} \
               --output-dir outputs/upstream_pytorch_artifacts \
               --total-timeout ${{ env.INTERNAL_COMPUTE_WORKLOAD_TIMEOUT }} \
               ${{ matrix.shard_args }} \
@@ -268,13 +284,49 @@ jobs:
           name: upstream-results-bundle
           path: ${{ runner.temp }}/upstream-results/
           retention-days: 30
-      # Artifact name ``custom-test-artifacts`` triggers the DevOps mirror
+      # Artifact name ``custom-test-artifacts`` triggers the artifact mirror
       # to copy contents to S3 verbatim. The directory tree inside becomes
-      # the S3 key suffix the Athena tables read from.
+      # the S3 key suffix the dashboard tables read from. A consolidating caller
+      # passes standalone-dashboard-upload false to get a plain intermediate.
       - name: Upload parquet to dashboard S3 prefix
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: custom-test-artifacts
+          name: ${{ inputs.standalone-dashboard-upload && 'custom-test-artifacts' || 'dashboard-parquet-upstream' }}
           path: ${{ runner.temp }}/upstream-results/custom-test-artifacts/
           retention-days: 30
+      - name: Upload the CRCR result
+        if: always() && inputs.report-pytorch-crcr
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytorch-crcr-upstream-result
+          path: ${{ runner.temp }}/upstream-results/pytorch_crcr_result.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report-pytorch-crcr:
+    name: Report the PyTorch upstream result
+    needs: [pytorch-upstream-test-suite, aggregate-pytorch-upstream]
+    if: always() && inputs.report-pytorch-crcr
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the CRCR result
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: pytorch-crcr-upstream-result
+          path: ${{ runner.temp }}/pytorch-crcr
+      - name: Prepare and report the CRCR result
+        uses: ./.github/actions/report-pytorch-crcr
+        with:
+          result-path: ${{ runner.temp }}/pytorch-crcr/pytorch_crcr_result.json
+          suite-result: ${{ needs.pytorch-upstream-test-suite.result }}
+          aggregate-result: ${{ needs.aggregate-pytorch-upstream.result }}
+          artifact-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          job-name: pytorch-upstream

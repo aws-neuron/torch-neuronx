@@ -73,6 +73,11 @@ std::optional<StrideDecompositionResult> DecomposeStrides(const at::Tensor& tens
                                                           const std::string& op_name, size_t index,
                                                           bool anchor_at_view_offset = false);
 
+/**
+ * @brief True for a dense permutation of a block below 4 GB that does not cover its whole storage.
+ */
+bool IsOffsetAnchoredTranspose(const at::Tensor& tensor);
+
 // ============================================================================
 // CREATORS: Detect transformation patterns from tensor properties
 // ============================================================================

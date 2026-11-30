@@ -270,212 +270,6 @@ class TestMarginLossDecompositionsE2E:
 
 
 # ---------------------------------------------------------------------------
-# _embedding_bag (+ .out)
-# ---------------------------------------------------------------------------
-
-
-class TestEmbeddingBagDecomposition:
-    """Unit tests for ``_embedding_bag``."""
-
-    def test_registered(self):
-        assert torch.ops.aten._embedding_bag.default in decompositions.neuron_decompositions
-        assert torch.ops.aten._embedding_bag.out in decompositions.neuron_decompositions
-
-    def test_sum_mode(self):
-        """Mode 0 (sum): output values match the manual per-bag sum."""
-        torch.manual_seed(0)
-        w = torch.randn(50, 8)
-        indices = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.long)
-        offsets = torch.tensor([0, 3, 6], dtype=torch.long)
-        output, offset2bag, bag_size, _ = decompositions._embedding_bag_impl(
-            w, indices, offsets, mode=0
-        )
-        # Bag 0: rows 1,2,3; Bag 1: rows 4,5,6; Bag 2: rows 7,8,9,10.
-        expected = torch.stack(
-            [
-                w[[1, 2, 3]].sum(0),
-                w[[4, 5, 6]].sum(0),
-                w[[7, 8, 9, 10]].sum(0),
-            ]
-        )
-        torch.testing.assert_close(output, expected)
-        # offset2bag maps each input position to its bag.
-        expected_o2b = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2, 2, 2], dtype=torch.long)
-        torch.testing.assert_close(offset2bag.to(torch.long), expected_o2b)
-        # bag_size is the count per bag.
-        torch.testing.assert_close(bag_size.to(torch.long), torch.tensor([3, 3, 4]))
-
-    def test_mean_mode(self):
-        """Mode 1 (mean): output is the per-bag mean of embeddings."""
-        torch.manual_seed(1)
-        w = torch.randn(20, 4)
-        indices = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.long)
-        offsets = torch.tensor([0, 2, 4], dtype=torch.long)
-        output, _, _, _ = decompositions._embedding_bag_impl(w, indices, offsets, mode=1)
-        expected = torch.stack(
-            [
-                w[[0, 1]].mean(0),
-                w[[2, 3]].mean(0),
-                w[[4, 5]].mean(0),
-            ]
-        )
-        torch.testing.assert_close(output, expected)
-
-    def test_max_mode_falls_through(self):
-        """Mode 2 (max) is not supported; returns ``NotImplemented``."""
-        w = torch.randn(20, 4)
-        indices = torch.tensor([0, 1], dtype=torch.long)
-        offsets = torch.tensor([0], dtype=torch.long)
-        assert decompositions._embedding_bag_impl(w, indices, offsets, mode=2) is NotImplemented
-
-    def test_include_last_offset(self):
-        """When ``include_last_offset=True`` the final offset is a sentinel."""
-        torch.manual_seed(2)
-        w = torch.randn(10, 4)
-        indices = torch.tensor([0, 1, 2, 3], dtype=torch.long)
-        offsets = torch.tensor([0, 2, 4], dtype=torch.long)  # 2 bags, last=sentinel
-        output, _, bag_size, _ = decompositions._embedding_bag_impl(
-            w, indices, offsets, mode=0, include_last_offset=True
-        )
-        assert output.shape == (2, 4)
-        torch.testing.assert_close(bag_size.to(torch.long), torch.tensor([2, 2]))
-
-
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
-class TestEmbeddingBagDecompositionE2E:
-    def test_e2e_sum(self):
-        aten = torch.ops.aten
-        w = torch.randn(50, 8, device="neuron")
-        idx = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.long, device="neuron")
-        off = torch.tensor([0, 3, 6], dtype=torch.long, device="neuron")
-
-        def fn(w, i, o):
-            return aten._embedding_bag(w, i, o, False, 0, False, None, False, -1)
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off)
-        ref_output = torch.stack(
-            [
-                w.cpu()[[1, 2, 3]].sum(0),
-                w.cpu()[[4, 5, 6]].sum(0),
-                w.cpu()[[7, 8, 9, 10]].sum(0),
-            ]
-        )
-        torch.testing.assert_close(r[0].cpu(), ref_output, atol=1e-4, rtol=1e-4)
-
-    def test_e2e_per_sample_weights(self):
-        """per_sample_weights scales each embedding row before bag reduction."""
-        aten = torch.ops.aten
-        torch.manual_seed(0)
-        w = torch.randn(50, 8, device="neuron")
-        idx = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long, device="neuron")
-        off = torch.tensor([0, 3], dtype=torch.long, device="neuron")
-        psw = torch.tensor([0.5, 1.0, 2.0, 1.0, 0.5, 1.5], device="neuron")
-
-        def fn(w, i, o, ps):
-            return aten._embedding_bag(w, i, o, False, 0, False, ps, False, -1)
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off, psw)
-        # Reference: manually weight and sum.
-        w_cpu = w.cpu()
-        psw_cpu = psw.cpu()
-        ref_bag0 = w_cpu[1] * psw_cpu[0] + w_cpu[2] * psw_cpu[1] + w_cpu[3] * psw_cpu[2]
-        ref_bag1 = w_cpu[4] * psw_cpu[3] + w_cpu[5] * psw_cpu[4] + w_cpu[6] * psw_cpu[5]
-        ref_output = torch.stack([ref_bag0, ref_bag1])
-        torch.testing.assert_close(r[0].cpu(), ref_output, atol=1e-4, rtol=1e-4)
-
-    def test_e2e_padding_idx(self):
-        """padding_idx >= 0 zeros out padded rows and adjusts bag_size."""
-        aten = torch.ops.aten
-        torch.manual_seed(0)
-        w = torch.randn(50, 8, device="neuron")
-        # Indices include padding_idx=0 which should be excluded from the sum.
-        idx = torch.tensor([0, 1, 2, 0, 3, 4], dtype=torch.long, device="neuron")
-        off = torch.tensor([0, 3], dtype=torch.long, device="neuron")
-
-        def fn(w, i, o):
-            return aten._embedding_bag(w, i, o, False, 0, False, None, False, 0)
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off)
-        # Reference: padding_idx=0 means row 0 is zeroed out.
-        w_cpu = w.cpu()
-        ref_bag0 = w_cpu[1] + w_cpu[2]  # index 0 is padding, excluded
-        ref_bag1 = w_cpu[3] + w_cpu[4]  # index 0 is padding, excluded
-        ref_output = torch.stack([ref_bag0, ref_bag1])
-        torch.testing.assert_close(r[0].cpu(), ref_output, atol=1e-4, rtol=1e-4)
-
-    def test_e2e_out_variant(self):
-        """The ``.out`` overload writes into caller-provided buffers."""
-        aten = torch.ops.aten
-        torch.manual_seed(0)
-        w = torch.randn(50, 8, device="neuron")
-        idx = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long, device="neuron")
-        off = torch.tensor([0, 3], dtype=torch.long, device="neuron")
-        out0 = torch.empty(2, 8, device="neuron")
-        out1 = torch.empty(6, dtype=torch.long, device="neuron")
-        out2 = torch.empty(2, dtype=torch.long, device="neuron")
-        out3 = torch.empty(0, dtype=torch.long, device="neuron")
-
-        def fn(w, i, o, o0, o1, o2, o3):
-            return aten._embedding_bag.out(
-                w,
-                i,
-                o,
-                False,
-                0,
-                False,
-                None,
-                False,
-                -1,
-                out0=o0,
-                out1=o1,
-                out2=o2,
-                out3=o3,
-            )
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off, out0, out1, out2, out3)
-        # Validate against the .default overload.
-        ref = aten._embedding_bag(w.cpu(), idx.cpu(), off.cpu(), False, 0, False, None, False, -1)
-        torch.testing.assert_close(r[0].cpu(), ref[0], atol=1e-4, rtol=1e-4)
-
-    def test_e2e_mean_mode(self):
-        """Mode 1 (mean) divides by bag_size — exercises the denom path."""
-        aten = torch.ops.aten
-        torch.manual_seed(0)
-        w = torch.randn(50, 8, device="neuron")
-        idx = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.long, device="neuron")
-        off = torch.tensor([0, 3], dtype=torch.long, device="neuron")
-
-        def fn(w, i, o):
-            return aten._embedding_bag(w, i, o, False, 1, False, None, False, -1)
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off)
-        w_cpu = w.cpu()
-        ref_bag0 = w_cpu[[1, 2, 3]].mean(0)
-        ref_bag1 = w_cpu[[4, 5, 6]].mean(0)
-        ref_output = torch.stack([ref_bag0, ref_bag1])
-        torch.testing.assert_close(r[0].cpu(), ref_output, atol=1e-4, rtol=1e-4)
-
-    def test_e2e_include_last_offset(self):
-        """include_last_offset=True uses the final offset as a sentinel."""
-        aten = torch.ops.aten
-        torch.manual_seed(0)
-        w = torch.randn(50, 8, device="neuron")
-        idx = torch.tensor([1, 2, 3, 4], dtype=torch.long, device="neuron")
-        # 2 bags: [0, 2) and [2, 4); last element (4) is the sentinel.
-        off = torch.tensor([0, 2, 4], dtype=torch.long, device="neuron")
-
-        def fn(w, i, o):
-            return aten._embedding_bag(w, i, o, False, 0, False, None, True, -1)
-
-        r = torch.compile(fn, backend="neuron", fullgraph=True)(w, idx, off)
-        w_cpu = w.cpu()
-        ref_bag0 = w_cpu[1] + w_cpu[2]
-        ref_bag1 = w_cpu[3] + w_cpu[4]
-        ref_output = torch.stack([ref_bag0, ref_bag1])
-        torch.testing.assert_close(r[0].cpu(), ref_output, atol=1e-4, rtol=1e-4)
-
-
-# ---------------------------------------------------------------------------
 # count_nonzero
 # ---------------------------------------------------------------------------
 
@@ -635,3 +429,43 @@ class TestPutDecompositionE2E:
         expected[1] = 10.0
         expected[4] = 20.0
         torch.testing.assert_close(r, expected)
+
+
+class TestNewZerosWithSameFeatureMetaDecomposition:
+    """Unit tests for the ``_new_zeros_with_same_feature_meta`` decomposition."""
+
+    def test_registered(self):
+        op = torch.ops.aten._new_zeros_with_same_feature_meta.default
+        assert op in decompositions.neuron_decompositions
+
+    @pytest.mark.parametrize("transpose", [False, True])
+    def test_matches_aten(self, transpose):
+        tangent = torch.randn(2, 3)
+        primal = torch.randn(3, 2, dtype=torch.float64)
+        primal = primal.t() if transpose else primal.reshape(2, 3)
+        result = decompositions._new_zeros_with_same_feature_meta_decomp(tangent, primal)
+        expected = torch.ops.aten._new_zeros_with_same_feature_meta(tangent, primal)
+        torch.testing.assert_close(result, expected)
+        assert result.stride() == expected.stride()
+
+    def test_batch_dims_not_implemented(self):
+        tangent = torch.randn(4, 2, 3)
+        primal = torch.randn(2, 3)
+        result = decompositions._new_zeros_with_same_feature_meta_decomp(tangent, primal, 1)
+        assert result is NotImplemented
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestNewZerosWithSameFeatureMetaDecompositionE2E:
+    def test_e2e_matches_cpu(self):
+        """A graph with the op compiles in one graph. Before the decomposition, it did not lower."""
+
+        def fn(tangent, primal):
+            zeros = torch.ops.aten._new_zeros_with_same_feature_meta(tangent, primal)
+            return zeros.copy_(tangent) * primal.cos()
+
+        tangent = torch.randn(2, 3)
+        primal = torch.randn(2, 3)
+        compiled = torch.compile(fn, backend="neuron", fullgraph=True)
+        out = compiled(tangent.to("neuron"), primal.to("neuron")).cpu()
+        torch.testing.assert_close(out, fn(tangent, primal), rtol=1e-4, atol=1e-4)

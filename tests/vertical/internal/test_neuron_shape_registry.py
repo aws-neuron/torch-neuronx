@@ -823,13 +823,13 @@ class TestNeuronOpInfo:
 
     def test_registry_entries_capped_to_top_n_by_size(self, monkeypatch):
         """_registry_entries caps at ``NEURON_MAX_SHAPES_PER_OP`` env var
-        (default 10), keeping the largest tensors first."""
+        (default 6), keeping the largest tensors first."""
         from .neuron_shape_registry import SHAPE_REGISTRY, max_tensor_elems
 
-        # Use a real aten op (valid schema) that has no pre-registered
-        # entries in the defaults file so the test controls the full set.
+        # Use a real aten op (valid schema) and start from an empty entry set, so
+        # the test controls the full set. monkeypatch restores the real entries.
         op_name = "aten::i0"
-        assert not SHAPE_REGISTRY.get(op_name), "precondition: op has no prior entries"
+        monkeypatch.setitem(SHAPE_REGISTRY._entries, op_name, {})
 
         # Register shapes of strictly increasing numel.
         registered_sides = (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
@@ -873,3 +873,31 @@ class TestNeuronOpInfo:
         monkeypatch.setenv("NEURON_MAX_SHAPES_PER_OP", "-1")
         entries = info._registry_entries()
         assert len(entries) == len(registered_sides)
+
+    def test_registry_entries_keep_model_before_builtin(self, monkeypatch):
+        """The cap ranks model-traced shapes before builtin defaults.
+
+        A model shape must not be dropped in favor of a larger builtin default.
+        """
+        from .neuron_shape_registry import SHAPE_REGISTRY
+
+        op_name = "aten::lgamma"
+
+        # Builtin defaults with LARGE tensors.
+        for side in (256, 512):
+            SHAPE_REGISTRY.register(
+                op_name, arg_shapes={"self": (side, side)}, source=BUILTIN_SOURCE, count=1
+            )
+        # Model-traced shapes with SMALL tensors.
+        for side in (2, 4, 8):
+            SHAPE_REGISTRY.register(
+                op_name, arg_shapes={"self": (side, side)}, source=f"trace_{side}", count=1
+            )
+
+        info = self.NeuronOpInfo.from_schema(op_name)
+
+        # Cap below the total: model shapes survive, larger builtins get dropped.
+        monkeypatch.setenv("NEURON_MAX_SHAPES_PER_OP", "3")
+        entries = info._registry_entries()
+        assert len(entries) == 3
+        assert all(any(s != BUILTIN_SOURCE for s in e.sources) for e in entries)

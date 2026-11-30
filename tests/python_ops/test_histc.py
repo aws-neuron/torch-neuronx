@@ -11,6 +11,15 @@ from tests.utils.neuron_test_utils import (
 )
 
 
+def _non_finite_data(dtype):
+    x = torch.rand(4, 50, generator=torch.Generator().manual_seed(0)) * 6 - 3
+    x.view(-1)[:6] = torch.tensor([float("nan"), float("inf"), float("-inf"), 2.0, -2.0, 0.0])
+    x[1, ::7] = float("nan")
+    x[2, ::5] = float("inf")
+    x[3, ::6] = float("-inf")
+    return x.to(dtype)
+
+
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
 class TestHistc:
     """Test suite for histc operation."""
@@ -159,3 +168,97 @@ class TestHistc:
 
             torch.testing.assert_close(neuron_result.cpu(), cpu_result)
             assert_op_runs_on_neuron("aten::histc")
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("lo, hi", [(-10, 10), (-10, 0), (-3, 7.5)])
+    def test_histc_matches_cpu_bins(self, device, dtype, lo, hi):
+        """Each value goes into the same bin as on CPU.
+
+        CPU computes (x - min) * bins / (max - min) in the input dtype and rounds after each
+        step. For float16 that rounding moves values near a bin edge into the next bin.
+        """
+        g = torch.Generator().manual_seed(0)
+        x = (torch.rand(5, 400, generator=g) * 18 - 9).to(dtype)
+        with track_neuron_ops():
+            result = torch.histc(x.to(device), bins=100, min=lo, max=hi)
+            assert_op_runs_on_neuron("aten::histc")
+        assert torch.equal(result.cpu(), torch.histc(x, bins=100, min=lo, max=hi))
+
+    @pytest.mark.parametrize("dtype, bins", [(torch.bfloat16, 257), (torch.float16, 2049)])
+    def test_histc_bins_rounded_to_input_dtype(self, device, dtype, bins):
+        """CPU multiplies by ``bins`` converted to the input dtype (257 -> 256 in bfloat16)."""
+        g = torch.Generator().manual_seed(0)
+        x = (torch.rand(2000, generator=g) * 18 - 9).to(dtype)
+        with track_neuron_ops():
+            result = torch.histc(x.to(device), bins=bins, min=-10, max=0)
+            assert_op_runs_on_neuron("aten::histc")
+        assert torch.equal(result.cpu(), torch.histc(x, bins=bins, min=-10, max=0))
+
+    def test_histc_float16_scaled_offset_past_max_keeps_true_bin(self, device):
+        """``(x - min) * bins`` above 65504 still lands in the true bin."""
+        x = torch.arange(-995, 1000, 20).to(torch.float16)
+        with track_neuron_ops():
+            result = torch.histc(x.to(device), bins=100, min=-1000, max=1000)
+            assert_op_runs_on_neuron("aten::histc")
+        # CPU computes the product in float16, overflows to inf, and counts these values in bin 0.
+        assert torch.equal(result.cpu(), torch.ones(100, dtype=torch.float16))
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_histc_non_finite_data_explicit_range_matches_cpu(self, device, dtype):
+        """NaN and +-inf data with a finite explicit range are not counted, as on CPU."""
+        x = _non_finite_data(dtype)
+        with track_neuron_ops():
+            result = torch.histc(x.to(device), bins=10, min=-2, max=2)
+            assert_op_runs_on_neuron("aten::histc")
+        expected = torch.histc(x, bins=10, min=-2, max=2)
+        assert expected.sum() == (x.abs() <= 2).sum()
+        assert torch.equal(result.cpu(), expected)
+
+    @pytest.mark.parametrize("value", [3.0, -1.5])
+    def test_histc_all_equal_values(self, device, value):
+        """All-equal input with auto range counts every value in the middle bin."""
+        x = torch.full((7,), value)
+        with track_neuron_ops():
+            result = torch.histc(x.to(device), bins=5)
+            assert_op_runs_on_neuron("aten::histc")
+        assert torch.equal(result.cpu(), torch.histc(x, bins=5))
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [1.0, float("inf")],
+            [float("-inf"), 0.0],
+            [float("inf"), float("inf")],
+            [1.0, float("nan")],
+        ],
+    )
+    def test_histc_non_finite_auto_range_raises(self, device, values):
+        """An automatic range that is not finite raises the ATen error, as on CPU."""
+        x = torch.tensor(values)
+        with pytest.raises(RuntimeError, match=r"range of \[.*\] is not finite"):
+            torch.histc(x, bins=4)
+        with pytest.raises(RuntimeError, match=r"range of \[.*\] is not finite"):
+            torch.histc(x.to(device), bins=4)
+
+    @pytest.mark.parametrize(
+        "lo, hi, message",
+        [
+            (float("-inf"), 0.0, r"range of \[-inf, 0\] is not finite"),
+            (0.0, float("inf"), r"range of \[0, inf\] is not finite"),
+        ],
+    )
+    def test_histc_non_finite_explicit_range_raises(self, device, lo, hi, message):
+        """An explicit infinite bound raises the ATen error, as on CPU."""
+        x = torch.tensor([0.0, 1.0, 3.0])
+        with pytest.raises(RuntimeError, match=message):
+            torch.histc(x, bins=4, min=lo, max=hi)
+        with pytest.raises(RuntimeError, match=message):
+            torch.histc(x.to(device), bins=4, min=lo, max=hi)
+
+    def test_histc_nan_explicit_range_raises(self, device):
+        """An explicit NaN bound raises the ATen error, as on CPU."""
+        x = torch.tensor([0.0, 1.0, 3.0])
+        with pytest.raises(RuntimeError, match=r"range of \[nan, 1\] is not finite"):
+            torch.histc(x, bins=4, min=float("nan"), max=1.0)
+        with pytest.raises(RuntimeError, match=r"range of \[nan, 1\] is not finite"):
+            torch.histc(x.to(device), bins=4, min=float("nan"), max=1.0)

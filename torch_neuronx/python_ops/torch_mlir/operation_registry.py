@@ -1,5 +1,7 @@
 """Single-source operation registration system for torch-mlir backend."""
 
+import contextlib
+import contextvars
 import inspect
 from collections.abc import Callable
 from enum import Enum
@@ -22,6 +24,64 @@ _SKIP_CACHE = {
 }
 
 
+# The caller's arguments (before the C++ dispatcher's downcast) for the
+# preprocessing function that is running, or for the implementation that
+# TorchMlirKernel.lower traces. The dispatcher widens int8/uint8/int16 (and
+# float64) inputs and turns a Python scalar into a 0-d tensor before lowering.
+_LOGICAL_ARGS = contextvars.ContextVar("_LOGICAL_ARGS", default=None)
+
+
+@contextlib.contextmanager
+def logical_args(args):
+    """Make ``args`` the caller's arguments for ``logical_arg`` and ``logical_arg_dtype``.
+
+    Args:
+        args (tuple | None): The positional arguments the caller passed, before any
+            dispatcher downcast. ``None`` records no arguments.
+
+    Yields:
+        None
+    """
+    token = _LOGICAL_ARGS.set(args)
+    try:
+        yield
+    finally:
+        _LOGICAL_ARGS.reset(token)
+
+
+def logical_arg(index, default):
+    """Return the caller's positional arg ``index``.
+
+    Args:
+        index (int): Position of the argument.
+        default (Any): Value to return when no caller arguments are recorded.
+
+    Returns:
+        Any: The argument the caller passed (a Python scalar stays a Python scalar), or
+            ``default``.
+    """
+    args = _LOGICAL_ARGS.get()
+    if args is not None and index < len(args):
+        return args[index]
+    return default
+
+
+def logical_arg_dtype(index, default):
+    """Return the caller's dtype of positional tensor arg ``index``.
+
+    Args:
+        index (int): Position of the tensor argument.
+        default (torch.dtype): Dtype to return when no caller arguments are recorded.
+
+    Returns:
+        torch.dtype: The dtype the caller passed, before any dispatcher downcast.
+    """
+    args = _LOGICAL_ARGS.get()
+    if args is not None and index < len(args) and isinstance(args[index], torch.Tensor):
+        return args[index].dtype
+    return default
+
+
 # Global registry to collect decorated operations
 _PENDING_OPERATIONS = []
 
@@ -37,6 +97,9 @@ def register_aten(
     translate_args_fn: Callable | None = None,
     error_handler: Callable | None = None,
     lowering_result_transform: Callable | None = None,
+    cache_if_set_argnames: tuple[str, ...] | None = None,
+    broadcast_fn: Callable | None = None,
+    cpu_fallback_if: Callable | None = None,
 ):
     """Register torch-mlir implementations and return their decorator.
 
@@ -51,13 +114,26 @@ def register_aten(
         translate_args_fn (Callable, optional): Wrapper argument translator. Defaults to ``None``.
         error_handler (Callable, optional): Matching device-fault handler. Defaults to ``None``.
         lowering_result_transform (Callable, optional): Metadata transform. Defaults to ``None``.
+        cache_if_set_argnames (tuple[str, ...], optional): For a ``VALUE_DEPENDENT`` op, the
+            static kwargs that make a call shape-only when all are not ``None``. Such a call is
+            cached like a ``SHAPE_ONLY`` op. Defaults to ``None``.
+        broadcast_fn (Callable, optional): Eager handler for a functional overload. C++ calls
+            it when a tensor argument has a dim of size > 1 and stride 0, before ``PreprocessArgs``
+            makes the argument dense. It returns one tensor, or ``None`` to continue the normal
+            dispatch. Defaults to ``None``.
+        cpu_fallback_if (Callable, optional): Predicate over the original ATen args. On a
+            dispatch-cache miss, True runs the call on CPU in every build, and the cache keeps
+            that choice for the cache key. Defaults to ``None``.
 
     Returns:
         Callable: Decorator that registers the wrapped function and returns it
         unchanged.
 
     Raises:
-        ValueError: If ``preprocessing`` is not a ``Preprocessing`` member.
+        ValueError: If ``preprocessing`` is not a ``Preprocessing`` member, if a
+            ``cache_if_set_argnames`` name is not a static argname of a ``VALUE_DEPENDENT`` op
+            or a parameter of the decorated function, or if ``broadcast_fn`` is set with
+            ``skip_dispatch_registration``.
     """
     if isinstance(operations, str):
         operations = [operations]
@@ -66,6 +142,18 @@ def register_aten(
         raise ValueError(
             "preprocessing must be a Preprocessing member (SHAPE_ONLY or "
             f"VALUE_DEPENDENT), got {preprocessing!r}"
+        )
+    if cache_if_set_argnames:
+        not_static = set(cache_if_set_argnames) - set(static_argnames or ())
+        if preprocessing is not Preprocessing.VALUE_DEPENDENT or not_static:
+            raise ValueError(
+                f"cache_if_set_argnames={cache_if_set_argnames!r} is not valid. Use it only with "
+                "Preprocessing.VALUE_DEPENDENT, and put each name in static_argnames."
+            )
+    if broadcast_fn is not None and skip_dispatch_registration:
+        raise ValueError(
+            "broadcast_fn needs dispatch registration. Remove skip_dispatch_registration or "
+            "broadcast_fn."
         )
 
     def decorator(func: Callable):
@@ -80,6 +168,12 @@ def register_aten(
         """
         func_name = func.__name__
         signature = inspect.signature(func)
+        unknown = set(cache_if_set_argnames or ()) - set(signature.parameters)
+        if unknown:
+            raise ValueError(
+                f"cache_if_set_argnames names {sorted(unknown)} are not parameters of "
+                f"{func_name}. Use the argument names of the ATen schema."
+            )
 
         # Store registration info for each operation
         for op_name in operations:
@@ -93,8 +187,11 @@ def register_aten(
                 "static_argnames": static_argnames,
                 "preprocessing": preprocessing,
                 "lowering_result_transform": lowering_result_transform,
+                "broadcast_fn": broadcast_fn,
                 "validate_static_inputs": validate_static_inputs,
                 "translate_args_fn": translate_args_fn,
+                "cache_if_set_argnames": cache_if_set_argnames,
+                "cpu_fallback_if": cpu_fallback_if,
             }
 
             # Phase 1: Add to torch-mlir registry immediately
@@ -269,8 +366,13 @@ def _make_preprocessing_lower(
             validation_kwargs = original_kwargs if original_kwargs is not None else kwargs
             validate_fn(*validation_args, **validation_kwargs)
 
-        # Run preprocessing on the downcasted args
-        result = torch_fn(*args, **kwargs)
+        # Run preprocessing on the downcasted args. The caller's args stay
+        # readable through logical_arg_dtype.
+        token = _LOGICAL_ARGS.set(original_args)
+        try:
+            result = torch_fn(*args, **kwargs)
+        finally:
+            _LOGICAL_ARGS.reset(token)
         if len(result) == 4:
             compute_fn, new_args, new_kwargs, _ = result
         else:
@@ -343,6 +445,8 @@ def _make_preprocessing_lower(
             # min==max==0, one_hot raw num_classes==-1), so the raw-args dispatch key
             # cannot tell two such calls apart. Key on the preprocessed args instead.
             reuse_dispatch_key=reuse_dispatch_key,
+            # The factory can return new tensors. C++ binds the ATen args, not these tensors.
+            broadcast_int64=False,
             **new_kwargs,
         )
 
@@ -412,7 +516,8 @@ def finalize_registrations_cpp(verbose: bool = False):
 
     Note:
         Registration installs a Python fallback and lowering callback. Cache hits execute in C++;
-        value-dependent preprocessing bypasses the cache and lowers every invocation.
+        value-dependent preprocessing bypasses the cache and lowers every invocation, unless
+        every ``cache_if_set_argnames`` argument is set.
     """
     if not _PENDING_OPERATIONS:
         return 0
@@ -511,9 +616,18 @@ def finalize_registrations_cpp(verbose: bool = False):
             # lower_func: on cache miss, C++ passes both downcasted and original
             # args, and lower_func infers output dtypes at original precision
             # inside the single Python call. A VALUE_DEPENDENT op re-lowers every
-            # call instead of caching the dispatch entry.
+            # call unless every cache_if_set_argnames argument is set.
             mode = reg_info.get("preprocessing")
             skip_cache = mode is not None and _SKIP_CACHE[mode]
+            # C++ calls these functions also on a dispatch record hit, which can occur inside a
+            # torch.compile region. Dynamo must not trace them there, as for lower_func.
+            cpu_fallback_if = reg_info.get("cpu_fallback_if")
+            if cpu_fallback_if is not None:
+                cpu_fallback_if = torch._dynamo.disable(cpu_fallback_if)
+            validate_inputs = torch._dynamo.disable(validate_fn) if validate_fn else None
+            broadcast_fn = reg_info.get("broadcast_fn")
+            if broadcast_fn is not None:
+                broadcast_fn = torch._dynamo.disable(broadcast_fn)
             try:
                 _C._register_neuron_op(
                     op_name,
@@ -523,6 +637,10 @@ def finalize_registrations_cpp(verbose: bool = False):
                     list(static_argnames) if static_argnames else [],
                     skip_cache,
                     lowering_result_transform=reg_info.get("lowering_result_transform"),
+                    cache_if_set_argnames=list(reg_info.get("cache_if_set_argnames") or ()),
+                    broadcast_fn=broadcast_fn,
+                    cpu_fallback_if=cpu_fallback_if,
+                    validate_inputs=validate_inputs,
                 )
                 registered_count += 1
 

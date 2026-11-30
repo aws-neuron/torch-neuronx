@@ -3,18 +3,21 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <optional>
 
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/cache/CacheUtils.h"
 #include "torch_neuronx/csrc/core/cache/CompilationCacheKey.h"
 #include "torch_neuronx/csrc/core/compilation/CompilerDebugUtils.h"
 #include "torch_neuronx/csrc/core/compilation/LocalCompilationBackend.h"
 #include "torch_neuronx/csrc/core/compilation/NeuronCompiler.h"
 #include "torch_neuronx/csrc/core/compilation/service/ServiceCompilationBackend.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
+#include "torch_neuronx/csrc/core/precompiled/PrecompiledLibrary.h"
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
 
@@ -23,6 +26,17 @@ namespace at::neuron {
 namespace {
 
 constexpr uint8_t kWrappedHloSidecarVersion = 1;
+
+void InvokeCompilationCallback(const std::function<void(bool, const std::string&)>& callback,
+                               bool success, const std::string& error) {
+  try {
+    callback(success, error);
+  } catch (const std::exception& e) {
+    TORCH_NEURONX_ERROR("Compilation callback failed:", e.what());
+  } catch (...) {
+    TORCH_NEURONX_ERROR("Compilation callback failed with an unknown exception");
+  }
+}
 
 std::vector<uint8_t> EncodeWrappedHloSidecar(const std::vector<uint8_t>& payload) {
   std::vector<uint8_t> encoded;
@@ -37,6 +51,32 @@ std::optional<std::vector<uint8_t>> DecodeWrappedHloSidecar(const std::vector<ui
     return std::nullopt;  // corrupt/legacy sidecar -> treat as absent (recompile)
   }
   return std::vector<uint8_t>(stored.begin() + 1, stored.end());
+}
+
+// One compile key can compile under several compiler configs, and each config gives a
+// different NEFF. The hint name holds both.
+std::string HintStorageName(const CompilationCacheKey& key) {
+  return cache_utils::HashCacheKeyString(key.GetKey() + '\xff' + key.BuildCompilerExtension());
+}
+
+bool IsWellFormedPersistentKey(const std::string& value) {
+  return value.size() == 32 && std::all_of(value.begin(), value.end(),
+                                           [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+uint64_t OwnerOpId(const CompilableKernelExecution& kernel_execution) {
+  return kernel_execution.GetTimeline().op_id.load(std::memory_order_relaxed);
+}
+
+void MarkCompileFailed(KernelTimeline& timeline) {
+  timeline.SetOutcome(CompileOutcome::kFailed);
+  // A backend start without an end means that the backend call stopped with an error. Count
+  // only this case: a cancelled compilation or a cached failure ran no failed backend call.
+  if (timeline.backend_start_ns.load(std::memory_order_relaxed) > 0 &&
+      timeline.backend_end_ns.load(std::memory_order_relaxed) == 0) {
+    TORCH_NEURONX_COUNTER("CompilationCache.CompilationFailures", 1);
+    KernelTimeline::Mark(timeline.backend_end_ns);
+  }
 }
 
 }  // namespace
@@ -92,8 +132,14 @@ CompilationCache::CompilationCache() {
   if (!PersistentCacheBackend::IsCachingDisabled()) {
     try {
       persistent_cache_ = std::make_unique<PersistentCacheBackend>();
+      persistent_cache_->SetReadFallback([](const std::string& key) {
+        return precompiled::Library::Instance().Read(precompiled::Store::kNeff, key);
+      });
       wrapped_hlo_cache_ =
           std::make_unique<PersistentCacheBackend>(std::string(".wrapped_neff_hlo"));
+      if (utils::GetHloCacheMode() == utils::HloCacheMode::kReadHint) {
+        hint_cache_ = std::make_unique<PersistentCacheBackend>(std::string(".hint"));
+      }
     } catch (const std::exception& e) {
       TORCH_NEURONX_WARN(
           "Failed to initialize persistent cache backend, continuing without "
@@ -101,6 +147,7 @@ CompilationCache::CompilationCache() {
           "error=", e.what());
       persistent_cache_ = nullptr;
       wrapped_hlo_cache_ = nullptr;
+      hint_cache_ = nullptr;
     }
   }
 
@@ -176,33 +223,46 @@ std::vector<CompilationCache::CacheEntryInfo> CompilationCache::GetCacheEntries(
 }
 
 void CompilationCache::ClearInMemoryCache() {
+  decltype(pending_compilations_) cancelled;
+  const std::string error = "Cache cleared while compilation was pending";
   std::unique_lock<std::shared_mutex> lock(cache_mutex_);
 
   // Cancel any pending compilations by setting exceptions.
   for (auto& [key, pending] : pending_compilations_) {
     try {
-      pending.promise->set_exception(std::make_exception_ptr(
-          std::runtime_error("Cache cleared while compilation was pending")));
+      pending.promise->set_exception(std::make_exception_ptr(std::runtime_error(error)));
     } catch (...) {
       // Ignore exceptions if promise is already fulfilled.
     }
   }
 
   cache_.clear();
-  pending_compilations_.clear();
-  persistent_key_hints_.clear();
+  cancelled.swap(pending_compilations_);
+  // Keep persistent_key_hints_. Each hint names a NEFF that stays on disk, and a key with
+  // no IR resolves that NEFF only through the hint.
 
   // Reset in-memory cache metrics
   auto* arena = metrics::NeuronMetricsArena::Get();
   if (auto* counter = arena->GetCounter("CompilationCache.InMemoryHits")) counter->Clear();
   if (auto* counter = arena->GetCounter("CompilationCache.InMemoryMisses")) counter->Clear();
+  if (auto* counter = arena->GetCounter("CompilationCache.WaitedPending")) counter->Clear();
   if (auto* counter = arena->GetCounter("CompilationCache.Evictions")) counter->Clear();
   if (auto* metric = arena->GetMetric("CompilationCache.MemoryUsage")) metric->Clear();
+  lock.unlock();
+  for (auto& [key, pending] : cancelled) {
+    for (auto& callback : pending.callbacks) callback(nullptr, error);
+  }
 }
 
 void CompilationCache::ClearPersistentCache() {
   if (persistent_cache_) {
     persistent_cache_->Clear();
+    if (hint_cache_) hint_cache_->Clear();
+    {
+      // The NEFF files are gone, so every hint is stale.
+      std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+      persistent_key_hints_.clear();
+    }
     // Clear persistent cache metrics
     auto* arena = metrics::NeuronMetricsArena::Get();
     if (auto* counter = arena->GetCounter("CompilationCache.PersistentHits")) counter->Clear();
@@ -217,7 +277,11 @@ void CompilationCache::Clear() {
   // Clear total compilations and compilation time metrics
   auto* arena = metrics::NeuronMetricsArena::Get();
   if (auto* counter = arena->GetCounter("CompilationCache.TotalCompilations")) counter->Clear();
-  if (auto* metric = arena->GetMetric("CompilationCache.CompilationTime")) metric->Clear();
+  if (auto* counter = arena->GetCounter("CompilationCache.CompilationFailures")) counter->Clear();
+  for (const char* name : {"CompilationCache.CompilationTime", "CompilationCache.LockWaitTime",
+                           "CompilationCache.ServiceQueueTime", "CompilationCache.CompilerTime"}) {
+    if (auto* metric = arena->GetMetric(name)) metric->Clear();
+  }
 }
 
 bool CompilationCache::CheckInMemoryCacheAndPending(
@@ -231,9 +295,11 @@ bool CompilationCache::CheckInMemoryCacheAndPending(
 
     // Fast-fail if this entry records a previous compilation failure.
     if (cached_entry->IsFailed()) {
+      kernel_execution.GetTimeline().SetOutcome(CompileOutcome::kFailed);
       ThrowCompilationError(key, cached_entry->GetFailureMessage());
     }
 
+    kernel_execution.GetTimeline().SetOutcome(CompileOutcome::kMemoryHit);
     // Record in-memory cache hit and increment access statistics.
     TORCH_NEURONX_COUNTER("CompilationCache.InMemoryHits", 1);
     cached_entry->UpdateAccess();
@@ -250,6 +316,10 @@ bool CompilationCache::CheckInMemoryCacheAndPending(
   if (pending_it != pending_compilations_.end()) {
     // Another thread is compiling, count as in-memory hit since we'll get the result.
     TORCH_NEURONX_COUNTER("CompilationCache.InMemoryHits", 1);
+    TORCH_NEURONX_COUNTER("CompilationCache.WaitedPending", 1);
+    auto& timeline = kernel_execution.GetTimeline();
+    timeline.SetOutcome(CompileOutcome::kWaitedPending);
+    timeline.waits_on_op_id.store(pending_it->second.owner_op_id, std::memory_order_relaxed);
     return true;
   }
 
@@ -280,6 +350,54 @@ void CompilationCache::RegisterPersistentKeyHint(const std::string& base_key,
   RecordPersistentKeyHintLocked(base_key, persistent_key);
 }
 
+void CompilationCache::StageNeff(const std::string& base_key, const std::string& persistent_key,
+                                 std::vector<uint8_t> neff_bytes) {
+  if (base_key.empty()) {
+    return;
+  }
+  auto cache_entry = std::make_shared<CacheEntry>(std::move(neff_bytes), persistent_key,
+                                                  std::chrono::milliseconds(0));
+  {
+    std::unique_lock<std::shared_mutex> lock(cache_mutex_);
+    auto it = cache_.find(base_key);
+    if (it == cache_.end()) {
+      cache_.emplace(base_key, std::move(cache_entry));
+    } else if (it->second && it->second->IsFailed()) {
+      it->second = std::move(cache_entry);
+    }
+    RecordPersistentKeyHintLocked(base_key, persistent_key);
+  }
+  CheckAndEvictIfNeeded();
+}
+
+bool CompilationCache::LoadNeffWithoutIr(const CompilationCacheKey& key) {
+  std::string persistent_key;
+  {
+    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+    auto it = cache_.find(key.GetKey());
+    if (it != cache_.end() && it->second && !it->second->IsFailed()) {
+      return true;
+    }
+    if (!persistent_cache_) {
+      return false;
+    }
+    persistent_key = ResolvePersistentKeyLocked(key);
+  }
+  if (persistent_key.empty()) {
+    persistent_key = ReadPersistentKeyHint(key);
+  }
+  if (persistent_key.empty()) {
+    return false;
+  }
+  auto neff_bytes = persistent_cache_->Get(persistent_key);
+  if (!neff_bytes) {
+    return false;
+  }
+  TORCH_NEURONX_COUNTER("CompilationCache.PersistentHits", 1);
+  StageNeff(key.GetKey(), persistent_key, std::move(*neff_bytes));
+  return true;
+}
+
 void CompilationCache::RecordPersistentKeyHintLocked(const std::string& base_key,
                                                      const std::string& persistent_key) {
   if (base_key.empty() || persistent_key.empty()) {
@@ -288,9 +406,51 @@ void CompilationCache::RecordPersistentKeyHintLocked(const std::string& base_key
   persistent_key_hints_[base_key] = persistent_key;
 }
 
+std::string CompilationCache::ReadPersistentKeyHint(const CompilationCacheKey& key) const {
+  if (!hint_cache_ || key.IsEmpty() || key.HasHloBytes()) {
+    return std::string();
+  }
+  auto stored = hint_cache_->Get(HintStorageName(key));
+  if (!stored) {
+    return std::string();
+  }
+  std::string persistent_key(stored->begin(), stored->end());
+  return IsWellFormedPersistentKey(persistent_key) ? persistent_key : std::string();
+}
+
+void CompilationCache::WritePersistentKeyHint(const CompilationCacheKey& key,
+                                              const std::string& persistent_key) {
+  if (!hint_cache_ || key.IsEmpty() || !key.HasHloBytes() || persistent_key.empty()) {
+    return;
+  }
+  const std::string name = HintStorageName(key);
+  const std::vector<uint8_t> value(persistent_key.begin(), persistent_key.end());
+  if (hint_cache_->Get(name) == value) {
+    return;
+  }
+  hint_cache_->Put(name, value);
+}
+
+CompilationCache::PendingPromise CompilationCache::RegisterPendingCompilationLocked(
+    const std::string& cache_key, uint64_t owner_op_id,
+    const std::function<void(PendingPromise)>& enqueue_owner) {
+  auto promise = std::make_shared<std::promise<std::shared_ptr<CacheEntry>>>();
+  pending_compilations_.emplace(cache_key, PendingCompilation(promise, owner_op_id));
+  try {
+    if (enqueue_owner) enqueue_owner(promise);
+  } catch (...) {
+    // The lock prevents other requests from observing this ownerless entry.
+    pending_compilations_.erase(cache_key);
+    throw;
+  }
+  cache_cv_.notify_all();
+  return promise;
+}
+
 bool CompilationCache::CheckCacheAndCoordinateWork(
     const CompilationCacheKey& key, const CompilableKernelExecution& kernel_execution,
-    uint32_t stream_id) {
+    uint32_t stream_id, const std::function<void(PendingPromise)>& enqueue_owner,
+    PendingPromise* owner_promise) {
   const std::string& cache_key = key.GetKey();
   std::string persistent_cache_key;
   // First check in-memory cache and pending compilations with lock held.
@@ -305,26 +465,33 @@ bool CompilationCache::CheckCacheAndCoordinateWork(
 
     // No persistent cache — register pending now while lock is held.
     if (!persistent_cache_) {
-      auto compilation_promise = std::make_shared<std::promise<std::shared_ptr<CacheEntry>>>();
-      pending_compilations_.emplace(cache_key, PendingCompilation(compilation_promise));
-      cache_cv_.notify_all();
+      auto promise =
+          RegisterPendingCompilationLocked(cache_key, OwnerOpId(kernel_execution), enqueue_owner);
+      if (owner_promise) *owner_promise = std::move(promise);
       return false;
     }
     persistent_cache_key = ResolvePersistentKeyLocked(key);
-    if (persistent_cache_key.empty()) {
+    if (persistent_cache_key.empty() && !hint_cache_) {
       TORCH_NEURONX_DEBUG("Skipping persistent cache (no HLO bytes and no key hint):",
                           key.ToString());
-      auto compilation_promise = std::make_shared<std::promise<std::shared_ptr<CacheEntry>>>();
-      pending_compilations_.emplace(cache_key, PendingCompilation(compilation_promise));
-      cache_cv_.notify_all();
+      auto promise =
+          RegisterPendingCompilationLocked(cache_key, OwnerOpId(kernel_execution), enqueue_owner);
+      if (owner_promise) *owner_promise = std::move(promise);
       return false;
     }
   }
 
+  // Release the cache lock before disk or NFS access.
+  if (persistent_cache_key.empty()) {
+    persistent_cache_key = ReadPersistentKeyHint(key);
+  }
+
   const bool requires_wrapped_hlo = kernel_execution.RequiresWrappedNeffHlo();
 
-  // Release the cache lock before disk or NFS access.
-  auto neff_bytes = persistent_cache_->Get(persistent_cache_key);
+  std::optional<std::vector<uint8_t>> neff_bytes;
+  if (!persistent_cache_key.empty()) {
+    neff_bytes = persistent_cache_->Get(persistent_cache_key);
+  }
   std::optional<std::vector<uint8_t>> wrapped_hlo_bytes;
   if (neff_bytes && requires_wrapped_hlo && wrapped_hlo_cache_) {
     if (auto stored = wrapped_hlo_cache_->Get(persistent_cache_key)) {
@@ -333,6 +500,7 @@ bool CompilationCache::CheckCacheAndCoordinateWork(
   }
   if (neff_bytes && (!requires_wrapped_hlo || wrapped_hlo_bytes)) {
     TORCH_NEURONX_DEBUG("Persistent cache hit:", key.ToString());
+    kernel_execution.GetTimeline().SetOutcome(CompileOutcome::kPersistentHit);
 
     // Create cache entry and store in memory cache.
     auto cache_entry = std::make_shared<CacheEntry>(std::move(*neff_bytes), persistent_cache_key,
@@ -360,6 +528,7 @@ bool CompilationCache::CheckCacheAndCoordinateWork(
       auto neff_ptr = CreateNeffBytesPtr(it->second->neff_bytes, cache_key);
       kernel_execution.SetCachedNeff(std::move(neff_ptr));
     }
+    WritePersistentKeyHint(key, persistent_cache_key);
     // Check if eviction is needed after adding new entry.
     CheckAndEvictIfNeeded();
     return true;
@@ -377,9 +546,9 @@ bool CompilationCache::CheckCacheAndCoordinateWork(
     }
 
     // Register pending compilation while still holding lock to prevent race.
-    auto compilation_promise = std::make_shared<std::promise<std::shared_ptr<CacheEntry>>>();
-    pending_compilations_.emplace(cache_key, PendingCompilation(compilation_promise));
-    cache_cv_.notify_all();
+    auto promise =
+        RegisterPendingCompilationLocked(cache_key, OwnerOpId(kernel_execution), enqueue_owner);
+    if (owner_promise) *owner_promise = std::move(promise);
     return false;
   }
 }
@@ -387,9 +556,11 @@ bool CompilationCache::CheckCacheAndCoordinateWork(
 std::shared_ptr<CacheEntry> CompilationCache::GetOrCompileNeff(
     const CompilableKernelExecution& kernel_execution, uint32_t stream_id) {
   const auto& key = kernel_execution.GetCompilationCacheKey();
+  PendingPromise promise;
+  kernel_execution.GetTimeline().MarkWorkerThread();
 
   // Check caches (memory + persistent) and coordinate work scheduling.
-  if (CheckCacheAndCoordinateWork(key, kernel_execution, stream_id)) {
+  if (CheckCacheAndCoordinateWork(key, kernel_execution, stream_id, {}, &promise)) {
     if (kernel_execution.HasCachedNeff()) {
       return GetEntry(key.GetKey());  // Cache hit - NEFF already set; return the cached entry.
     }
@@ -398,89 +569,115 @@ std::shared_ptr<CacheEntry> CompilationCache::GetOrCompileNeff(
   }
 
   // Cache miss (both memory and persistent) - this thread compiles and returns the new entry.
-  return Compile(key, kernel_execution, stream_id);
+  return Compile(key, kernel_execution, stream_id, promise);
 }
 
 void CompilationCache::GetOrCompileNeffAsync(
     const CompilableKernelExecution& kernel_execution, uint32_t stream_id,
     std::function<void(bool success, const std::string& error)> callback) {
   const auto& key = kernel_execution.GetCompilationCacheKey();
+  kernel_execution.GetTimeline().MarkWorkerThread();
+  auto enqueue_owner = [&](PendingPromise promise) {
+    if (async_owner_enqueue_hook_for_testing_) async_owner_enqueue_hook_for_testing_();
+    CompilationCacheKey key_copy = key;
+    // Accept the owner before another request can observe the pending entry.
+    // The pool releases its queue mutex before a worker enters Compile's cache lock.
+    if (!compilation_pool_->Submit([this, key_copy, &kernel_execution, stream_id, callback,
+                                    promise = std::move(promise)]() {
+          auto& timeline = kernel_execution.GetTimeline();
+          timeline.MarkWorkerThread();
+          KernelTimeline::Mark(timeline.pool_start_ns);
+          bool success = false;
+          std::string error;
+          try {
+            Compile(key_copy, kernel_execution, stream_id, promise);
+            success = true;
+          } catch (const std::exception& e) {
+            error = e.what();
+          } catch (...) {
+            error = "Unknown internal compilation error";
+          }
+          // Mark the end before the callback, because the callback can complete the op.
+          KernelTimeline::Mark(timeline.pool_end_ns);
+          InvokeCompilationCallback(callback, success, error);
+        })) {
+      throw std::runtime_error("Compilation pool is shutting down; submission rejected");
+    }
+  };
 
   // Check caches (memory + persistent) and coordinate work scheduling.
-  if (CheckCacheAndCoordinateWork(key, kernel_execution, stream_id)) {
-    if (kernel_execution.HasCachedNeff()) {
-      // Cache hit — invoke callback synchronously.
-      callback(true, "");
-      return;
+  try {
+    if (CheckCacheAndCoordinateWork(key, kernel_execution, stream_id, enqueue_owner)) {
+      if (kernel_execution.HasCachedNeff()) {
+        InvokeCompilationCallback(callback, true, "");
+      } else {
+        ContinuePendingCompilationAsync(kernel_execution, callback);
+      }
     }
-    ContinuePendingCompilationAsync(kernel_execution, std::move(callback));
-    return;
+  } catch (const std::exception& e) {
+    InvokeCompilationCallback(callback, false, e.what());
+  } catch (...) {
+    InvokeCompilationCallback(callback, false, "Unknown internal compilation error");
   }
 
-  // Cache miss — submit compilation to thread pool.
-  CompilationCacheKey key_copy = key;
-  compilation_pool_->Submit(
-      [this, key_copy, &kernel_execution, stream_id, callback = std::move(callback)]() {
-        try {
-          Compile(key_copy, kernel_execution, stream_id);
-          callback(true, "");
-        } catch (const std::exception& e) {
-          callback(false, e.what());
-        } catch (...) {
-          callback(false, "Unknown internal compilation error");
-        }
-      });
+  // A cache miss queued its owner before it exposed the pending entry.
 }
 
 void CompilationCache::ContinuePendingCompilationAsync(
     const CompilableKernelExecution& kernel_execution,
     std::function<void(bool success, const std::string& error)> callback) {
   const std::string& cache_key = kernel_execution.GetCompileKey();
-  std::shared_future<std::shared_ptr<CacheEntry>> compilation_future;
+  PendingCallback completion = [this, cache_key, &kernel_execution, callback](
+                                   const std::shared_ptr<CacheEntry>& entry,
+                                   const std::string& error) {
+    if (!entry) {
+      InvokeCompilationCallback(callback, false, error);
+      return;
+    }
+    try {
+      auto neff_ptr = CreateNeffBytesPtr(entry->neff_bytes, cache_key);
+      kernel_execution.SetCachedNeff(std::move(neff_ptr));
+    } catch (const std::exception& e) {
+      InvokeCompilationCallback(callback, false, e.what());
+      return;
+    } catch (...) {
+      InvokeCompilationCallback(callback, false, "Failed to retain compiled NEFF");
+      return;
+    }
+    InvokeCompilationCallback(callback, true, "");
+  };
   bool success = false;
   std::string error;
   {
-    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
+    std::unique_lock<std::shared_mutex> lock(cache_mutex_);
     auto pending_it = pending_compilations_.find(cache_key);
     if (pending_it != pending_compilations_.end()) {
-      compilation_future = pending_it->second.future;
+      pending_it->second.callbacks.push_back(std::move(completion));
+      return;
     } else {
-      // The compilation can finish before this request captures its future.
+      // The compilation can finish before this request registers its callback.
       auto it = cache_.find(cache_key);
       if (it != cache_.end() && it->second) {
         if (it->second->IsFailed()) {
           error = it->second->GetFailureMessage();
         } else {
-          auto neff_ptr = CreateNeffBytesPtr(it->second->neff_bytes, cache_key);
-          kernel_execution.SetCachedNeff(std::move(neff_ptr));
-          success = true;
+          // Retain the NEFF before eviction can remove this completed entry.
+          try {
+            auto neff_ptr = CreateNeffBytesPtr(it->second->neff_bytes, cache_key);
+            kernel_execution.SetCachedNeff(std::move(neff_ptr));
+            success = true;
+          } catch (const std::exception& e) {
+            error = e.what();
+          } catch (...) {
+            error = "Failed to retain compiled NEFF";
+          }
         }
       }
     }
   }
 
-  if (!compilation_future.valid()) {
-    // Release the cache lock before the callback calls other cache methods.
-    callback(success, error);
-    return;
-  }
-
-  // Submit the wait to the thread pool so the caller can continue.
-  std::string cache_key_copy = cache_key;
-  compilation_pool_->Submit([this, cache_key_copy, &kernel_execution,
-                             compilation_future = std::move(compilation_future),
-                             callback = std::move(callback)]() {
-    try {
-      auto cache_entry = compilation_future.get();
-      auto neff_ptr = CreateNeffBytesPtr(cache_entry->neff_bytes, cache_key_copy);
-      kernel_execution.SetCachedNeff(std::move(neff_ptr));
-      callback(true, "");
-    } catch (const std::exception& e) {
-      callback(false, e.what());
-    } catch (...) {
-      callback(false, "Unknown error while waiting for pending compilation");
-    }
-  });
+  if (!success && error.empty()) error = "Pending compilation is no longer available";
+  InvokeCompilationCallback(callback, success, error);
 }
 
 std::string CompilationCache::GetBackendName() const {
@@ -733,108 +930,201 @@ std::shared_ptr<CacheEntry> CompilationCache::WaitForPendingCompilation(
 
 std::shared_ptr<CacheEntry> CompilationCache::Compile(
     const CompilationCacheKey& key, const CompilableKernelExecution& kernel_execution,
-    uint32_t stream_id) {
+    uint32_t stream_id, const PendingPromise& compilation_promise) {
   const std::string& cache_key = key.GetKey();
-  // Retrieve the compilation promise for this cache key.
-  std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> compilation_promise;
-  {
-    std::shared_lock<std::shared_mutex> lock(cache_mutex_);
-    auto pending_it = pending_compilations_.find(cache_key);
-    if (pending_it != pending_compilations_.end()) {
-      compilation_promise = pending_it->second.promise;
-    }
-  }
-
-  if (!compilation_promise) {
-    ThrowCompilationError(key, "No pending compilation promise found");
-  }
 
   try {
     TORCH_NEURONX_DEBUG("Compiling IR to NEFF", "stream_id=", stream_id,
                         "CompilationCacheKey=", key.ToString());
 
-    auto compilation_result = CompileAndCache(kernel_execution, key);
-
-    // Notify all waiting threads that compilation is complete.
-    compilation_promise->set_value(compilation_result);
-    CleanupPendingCompilation(key);
+    auto compilation_result = CompileAndCache(kernel_execution, key, compilation_promise);
 
     // Set cached NEFF for the current execution context.
     auto neff_ptr = CreateNeffBytesPtr(compilation_result->neff_bytes, cache_key);
     kernel_execution.SetCachedNeff(std::move(neff_ptr));
 
+    if (!CompletePendingCompilation(key, compilation_promise, compilation_result, "")) {
+      ThrowCompilationError(key, "Compilation was cancelled");
+    }
+
     TORCH_NEURONX_DEBUG("IR compilation complete:", key.ToString());
 
     return compilation_result;
-  } catch (const std::exception& e) {
-    HandleCompilationFailure(key, compilation_promise, e.what());
+  } catch (const LockTimeoutError& e) {
+    // The lock holder can still finish and publish the NEFF. This is not a compilation
+    // failure, so the key must stay compilable for a later request. The timeline still
+    // records a failed attempt. MarkCompileFailed counts no backend failure here, because
+    // the wait ends before the backend call starts.
+    MarkCompileFailed(kernel_execution.GetTimeline());
+    HandleCompilationFailure(key, compilation_promise, e.what(), /*memoize_failure=*/false);
     ThrowCompilationError(key, e.what());
+  } catch (const std::exception& e) {
+    // A missing deferred HLO fails only this attempt. The next dispatch lowers the op again
+    // under the same key, so a cached failure would fail it too.
+    const bool memoize_failure = dynamic_cast<const DeferredHloError*>(&e) == nullptr;
+    MarkCompileFailed(kernel_execution.GetTimeline());
+    HandleCompilationFailure(key, compilation_promise, e.what(), memoize_failure);
+    ThrowCompilationError(key, e.what());
+  } catch (...) {
+    MarkCompileFailed(kernel_execution.GetTimeline());
+    HandleCompilationFailure(key, compilation_promise, "Unknown internal compilation error");
+    ThrowCompilationError(key, "Unknown internal compilation error");
   }
 }
 
+std::shared_ptr<CacheEntry> CompilationCache::LoadPersistentEntry(
+    const CompilableKernelExecution& kernel_execution, const CompilationCacheKey& key,
+    const std::string& persistent_cache_key, const PendingPromise& promise, bool lock_held,
+    bool fallback_only) {
+  if (!persistent_cache_ || persistent_cache_key.empty()) {
+    return nullptr;
+  }
+  const std::string& cache_key = key.GetKey();
+  const bool requires_wrapped_hlo = kernel_execution.RequiresWrappedNeffHlo();
+  // The read fallback has no wrapped HLO sidecars.
+  if (fallback_only && requires_wrapped_hlo) {
+    return nullptr;
+  }
+
+  auto neff_bytes = fallback_only ? persistent_cache_->GetFallback(persistent_cache_key)
+                                  : persistent_cache_->Get(persistent_cache_key);
+  std::optional<std::vector<uint8_t>> wrapped_hlo_bytes;
+  if (neff_bytes && requires_wrapped_hlo && wrapped_hlo_cache_) {
+    if (auto stored = wrapped_hlo_cache_->Get(persistent_cache_key)) {
+      wrapped_hlo_bytes = DecodeWrappedHloSidecar(*stored);
+    }
+  }
+  if (!neff_bytes || (requires_wrapped_hlo && !wrapped_hlo_bytes)) {
+    return nullptr;
+  }
+
+  // Persistent cache hit - entry populated while waiting for compilation lock.
+  TORCH_NEURONX_DEBUG(fallback_only ? "Persistent cache hit from the read fallback:"
+                      : lock_held   ? "Persistent cache hit after lock acquisition:"
+                                    : "Persistent cache hit from the cache poll, without the lock:",
+                      key.ToString());
+  kernel_execution.GetTimeline().SetOutcome(CompileOutcome::kPersistentHit);
+
+  // Record persistent cache hit.
+  TORCH_NEURONX_COUNTER("CompilationCache.PersistentHits", 1);
+
+  // Create cache entry from persistent cache hit.
+  auto cache_entry = std::make_shared<CacheEntry>(std::move(*neff_bytes), persistent_cache_key,
+                                                  std::chrono::milliseconds(0));
+  if (wrapped_hlo_bytes) {
+    cache_entry->wrapped_neff_hlo = std::move(*wrapped_hlo_bytes);
+  }
+
+  // Store in memory cache using original cache_key.
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
+    CheckPendingOwnerLocked(cache_key, promise);
+    auto [it, inserted] = cache_.try_emplace(cache_key, cache_entry);
+    if (!inserted) cache_entry = it->second;
+    RecordPersistentKeyHintLocked(cache_key, persistent_cache_key);
+    cache_cv_.notify_all();
+  }
+  if (cache_entry->IsFailed()) {
+    ThrowCompilationError(key, cache_entry->GetFailureMessage());
+  }
+  WritePersistentKeyHint(key, persistent_cache_key);
+
+  // Check if eviction is needed after adding new entry.
+  CheckAndEvictIfNeeded();
+
+  return cache_entry;
+}
+
 std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
-    const CompilableKernelExecution& kernel_execution, const CompilationCacheKey& key) {
+    const CompilableKernelExecution& kernel_execution, const CompilationCacheKey& key,
+    const PendingPromise& promise) {
   const std::string& cache_key = key.GetKey();
   // Get persistent key for the file lock and cache storage. When it is empty we compile
   // without persistent coordination: no cross-process file lock, no persistent put.
   std::string persistent_cache_key;
   {
     std::shared_lock<std::shared_mutex> cache_lock(cache_mutex_);
+    CheckPendingOwnerLocked(cache_key, promise);
     persistent_cache_key = ResolvePersistentKeyLocked(key);
   }
-
-  // Optional file lock: only when we have a persistent key to coordinate on.
-  std::optional<FileLockGuard> lock_guard;
-  if (!persistent_cache_key.empty()) {
-    std::filesystem::path lock_path = GetLockPath(persistent_cache_key);
-    TORCH_NEURONX_DEBUG("Acquiring compilation lock:", "CompilationCacheKey=", key.ToString(),
-                        "lock_path=", lock_path.string());
-    lock_guard.emplace(lock_path);
-    TORCH_NEURONX_DEBUG("Compilation lock acquired:", key.ToString());
+  if (persistent_cache_key.empty()) {
+    persistent_cache_key = ReadPersistentKeyHint(key);
+  }
+  // With no hint, only the deferred IR can name the NEFF.
+  if (persistent_cache_key.empty() && kernel_execution.MaterializeIr()) {
+    if (const std::string* content_key = key.GetPersistentKey()) {
+      persistent_cache_key = *content_key;
+    }
   }
 
   const bool requires_wrapped_hlo = kernel_execution.RequiresWrappedNeffHlo();
 
+  // Optional file lock: only when a persistent cache can share the result. Without one,
+  // the lock gives no cache hit to a waiter and only serializes the ranks.
+  // A waiter reads the NEFF without the lock after each unsuccessful lock try. A hit stops the
+  // wait. Thus the waiter does not wait in a queue for the exclusive lock.
+  std::optional<FileLockGuard> lock_guard;
+  auto& timeline = kernel_execution.GetTimeline();
+  // The read fallback does not change, thus a NEFF in it needs no lock. The lookup before this
+  // call can miss it, when only the deferred IR or a new hint names the key.
+  if (auto cache_entry = LoadPersistentEntry(kernel_execution, key, persistent_cache_key, promise,
+                                             /*lock_held=*/false, /*fallback_only=*/true)) {
+    return cache_entry;
+  }
+  if (persistent_cache_ && !persistent_cache_key.empty()) {
+    std::filesystem::path lock_path = GetLockPath(persistent_cache_key);
+    std::shared_ptr<CacheEntry> polled_hit;
+    std::chrono::steady_clock::time_point poll_read_start;
+    // The stat calls prevent a full read of the NEFF before the holder stores the sidecar.
+    auto ready = [&]() {
+      if (persistent_cache_->Exists(persistent_cache_key) &&
+          (!requires_wrapped_hlo ||
+           (wrapped_hlo_cache_ && wrapped_hlo_cache_->Exists(persistent_cache_key)))) {
+        poll_read_start = std::chrono::steady_clock::now();
+        polled_hit = LoadPersistentEntry(kernel_execution, key, persistent_cache_key, promise,
+                                         /*lock_held=*/false);
+      }
+      return polled_hit != nullptr;
+    };
+    TORCH_NEURONX_DEBUG("Acquiring compilation lock:", "CompilationCacheKey=", key.ToString(),
+                        "lock_path=", lock_path.string());
+    const auto lock_start = std::chrono::steady_clock::now();
+    KernelTimeline::Mark(timeline.lock_start_ns, lock_start);
+    lock_guard.emplace(lock_path, FileLock::GetLockTimeoutFromEnv(), ready);
+    // The lock wait does not include the read of the NEFF.
+    const auto lock_acquired = polled_hit ? poll_read_start : std::chrono::steady_clock::now();
+    KernelTimeline::Mark(timeline.lock_acquired_ns, lock_acquired);
+    TORCH_NEURONX_TIME_METRIC("CompilationCache.LockWaitTime", lock_start, lock_acquired);
+    if (polled_hit) {
+      return polled_hit;
+    }
+    TORCH_NEURONX_DEBUG("Compilation lock acquired:", key.ToString());
+  }
+
   // Double-check persistent cache after acquiring lock.
   // Another process may have completed compilation while waiting for lock.
-  if (persistent_cache_ && !persistent_cache_key.empty()) {
-    auto neff_bytes = persistent_cache_->Get(persistent_cache_key);
-    std::optional<std::vector<uint8_t>> wrapped_hlo_bytes;
-    if (neff_bytes && requires_wrapped_hlo && wrapped_hlo_cache_) {
-      if (auto stored = wrapped_hlo_cache_->Get(persistent_cache_key)) {
-        wrapped_hlo_bytes = DecodeWrappedHloSidecar(*stored);
+  if (auto cache_entry =
+          LoadPersistentEntry(kernel_execution, key, persistent_cache_key, promise)) {
+    return cache_entry;
+  }
+
+  // The compile needs the IR. The hint can name a NEFF that is not on disk, so the content
+  // key of the IR replaces the hint key if they differ.
+  if (!key.HasHloBytes() && kernel_execution.MaterializeIr()) {
+    const std::string* content_key = key.GetPersistentKey();
+    if (content_key && *content_key != persistent_cache_key) {
+      lock_guard.reset();
+      persistent_cache_key = *content_key;
+      if (auto cache_entry =
+              LoadPersistentEntry(kernel_execution, key, persistent_cache_key, promise,
+                                  /*lock_held=*/false, /*fallback_only=*/true)) {
+        return cache_entry;
       }
-    }
-    // Persistent cache hit - entry populated while waiting for compilation lock.
-    if (neff_bytes && (!requires_wrapped_hlo || wrapped_hlo_bytes)) {
-      TORCH_NEURONX_DEBUG("Persistent cache hit after lock acquisition:", key.ToString());
-
-      // Record persistent cache hit.
-      TORCH_NEURONX_COUNTER("CompilationCache.PersistentHits", 1);
-
-      // Create cache entry from persistent cache hit.
-      auto cache_entry = std::make_shared<CacheEntry>(std::move(*neff_bytes), persistent_cache_key,
-                                                      std::chrono::milliseconds(0));
-      if (wrapped_hlo_bytes) {
-        cache_entry->wrapped_neff_hlo = std::move(*wrapped_hlo_bytes);
+      if (persistent_cache_) lock_guard.emplace(GetLockPath(persistent_cache_key));
+      if (auto cache_entry =
+              LoadPersistentEntry(kernel_execution, key, persistent_cache_key, promise)) {
+        return cache_entry;
       }
-
-      // Store in memory cache using original cache_key.
-      {
-        std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
-        auto [it, inserted] = cache_.try_emplace(cache_key, cache_entry);
-        if (!inserted) cache_entry = it->second;
-        RecordPersistentKeyHintLocked(cache_key, persistent_cache_key);
-        cache_cv_.notify_all();
-      }
-      if (cache_entry->IsFailed()) {
-        ThrowCompilationError(key, cache_entry->GetFailureMessage());
-      }
-
-      // Check if eviction is needed after adding new entry.
-      CheckAndEvictIfNeeded();
-
-      return cache_entry;
     }
   }
 
@@ -862,11 +1152,17 @@ std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
   // WLO compiles must run on the local backend: they produce a wrapped_neff.hlo sidecar that the
   // shared compile service protocol cannot yet return (TODO(wlo-service)). local_backend_ is a
   // LocalCompilationBackend kept for exactly this case; backend_ is the configured default.
+  // A kernel with no IR also stays local. The service compiles only the bytes it receives, so
+  // empty HLO reaches neuronx-cc as an empty module and fails with an unrelated compiler error.
+  // The local backend calls CompileToNeff(), which reports this exception.
   CompilationBackend* compile_backend = backend_.get();
-  if (requires_wrapped_hlo && IsServiceBackend()) {
+  if ((requires_wrapped_hlo || kernel_execution.GetHloBytes().empty()) && IsServiceBackend()) {
     compile_backend = local_backend_.get();
   }
 
+  // The backend span starts after the IR dump, so it holds only the backend call.
+  const auto backend_start = std::chrono::steady_clock::now();
+  KernelTimeline::Mark(timeline.backend_start_ns, backend_start);
   auto compile_result = compile_backend->Compile(
       kernel_execution.GetHloBytes(), ir_type, op_name, cache_key,
       kernel_execution.GetOptimizationLevel(), kernel_execution.GetAdditionalArgs(),
@@ -875,6 +1171,25 @@ std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
   auto end_time = std::chrono::steady_clock::now();
   auto compilation_time =
       std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+  KernelTimeline::Mark(timeline.backend_end_ns, end_time);
+  // The local backend runs the compiler on this thread, so its backend span is the compiler time.
+  // A service that sends no timing keeps -1: its span also holds the queue and the RPC.
+  const bool local = !IsServiceBackend() || compile_backend != backend_.get();
+  if (compile_result.service_queue_ns >= 0) {
+    TORCH_NEURONX_TIME_NS_METRIC("CompilationCache.ServiceQueueTime",
+                                 compile_result.service_queue_ns);
+  }
+  if (compile_result.compiler_ns < 0 && local) {
+    compile_result.service_queue_ns = 0;
+    compile_result.compiler_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - backend_start).count();
+  }
+  if (compile_result.compiler_ns >= 0) {
+    TORCH_NEURONX_TIME_NS_METRIC("CompilationCache.CompilerTime", compile_result.compiler_ns);
+  }
+  timeline.service_queue_ns.store(compile_result.service_queue_ns, std::memory_order_relaxed);
+  timeline.compiler_ns.store(compile_result.compiler_ns, std::memory_order_relaxed);
+  timeline.SetOutcome(CompileOutcome::kCompiled);
 
   // Update centralized metrics
   TORCH_NEURONX_COUNTER("CompilationCache.TotalCompilations", 1);
@@ -892,6 +1207,7 @@ std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
   // Store the cache entry in memory using original cache_key.
   {
     std::unique_lock<std::shared_mutex> cache_lock(cache_mutex_);
+    CheckPendingOwnerLocked(cache_key, promise);
     auto [it, inserted] = cache_.try_emplace(cache_key, cache_entry);
     if (!inserted) cache_entry = it->second;
     RecordPersistentKeyHintLocked(cache_key, persistent_cache_key);
@@ -912,6 +1228,7 @@ std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
       wrapped_hlo_cache_->Put(persistent_cache_key,
                               EncodeWrappedHloSidecar(cache_entry->wrapped_neff_hlo));
     }
+    WritePersistentKeyHint(key, persistent_cache_key);
   }
 
   // Check if eviction is needed after adding new entry.
@@ -923,27 +1240,49 @@ std::shared_ptr<CacheEntry> CompilationCache::CompileAndCache(
 void CompilationCache::HandleCompilationFailure(
     const CompilationCacheKey& key,
     std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> promise,
-    const std::string& error_message) {
+    const std::string& error_message, bool memoize_failure) {
   const std::string& cache_key = key.GetKey();
   std::string full_error_msg =
       "Compilation failed for cache key '" + cache_key + "': " + error_message;
   TORCH_NEURONX_DEBUG("Compilation error", "CompilationCacheKey=", key.ToString(),
                       "error=", error_message);
 
-  // Cache the failed entry so subsequent lookups fail fast.
+  CompletePendingCompilation(key, promise, nullptr, full_error_msg, memoize_failure);
+}
+
+void CompilationCache::CheckPendingOwnerLocked(const std::string& cache_key,
+                                               const PendingPromise& promise) const {
+  auto it = pending_compilations_.find(cache_key);
+  if (it == pending_compilations_.end() || it->second.promise != promise) {
+    throw std::runtime_error("Compilation was cancelled");
+  }
+}
+
+bool CompilationCache::CompletePendingCompilation(const CompilationCacheKey& key,
+                                                  const PendingPromise& promise,
+                                                  const std::shared_ptr<CacheEntry>& entry,
+                                                  const std::string& error, bool memoize_failure) {
+  std::vector<PendingCallback> callbacks;
   {
     std::unique_lock<std::shared_mutex> lock(cache_mutex_);
-    cache_.try_emplace(cache_key, CacheEntry::Failed(cache_key, full_error_msg));
+    auto it = pending_compilations_.find(key.GetKey());
+    // A cleared owner must not complete or remove a newer request for this key.
+    if (it == pending_compilations_.end() || it->second.promise != promise) return false;
+    if (entry) {
+      promise->set_value(entry);
+    } else {
+      if (memoize_failure) {
+        cache_.try_emplace(key.GetKey(), CacheEntry::Failed(key.GetKey(), error));
+      }
+      promise->set_exception(
+          std::make_exception_ptr(torch_neuronx::CompilationRuntimeException(error)));
+    }
+    callbacks = std::move(it->second.callbacks);
+    pending_compilations_.erase(it);
   }
-  CheckAndEvictIfNeeded();
-
-  // Notify all waiting threads of the compilation failure.
-  if (promise) {
-    promise->set_exception(
-        std::make_exception_ptr(torch_neuronx::CompilationRuntimeException(full_error_msg)));
-  }
-
-  CleanupPendingCompilation(key);
+  if (!entry && memoize_failure) CheckAndEvictIfNeeded();
+  for (auto& callback : callbacks) callback(entry, error);
+  return true;
 }
 
 void CompilationCache::CleanupPendingCompilation(const CompilationCacheKey& key) {

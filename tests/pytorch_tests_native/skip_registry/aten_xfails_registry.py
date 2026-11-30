@@ -4,6 +4,65 @@ from tests.pytorch_tests_native.skip_registry import xfail_tests as x
 XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason=(
+            "[test inputs] These float64 gradgrad comparisons exceed numerical tolerances with"
+            " device-generated inputs on newer compiler versions. TODO: stabilize test inputs"
+            " and review reference precision, then remove these xfails."
+        ),
+        tests=[
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_gradgrad_linalg_tensorsolve_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_gradgrad_nn_functional_group_norm_neuron_float64",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "[test inputs] Optimized NKL RNG exposes input-sensitive numerical"
+            " comparisons. TODO: stabilize test inputs and review reference precision, then"
+            " remove these xfails."
+        ),
+        tests=[
+            "test_binary_ufuncs.py::TestBinaryUfuncsDeviceNEURON::test_reference_numerics_extremal_values__refs_remainder_neuron_float16",
+            "test_binary_ufuncs.py::TestBinaryUfuncsDeviceNEURON::test_reference_numerics_extremal_values_remainder_neuron_float16",
+            "test_convolution.py::TestConvolutionNNDeviceTypeNEURON::test_conv3d_vs_scipy_mode_same_neuron_float32",
+            "test_decomp.py::TestDecompNEURON::test_comprehensive_masked_log_softmax_neuron_float64",
+            "test_decomp.py::TestDecompNEURON::test_comprehensive_unfold_neuron_bfloat16",
+            "test_nn.py::TestNNDeviceTypeNEURON::test_upsamplingBiMode2d_consistency_memory_format0_mode_lanczos_antialias_True_align_corners_False_num_channels_5_output_size_600_check_as_unsqueezed_3d_tensor_False_non_contig_sliced_batch_size_1_neuron",
+            "test_nn.py::TestNNDeviceTypeNEURON::test_upsamplingBiMode2d_consistency_memory_format0_mode_lanczos_antialias_True_align_corners_False_num_channels_5_output_size_600_check_as_unsqueezed_3d_tensor_True_non_contig_sliced_batch_size_1_neuron",
+            "test_nn.py::TestNNDeviceTypeNEURON::test_upsamplingBiMode2d_consistency_memory_format1_mode_lanczos_antialias_True_align_corners_False_num_channels_5_output_size_600_check_as_unsqueezed_3d_tensor_False_non_contig_sliced_batch_size_1_neuron",
+            "test_nn.py::TestNNDeviceTypeNEURON::test_upsamplingBiMode2d_consistency_memory_format1_mode_lanczos_antialias_True_align_corners_False_num_channels_5_output_size_600_check_as_unsqueezed_3d_tensor_True_non_contig_sliced_batch_size_1_neuron",
+            "test_ops.py::TestCommonNEURON::test_python_ref__refs_div_floor_rounding_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref__refs_div_floor_rounding_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref__refs_floor_divide_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref__refs_floor_divide_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_div_floor_rounding_executor_aten_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_div_floor_rounding_executor_aten_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_floor_divide_executor_aten_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_floor_divide_executor_aten_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_div_floor_rounding_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_div_floor_rounding_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_div_floor_rounding_neuron_float64",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_floor_divide_neuron_float16",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_floor_divide_neuron_float32",
+            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_floor_divide_neuron_float64",
+            "test_ops_fwd_gradients.py::TestFwdGradientsNEURON::test_fn_fwgrad_bwgrad_masked_normalize_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad___radd___neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad___rmul___neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad___rsub___neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_add_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_div_no_rounding_mode_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_index_reduce_prod_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_mul_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_polar_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_rsub_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_sub_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_true_divide_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_inplace_gradgrad_asin_neuron_float64",
+            "test_ops_gradients.py::TestBwdGradientsNEURON::test_inplace_gradgrad_erfinv_neuron_float64",
+            "test_reductions.py::TestReductionsNEURON::test_nansum_vs_numpy_neuron_float32",
+            "test_unary_ufuncs.py::TestUnaryUfuncsNEURON::test_reference_numerics_normal_reciprocal_neuron_bfloat16",
+        ],
+    ),
+    SkipGroup(
+        reason=(
             "SiLU forward lowers to the @AwsNeuronSilu hardware activation"
             " (custom-call), whose bounded fp32 datapath diverges from the"
             " reference formula x/(1+exp(-x)) only at synthetic extremal"
@@ -43,8 +102,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " still runs and an xpass flags if/when upstream drops the decorator."
         ),
         tests=[
-            "test_dataloader.py::TestDataLoader::test_multiprocessing_iterdatapipe_with_dill",
-            "test_dataloader.py::TestDataLoaderPersistentWorkers::test_multiprocessing_iterdatapipe_with_dill",
+            "test_dataloader.py::TestDataLoader*::test_multiprocessing_iterdatapipe_with_dill",
         ],
     ),
     SkipGroup(
@@ -77,7 +135,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=[
             "test_unary_ufuncs.py::TestUnaryUfuncsNEURON::test_frexp_assert_raises_neuron",
             "test_binary_ufuncs.py::TestBinaryUfuncs*NEURON::test_float_power_exceptions_neuron",
-            "test_nn.py::TestNNDeviceTypeNEURON::test_invalid_reduction_strings_neuron",
             "test_ops.py::TestCommonNEURON::test_errors_masked_fill_neuron",
         ],
     ),
@@ -266,16 +323,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "[dtype_mismatch.narrow_int_random_downcast] narrow ints (int8/int16/uint8)"
-            " downcast to int32 on the C++ dispatch path (DowncastArgs) before random_'s"
-            " lowering, so bare/full-range random_ derives its modulus from int32 and"
-            " diverges (signed wraps negative). Same downcast class as float64/int64;"
-            " proper fix is op-aware DowncastArgs (skip narrow-int widening for random_)."
-        ),
-        tests=x.DTYPE_MISMATCH_NARROW_INT_RANDOM_DOWNCAST,
-    ),
-    SkipGroup(
-        reason=(
             "[random_range_coverage] on-device NKI RNG uses an int32 datapath, so"
             " random_ draws cannot span ranges past the int32 window: uint32 upper half"
             " (draws cap near 2**31) and wide bf16/fp32/fp64 spans miss the range-coverage"
@@ -301,6 +348,16 @@ XFAIL_GROUPS: list[SkipGroup] = [
         # torch.accelerator.get_device_capability()["supported_dtypes"].
         tests=[
             "test_accelerator.py::TestAccelerator*::test_device_capability_supported_dtypes*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "[memory_stats.no_wait] The torch.accelerator memory statistics do not wait for"
+            " queued work: the runtime worker counts an allocation when it binds the memory,"
+            " so a read right after an allocation can miss it"
+        ),
+        tests=[
+            "test_accelerator.py::TestAccelerator*::test_memory_stats*",
         ],
     ),
     SkipGroup(
@@ -456,7 +513,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " Only the dropout_p>0 rows are affected; the dropout_p=0 rows pass."
         ),
         tests=[
-            "test_transformers.py::TestTransformersNEURON::test_scaled_dot_product_attention_batch_size_5_4D_input_dim_4D_attn_mask_dropout_p_0_5_neuron",
+            "test_transformers.py::TestTransformers*NEURON::test_scaled_dot_product_attention_batch_size_5_4D_input_dim_4D_attn_mask_dropout_p_0_5_neuron",
         ],
     ),
     SkipGroup(
@@ -578,34 +635,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "hardshrink lowers to a Neuron compare. The Neuron compare treats a NaN"
-            " as inside the shrink band and zeros it, while aten keeps the NaN. On"
-            " the PT 2.14 extremal OpInfo sample the eager op and the torch._refs"
-            " decomposition both diverge from CPU. test_compare_cpu,"
-            " test_python_ref, test_python_ref_torch_fallback, and the _refs executor"
-            " tests fail. The lowering stays exact on finite ranges; the unit tests"
-            " and the vertical coverage pass. The compile path xfails the same"
-            " extremal cases (test_reference_numerics_extremal). Do not mask the NaN"
-            " with torch.where."
-        ),
-        tests=[
-            "test_ops.py::TestCommonNEURON::test_compare_cpu_nn_functional_hardshrink_neuron_float32",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_nn_functional_hardshrink_neuron_bfloat16",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_nn_functional_hardshrink_neuron_float16",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_nn_functional_hardshrink_neuron_float32",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_nn_functional_hardshrink_neuron_float64",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_nn_functional_hardshrink_neuron_bfloat16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_nn_functional_hardshrink_neuron_float16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_nn_functional_hardshrink_neuron_float32",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_nn_functional_hardshrink_neuron_float64",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_hardshrink_executor_aten_neuron_bfloat16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_hardshrink_executor_aten_neuron_float16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_hardshrink_executor_aten_neuron_float32",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_hardshrink_executor_aten_neuron_float64",
-        ],
-    ),
-    SkipGroup(
-        reason=(
             "Neuron sqrt is not IEEE-754 correctly rounded (undershoots exact"
             " squares); sqrt is a mandated correctly-rounded op. tril/triu_indices"
             " floor(sqrt) drops to the wrong integer at row boundaries, and"
@@ -680,7 +709,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=[
             "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_CrossEntropyLoss_neuron_float16",
             "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_CrossEntropyLoss_neuron_float32",
-            "test_optim.py::TestOptimRenewedNEURON::test_state_dict_cross_device_Muon_neuron_float32",
         ],
     ),
     SkipGroup(
@@ -689,9 +717,8 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " Unsupported ScalarType 8 (float8) and dtype view restrictions."
         ),
         tests=[
-            "test_serialization.py::TestSerializationDeviceTypeNEURON::test_save_different_dtype_unallocated_neuron",
-            "test_serialization.py::TestSerializationDeviceTypeNEURON::test_skip_data_serialization_materialize_fake_False_neuron",
-            "test_serialization.py::TestSerializationDeviceTypeNEURON::test_skip_data_serialization_materialize_fake_True_neuron",
+            "test_serialization.py::TestSerialization*NEURON::test_save_different_dtype_unallocated_neuron",
+            "test_serialization.py::TestSerialization*NEURON::test_skip_data_serialization_materialize_fake_*_neuron",
         ],
     ),
     SkipGroup(
@@ -701,22 +728,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " dtypes. Direct torch.special.logit works correctly."
         ),
         tests=x.LOGIT_INTEGER_BOOL,
-    ),
-    SkipGroup(
-        reason=(
-            "[PT 2.14] refs executor: arange negative step boundary produces"
-            " shape [2] vs [3] on CI. Not reproduced locally."
-        ),
-        tests=[
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_bfloat16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_float16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_float32",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_int16",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_int32",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_int64",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_int8",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_arange_executor_aten_neuron_uint8",
-        ],
     ),
     SkipGroup(
         reason=(
@@ -747,10 +758,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " NEFF execution + max/min_reduction int64 overflow + abs int64."
         ),
         tests=[
-            "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileLinalgOpInfoNEURON::test_compile_linalg_linalg_matrix_sqrth_neuron_float32",
-            "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_linalg_matrix_sqrth_neuron_float32",
             "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_abs_neuron_int64",
-            "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_linalg_matrix_sqrth_neuron_float32",
             "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_logit_neuron_bfloat16",
             "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_logit_neuron_float32",
             "neuron_compile_ops/test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_logit_neuron_float64",
@@ -808,7 +816,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_LPPool2d_neuron_float32",
             "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_LPPool3d_neuron_float32",
             "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_LazyConv1d_neuron_float32",
-            "test_modules.py::TestModuleNEURON::test_cpu_gpu_parity_nn_ReplicationPad3d_neuron_float32",
         ],
     ),
     SkipGroup(
@@ -874,18 +881,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "[PT 2.14] scatter_add_large triggers NRT allocator crash on"
-            " large tensor inputs. The test creates tensors exceeding"
-            " the default allocation threshold."
-        ),
-        tests=[
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_scatter_add_large_neuron_bfloat16",
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_scatter_add_large_neuron_float16",
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_scatter_add_large_neuron_float32",
-        ],
-    ),
-    SkipGroup(
-        reason=(
             "[PT 2.14][foreach_norm] foreach_reduce_large_input norm tests fail on"
             " bf16/fp16 due to reduced-precision accumulation on Neuron."
         ),
@@ -908,16 +903,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "[PT 2.14][foreach_different_devices] Test creates interleaved"
-            " [device_t, cpu_t] tensor lists. foreach raises for mixed"
-            " devices, then asserts element-wise native_op also raises."
-            " On Neuron, element-wise pairs are same-device (device+device,"
-            " cpu+cpu) so no error is raised. Platform difference, not a bug."
-        ),
-        tests=x.FOREACH_DIFFERENT_DEVICES,
-    ),
-    SkipGroup(
-        reason=(
             "[PT 2.14][baddbmm_out] PT 2.14 added dtype guard for out= argument."
             " Test expects RuntimeError for float32->long unsafe cast"
             " but Neuron dispatch does not enforce the same out-dtype check."
@@ -933,19 +918,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " the product of dimensions for overflow."
         ),
         tests=[
-            "test_view_ops.py::TestOldViewOpsNEURON::test_resize_overflow_neuron",
-        ],
-    ),
-    SkipGroup(
-        reason=(
-            "[PT 2.14][foreach_different_devices_misc] foreach_sub bool and"
-            " foreach pointwise different-devices — same mixed-device"
-            " pattern as binary_op_tensors_on_different_devices."
-        ),
-        tests=[
-            "test_foreach.py::TestForeachNEURON::test_binary_op_tensors_on_different_devices__foreach_sub_neuron_bool",
-            "test_foreach.py::TestForeachNEURON::test_pointwise_op_tensors_on_different_devices__foreach_addcdiv_neuron_float32",
-            "test_foreach.py::TestForeachNEURON::test_pointwise_op_tensors_on_different_devices__foreach_addcmul_neuron_float32",
+            "test_view_ops.py::TestOldViewOps*NEURON::test_resize_overflow_neuron",
         ],
     ),
     SkipGroup(
@@ -954,25 +927,15 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " with different wording than the regex the test expects."
         ),
         tests=[
-            "test_indexing.py::TestIndexingNEURON::test_gather_take_along_dim_cross_device_neuron_float32",
-            "test_indexing.py::TestIndexingNEURON::test_index_put_deterministic_with_optional_tensors_neuron",
+            "test_indexing.py::TestIndexing*NEURON::test_gather_take_along_dim_cross_device_neuron_float32",
+            "test_indexing.py::TestIndexing*NEURON::test_index_put_deterministic_with_optional_tensors_neuron",
             "test_nn.py::TestNNDeviceTypeNEURON::test_cosine_embedding_loss_error_on_nonexpandable_shapes_neuron",
-        ],
-    ),
-    SkipGroup(
-        reason=(
-            "[PT 2.14][unsupported_dtype] eye float8_e4m3fnuz/e5m2fnuz"
-            " — ScalarType 25/26 not supported on Neuron."
-        ),
-        tests=[
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_eye_executor_aten_neuron_float8_e4m3fnuz",
-            "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_eye_executor_aten_neuron_float8_e5m2fnuz",
         ],
     ),
     SkipGroup(
         reason="[PT 2.14][unsupported_dtype] uint64 ScalarType not supported on Neuron.",
         tests=[
-            "test_indexing.py::TestIndexingNEURON::test_setitem_uint64_above_int64_max_neuron",
+            "test_indexing.py::TestIndexing*NEURON::test_setitem_uint64_above_int64_max_neuron",
             "test_torch.py::TestTorchDeviceTypeNEURON::test_fill_barebones_unsigned_neuron_uint64",
         ],
     ),
@@ -985,7 +948,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason="[PT 2.14][not_implemented] avg_pool3d not implemented for BFloat16 on Neuron.",
         tests=[
-            "nn/test_pooling.py::TestPoolingNNDeviceTypeNEURON::test_pooling_bfloat16_neuron",
+            "nn/test_pooling.py::TestPoolingNNDevice*NEURON::test_pooling_bfloat16_neuron",
         ],
     ),
     SkipGroup(
@@ -994,8 +957,8 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " — Neuron expects batched input."
         ),
         tests=[
-            "nn/test_convolution.py::TestConvolutionNNDeviceTypeNEURON::test_slow_conv_dilated2d_unbatched_neuron",
-            "nn/test_convolution.py::TestConvolutionNNDeviceTypeNEURON::test_slow_conv_dilated3d_unbatched_neuron",
+            "nn/test_convolution.py::TestConvolutionNNDevice*NEURON::test_slow_conv_dilated2d_unbatched_neuron",
+            "nn/test_convolution.py::TestConvolutionNNDevice*NEURON::test_slow_conv_dilated3d_unbatched_neuron",
         ],
     ),
     SkipGroup(
@@ -1017,9 +980,9 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " not supported in Torch-MLIR lowering."
         ),
         tests=[
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_gather_neuron_uint16",
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_gather_neuron_uint32",
-            "test_scatter_gather_ops.py::TestScatterGatherNEURON::test_gather_neuron_uint64",
+            "test_scatter_gather_ops.py::TestScatterGather*NEURON::test_gather_neuron_uint16",
+            "test_scatter_gather_ops.py::TestScatterGather*NEURON::test_gather_neuron_uint32",
+            "test_scatter_gather_ops.py::TestScatterGather*NEURON::test_gather_neuron_uint64",
         ],
     ),
     SkipGroup(
@@ -1029,7 +992,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " does not raise the same scalar-device validation error."
         ),
         tests=[
-            "test_foreach.py::TestForeachNEURON::test_0dim_tensor_overload_exception_neuron",
+            "test_foreach.py::TestForeach*NEURON::test_0dim_tensor_overload_exception_neuron",
         ],
     ),
     SkipGroup(
@@ -1041,4 +1004,109 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "test_autograd.py::TestAutogradForwardMode::test_forward_level_cleanup",
         ],
     ),
+    SkipGroup(
+        reason=(
+            "float8 fnuz dtypes are unsupported on Neuron. torch._scaled_mm declines them and"
+            " raises NotImplementedError. The CPU kernel does not take them either, so there is"
+            " no fallback."
+        ),
+        tests=[
+            "test_decomp.py::TestDecompNEURON::test_comprehensive_torch__scaled_mm_neuron_float8_e4m3fnuz",
+            "test_decomp.py::TestDecompNEURON::test_comprehensive_torch__scaled_mm_neuron_float8_e5m2fnuz",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "[platform.narrow_float] The Neuron attention kernels convert float16 tiles to"
+            " bfloat16, so the Neuron varlen path has bfloat16 accuracy for float16 inputs."
+            " test_varlen_vs_sdpa accepts a varlen error of at most 2x the error of Neuron SDPA."
+            " Neuron SDPA uses the math path for float16, so the bfloat16 error is larger than"
+            " this limit. precedent: [platform.narrow_float] bf16/fp16"
+            " floor_divide/remainder/div-floor"
+        ),
+        tests=[
+            # window_size 0 (-1, -1), 1 (-1, 0), 2 (4, 0), 4 (0, 0) and 5 (1, 0) run.
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_varlen_vs_sdpa_*_float16_*_window_size[01245]_*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Not implemented: aten::_flash_attention_forward and aten::_flash_attention_backward"
+            " with a window that keeps keys after the query on Neuron. The Neuron lowering"
+            " supports (-1, -1), (-1, 0) and a causal window (W - 1, 0) with W >= 1. It raises"
+            " NotImplementedError for other window_size values. xfail, not skip, so an xpass"
+            " flags the cases that run now. Tracking: #TODO-issue"
+        ),
+        # A nodeid names window_size by its index in the upstream @parametrize list.
+        # test_varlen_vs_sdpa: 3 (-1, 4), 6 (0, 1), 7 (0, -1), 8 (4, 4), 9 (8, 2), 10 (1025, 1025).
+        # test_batch_invariance: 2 (1025, 1025).
+        tests=[
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_varlen_vs_sdpa_*_window_size[36789]_*",
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_varlen_vs_sdpa_*_window_size10_*",
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_batch_invariance_*_window_size2_backend_fa2_neuron_*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Not guaranteed: bitwise batch invariance of aten::_flash_attention_forward on Neuron."
+            " num_splits=1 runs as num_splits=None, since the Neuron kernels never split the keys."
+            " But the eager plan picks the varlen kernels or the nkilib kernels from the total"
+            " length and max_q, and the nkilib kernels tile by packed position, so the last bits"
+            " of a document's output and grads can change with the other documents in the batch."
+            " xfail, not skip, so an xpass shows when the output is batch invariant."
+        ),
+        # num_splits_1 is num_splits=1. num_splits1 is num_splits=None (index 1), which runs.
+        tests=[
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_batch_invariance_*_num_splits_1_window_size[01]_backend_fa2_neuron_*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Not implemented: aten::_flash_attention_forward with seqused_k (KV-cache decode)"
+            " on Neuron. The Neuron lowering raises NotImplementedError for seqused_k. xfail,"
+            " not skip, so an xpass flags when support lands. Tracking: #TODO-issue"
+        ),
+        tests=[
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_seqused_k_kv_cache_*",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Not implemented: aten::_flash_attention_forward with block_table (paged KV cache)"
+            " on Neuron. These tests also pass seqused_k, so they raise NotImplementedError at"
+            " the seqused_k check first. xfail, not skip, so an xpass flags when support lands."
+            " Tracking: #TODO-issue"
+        ),
+        tests=[
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_block_table_kv_cache_*",
+        ],
+    ),
 ]
+
+
+def _float8_e4m3fn_unsupported_and_strict_fallback() -> bool:
+    """True where float8_e4m3fn is unsupported (trn1, trn2) and CPU fallback is blocked."""
+    import os
+
+    from torch_neuronx.utils import is_float8_e4m3fn_supported
+
+    # Read after importing torch_neuronx, which sets the build's default for this flag.
+    strict = os.environ.get("TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS") == "1"
+    return strict and not is_float8_e4m3fn_supported()
+
+
+if _float8_e4m3fn_unsupported_and_strict_fallback():
+    XFAIL_GROUPS.append(
+        SkipGroup(
+            reason=(
+                "Upstream torch._scaled_mm samples always use float8_e4m3fn, which this platform"
+                " lacks. The op declines it and needs a CPU fallback, which"
+                " TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1 blocks."
+            ),
+            tests=[
+                "test_ops.py::TestCommonNEURON::test_out_warning_torch__scaled_mm_neuron",
+                "test_decomp.py::TestDecompNEURON::test_comprehensive_torch__scaled_mm_neuron_float8_e5m2",
+                "test_decomp.py::TestDecompNEURON::test_comprehensive_torch__scaled_mm_neuron_float8_e4m3fn",
+            ],
+        )
+    )

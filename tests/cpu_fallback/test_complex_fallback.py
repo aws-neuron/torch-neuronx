@@ -1,13 +1,7 @@
-"""Tests for complex-dtype CPU fallback behavior.
+"""Tests for CPU fallback with complex inputs.
 
-The global PrivateUse1 fallback (`neuron_cpu_fallback`) routes ops with no
-native Neuron kernel to CPU. Complex dtypes are never supported natively,
-so they always fall back. When TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1
-the fallback handler raises instead — but only for complex *inputs*, not for
-ops that merely produce a complex result from real inputs (e.g. aten::complex.out).
-
-See torch_neuronx/csrc/core/NeuronBindings.cpp::neuron_cpu_fallback and
-torch_neuronx/csrc/core/dispatch/DispatchUtils.h::HasComplexNonOutputInput.
+Unregistered ops can use CPU fallback for real and complex inputs.
+Guard tests disable complex decomposition.
 """
 
 import os
@@ -52,8 +46,10 @@ class TestComplexFallback:
     @pytest.mark.skipif(
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
-    def test_complex_input_raises_when_flag_set(self):
-        """Complex input to an op without native Neuron support raises."""
+    def test_registered_complex_input_raises_when_flag_set(self, monkeypatch):
+        """Registered ops retain the guard when decomposition is disabled."""
+        monkeypatch.setenv("TORCH_NEURONX_COMPLEX_DECOMPOSE", "0")
+        assert torch._C._dispatch_has_kernel_for_dispatch_key("aten::asinh", "PrivateUse1")
         z = torch.randn(4, 4, dtype=torch.complex64).to("neuron")
         with pytest.raises(RuntimeError) as excinfo:
             torch.asinh(z)
@@ -69,11 +65,7 @@ class TestComplexFallback:
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
     def test_complex_output_from_real_inputs_does_not_raise(self):
-        """aten::complex.out produces complex from real inputs — should fall back silently.
-
-        The guard skips out= params via HasComplexNonOutputInput, so this path
-        is not blocked even when the flag is set.
-        """
+        """Complex outputs from real inputs remain valid when the flag is set."""
         real = torch.randn(4, 4, device="neuron")
         imag = torch.randn(4, 4, device="neuron")
         result = torch.complex(real, imag)
@@ -89,11 +81,7 @@ class TestComplexFallback:
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
     def test_whitelisted_view_on_complex_does_not_raise(self):
-        """View ops in VIEW_OPS_WHITELIST are exempt from the guard.
-
-        view_as_complex reshapes a real tensor into a complex view without
-        computing on complex values — backend capability is irrelevant.
-        """
+        """Complex views remain valid when the flag is set."""
         real = torch.randn(4, 2, device="neuron")  # last dim = 2 for complex pairing
         result = torch.view_as_complex(real)
         assert result.dtype == torch.complex64
@@ -102,15 +90,40 @@ class TestComplexFallback:
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
     def test_unimplemented_non_complex_op_still_falls_back(self):
-        """Ops without native Neuron kernels but no complex input still silent-fall-back.
-
-        The guard is narrowly scoped to complex-input ops; ops like aten::uniform_
-        (called by torch.randn) and other infrastructure ops must keep working.
-        """
-        # torch.randn internally calls aten::uniform_ which has no Neuron kernel.
+        """Unregistered random factory ops remain valid when the flag is set."""
         x = torch.randn(4, 4, device="neuron")
         assert x.shape == (4, 4)
         assert x.device.type == "neuron"
+
+
+class TestUnimplementedLinalgFallback:
+    @pytest.mark.skipif(
+        not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
+    )
+    @pytest.mark.parametrize("dtype", ["float32", "complex64", "complex128"])
+    @pytest.mark.parametrize(
+        "op_name,fallback_op",
+        [
+            ("qr", "aten::linalg_qr.out"),
+            ("eigh", "aten::_linalg_eigh.eigenvalues"),
+        ],
+    )
+    def test_unimplemented_op_falls_back(self, op_name, fallback_op, dtype):
+        """Unregistered linalg ops preserve results and report CPU fallback."""
+        assert not torch._C._dispatch_has_kernel_for_dispatch_key(fallback_op, "PrivateUse1")
+        x_cpu = torch.randn(4, 4, dtype=getattr(torch, dtype))
+        x_cpu = x_cpu + x_cpu.mH
+        op = getattr(torch.linalg, op_name)
+        expected = op(x_cpu)
+        x = x_cpu.to("neuron")
+        torch_neuronx.clear_op_tracking()
+        actual = op(x)
+        torch_neuronx.synchronize()
+        assert fallback_op in torch_neuronx.get_fallback_ops()
+        for result, reference in zip(actual, expected, strict=True):
+            assert result.device == x.device
+            assert result.dtype == reference.dtype
+            torch.testing.assert_close(result.cpu(), reference, rtol=1e-4, atol=1e-4)
 
 
 class TestComplexFallbackFlagUnset:
@@ -213,8 +226,9 @@ class TestComplexCPUFallbackOps:
     @pytest.mark.skipif(
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
-    def test_complex128_contiguous_still_raises_when_flag_set(self):
-        """complex128 lanes are float64, so copy_ declines it — the policy must still raise."""
+    def test_complex128_contiguous_still_raises_when_flag_set(self, monkeypatch):
+        """The guard rejects complex128 contiguous copies without decomposition."""
+        monkeypatch.setenv("TORCH_NEURONX_COMPLEX_DECOMPOSE", "0")
         x = torch.randn(8, 8, dtype=torch.complex128).to("neuron").transpose(0, 1)
         with pytest.raises(RuntimeError, match="aten::contiguous"):
             x.contiguous()
@@ -222,8 +236,9 @@ class TestComplexCPUFallbackOps:
     @pytest.mark.skipif(
         not FLAG_ENABLED, reason="Requires TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1"
     )
-    def test_complex_channels_last_contiguous_still_raises_when_flag_set(self):
-        """Only MemoryFormat::Contiguous goes on device; channels_last stays on the fallback."""
+    def test_complex_channels_last_contiguous_still_raises_when_flag_set(self, monkeypatch):
+        """The guard rejects channels_last contiguous copies without decomposition."""
+        monkeypatch.setenv("TORCH_NEURONX_COMPLEX_DECOMPOSE", "0")
         x = torch.randn(2, 3, 4, 5, dtype=torch.complex64).to("neuron")
         with pytest.raises(RuntimeError, match="aten::contiguous"):
             x.contiguous(memory_format=torch.channels_last)

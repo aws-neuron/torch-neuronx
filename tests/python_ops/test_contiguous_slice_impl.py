@@ -1,5 +1,8 @@
 """Tests ensuring slice-based contiguous path is used when applicable."""
 
+import random
+import re
+
 import pytest
 import torch
 
@@ -151,3 +154,162 @@ class TestContiguousSlice:
         expected = torch.ones(s, s, s, dtype=torch.int16)
         expected[2, :, 3] = 0
         assert torch.equal(t.cpu(), expected), "Only narrow(0,2).narrow(2,3) region should be zero"
+
+
+_COALESCE_DTYPES = [torch.bfloat16, torch.float16, torch.float32, torch.int32]
+
+
+def _coalesce_base(shape, dtype):
+    if dtype.is_floating_point:
+        return torch.randn(shape).to(dtype)
+    return torch.randint(-1000, 1000, shape, dtype=dtype)
+
+
+def _check_coalesced(base, view_fn):
+    ref = view_fn(base).contiguous()
+    v = view_fn(base.to("neuron"))
+    assert not v.is_contiguous()
+    with track_neuron_ops():
+        got = v.contiguous()
+        assert_op_runs_on_neuron("aten::contiguous")
+    assert got.is_contiguous() and got.shape == ref.shape and got.dtype == ref.dtype
+    assert not got._is_view()
+    assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.usefixtures("enable_metrics_for_class")
+class TestContiguousCoalesce:
+    """fp32/bf16/fp16/int32 views with 65-128 byte rows run at their merged rank and match CPU."""
+
+    @pytest.mark.parametrize("dtype", _COALESCE_DTYPES, ids=str)
+    @pytest.mark.parametrize("part", [1, 2])
+    def test_coalesce_fused_qkv_split_views(self, dtype, part):
+        qkv = _coalesce_base((2, 512, 2, 10, 64), dtype)
+        _check_coalesced(
+            qkv, lambda t: torch.split(t, [8, 1, 1], dim=-2)[part].reshape(2, 512, -1, 64)
+        )
+
+    @pytest.mark.parametrize("dtype", _COALESCE_DTYPES, ids=str)
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda t: t[:, :, 1, :, :32],
+            lambda t: t[:, 3:7, :, 2, :],
+            lambda t: t[1:, :, :, 4:5, 8:40],
+            lambda t: t[..., ::2],
+            lambda t: t.select(3, 6)[:, :100],
+        ],
+        ids=[
+            "mid_select_half_row",
+            "range_select",
+            "offset_ranges",
+            "step2_last",
+            "select_then_slice",
+        ],
+    )
+    def test_coalesce_slice_views(self, dtype, view):
+        _check_coalesced(_coalesce_base((3, 128, 2, 10, 64), dtype), view)
+
+    @pytest.mark.parametrize("dtype", _COALESCE_DTYPES, ids=str)
+    def test_coalesce_broadcast_and_transpose_views(self, dtype):
+        _check_coalesced(_coalesce_base((1, 1, 64), dtype), lambda t: t.expand(4, 32, 64))
+        _check_coalesced(_coalesce_base((16, 1, 1, 64), dtype), lambda t: t.expand(16, 3, 5, 64))
+        _check_coalesced(_coalesce_base((4, 16, 256, 64), dtype), lambda t: t.transpose(1, 2))
+        _check_coalesced(
+            _coalesce_base((4, 16, 256, 64), dtype), lambda t: t.transpose(1, 2)[:, :, :, :32]
+        )
+
+    @pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.bool, torch.int16], ids=str)
+    def test_coalesce_declined_dtypes_match_cpu(self, dtype):
+        width = 64 if dtype == torch.int16 else 128
+        base = torch.randint(0, 2 if dtype == torch.bool else 100, (2, 64, 2, 10, width)).to(dtype)
+        ref = base[:, :, :, 5].contiguous()
+        got = base.to("neuron")[:, :, :, 5].contiguous()
+        assert torch.equal(got.cpu(), ref)
+
+    def test_coalesce_size_one_dims_and_autograd(self):
+        x = torch.randn(4, 1, 256, 1, 64, requires_grad=True)
+        xd = x.detach().to("neuron").requires_grad_(True)
+        y = xd[:, :, :, :, :32].contiguous()
+        assert torch.equal(y.detach().cpu(), x[:, :, :, :, :32].detach().contiguous())
+        y.sum().backward()
+        ref = torch.zeros_like(x)
+        ref[..., :32] = 1
+        assert torch.equal(xd.grad.cpu(), ref)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
+    def test_coalesce_offset_transposed_views(self, dtype):
+        """Transposed views at different storage offsets merge to rank 3 and each match CPU."""
+        width = 128 // dtype.itemsize
+        base = _coalesce_base((3, 4, 8, 16, width), dtype)
+        base_neuron = base.to("neuron")
+        for i in range(base.shape[0]):
+            v = base_neuron[i].permute(2, 0, 1, 3)
+            assert v.storage_offset() == i * v.numel()
+            got = v.contiguous()
+            assert torch.equal(got.cpu(), base[i].permute(2, 0, 1, 3).contiguous())
+
+    @pytest.mark.parametrize(
+        "dtype,width,view,coalesced",
+        [
+            (torch.bfloat16, 64, "select", True),
+            (torch.float16, 33, "select", True),
+            (torch.float32, 17, "select", True),
+            (torch.float32, 32, "select", True),
+            (torch.int32, 32, "select", True),
+            (torch.bfloat16, 64, "rank3", True),
+            (torch.bfloat16, 32, "select", False),
+            (torch.bfloat16, 65, "select", False),
+            (torch.float32, 16, "select", False),
+            (torch.float32, 33, "select", False),
+            (torch.int16, 64, "select", False),
+            (torch.int8, 128, "select", False),
+            (torch.bfloat16, 64, "transpose", False),
+            (torch.bfloat16, 128, "step2", False),
+        ],
+        ids=[
+            "bf16_128B",
+            "fp16_66B",
+            "fp32_68B",
+            "fp32_128B",
+            "int32_128B",
+            "bf16_rank3",
+            "bf16_64B",
+            "bf16_130B",
+            "fp32_64B",
+            "fp32_132B",
+            "int16_128B",
+            "int8_128B",
+            "bf16_outer_transposed",
+            "bf16_last_stride2",
+        ],
+    )
+    def test_coalesced_rank_in_compiled_graph(
+        self, monkeypatch, tmp_path, dtype, width, view, coalesced
+    ):
+        """In the gate the compiled contiguous graph has a rank-2 input; outside it, rank 3 or 4."""
+        # contiguous is not on the dynamic-NKI allowlist, so this keeps it on the static path.
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "1")
+        monkeypatch.setenv("TORCH_NEURONX_DEBUG_DIR", str(tmp_path))
+        monkeypatch.setenv("TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS", "1")
+        # A fresh leading dim, so the graph compiles in this process and is dumped.
+        rows = random.randrange(1 << 12, 1 << 14)
+        base = torch.zeros(2, rows, 2, 10, width, dtype=dtype, device="neuron")
+        views = {
+            "select": lambda t: t[:, :, :, 5],
+            "rank3": lambda t: t[0, :, :, 5],
+            "transpose": lambda t: t[:, :, :, 5].transpose(0, 1),
+            "step2": lambda t: t[:, :, :, 5, ::2],
+        }
+        v = views[view](base)
+        got = v.contiguous()
+        assert got.shape == v.shape and torch.equal(got.cpu(), v.cpu())
+        ranks = []
+        for meta in tmp_path.glob("neuronx-cc/*/metadata.txt"):
+            if "aten::contiguous" in meta.read_text():
+                mlir = (meta.parent / "module.mlir").read_text()
+                arg = re.search(r"%arg0: tensor<([0-9x]+)x[a-z]", mlir)
+                ranks.append(arg.group(1).count("x") + 1)
+        if dtype not in (torch.int8, torch.int16):
+            assert ranks, "no contiguous graph was compiled"
+        assert (2 in ranks) == coalesced, ranks

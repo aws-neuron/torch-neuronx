@@ -2125,6 +2125,11 @@ public:
       populateReturnOpTypeConversionPattern(patterns, typeConverter);
       target.addDynamicallyLegalOp<func::ReturnOp>(
           [&](func::ReturnOp op) { return typeConverter.isLegal(op); });
+      // A func.call of an outlined function, for example an invoke_subgraph
+      // body, must pass the scalars as tensors too, as the callee signature.
+      populateCallOpTypeConversionPattern(patterns, typeConverter);
+      target.addDynamicallyLegalOp<func::CallOp>(
+          [&](func::CallOp op) { return typeConverter.isLegal(op); });
 
       result =
           applyPartialConversion(getOperation(), target, std::move(patterns));

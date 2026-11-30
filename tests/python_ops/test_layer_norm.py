@@ -10,6 +10,7 @@ import torch.nn.functional as func
 
 import torch_neuronx
 from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
     assert_op_runs_on_neuron,
     assert_raises,
     track_neuron_ops,
@@ -560,3 +561,70 @@ class TestLayerNormOperations:
         loss_neuron.backward()
 
         torch.testing.assert_close(input_neuron.grad.cpu(), input_cpu.grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "compiled,fp32_affine",
+        [(False, False), (True, False), (True, True)],
+    )
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_layer_norm_low_precision_computes_in_fp32(self, compiled, dtype, fp32_affine):
+        """Layer norm output has at most 1.1 times the same-dtype CPU error."""
+        x = torch.randn(2, 8192, generator=torch.Generator().manual_seed(20261215)).to(dtype)
+        affine_dtype = torch.float32 if fp32_affine else dtype
+        weight = (
+            torch.randn(8192, generator=torch.Generator().manual_seed(20261216)) * 0.05 + 1.0
+        ).to(affine_dtype)
+        bias = (torch.randn(8192, generator=torch.Generator().manual_seed(20261217)) * 0.05).to(
+            affine_dtype
+        )
+
+        def fn(input_, scale, offset):
+            return torch.ops.aten.native_layer_norm.default(input_, [8192], scale, offset, 1e-5)
+
+        call = torch.compile(fn, backend="neuron") if compiled else fn
+        actuals = call(x.to("neuron"), weight.to("neuron"), bias.to("neuron"))
+        cpus = fn(x, weight, bias)
+        truths = fn(x.double(), weight.double(), bias.double())
+
+        for index, (actual, cpu, truth) in enumerate(zip(actuals, cpus, truths, strict=True)):
+            # Neuron eager exposes saved statistics as fp32 through its existing dispatcher
+            # metadata. Compile mode exercises and checks this decomposition's ATen dtypes.
+            if compiled or index == 0:
+                assert actual.dtype == cpu.dtype
+            if cpu.dtype == torch.float32:
+                torch.testing.assert_close(actual.cpu(), cpu, rtol=1e-5, atol=1e-6)
+                continue
+            assert_frobenius_ratio(actual, cpu, truth, 1.1)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("affine", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_layer_norm_low_precision_large_offset_small_spread(self, compiled, affine, dtype):
+        """Each element of a row with a large offset and a small spread matches fp32 CPU.
+
+        Subtracting the mean before scaling is exact here. Scaling first and then subtracting
+        cancels about ``|mean| / std * 2**-24``, which is 2e-2 relative for this float16 row.
+        The bfloat16 row is longer, so its cancellation is larger than bfloat16 rounding.
+        """
+        n, offset, spike = {
+            torch.float16: (1024, 1000.0, 0.5),
+            torch.bfloat16: (32768, 1020.0, 4.0),
+        }[dtype]
+        x = torch.full((4, n), offset)
+        x[:, 7] += spike
+        x = x.to(dtype)
+        weight = torch.linspace(0.5, 1.5, n).to(dtype) if affine else None
+
+        def fn(input_, scale):
+            return func.layer_norm(input_, (n,), scale)
+
+        call = torch.compile(fn, backend="neuron", fullgraph=True) if compiled else fn
+        with track_neuron_ops():
+            actual = call(x.to("neuron"), None if weight is None else weight.to("neuron"))
+            if not compiled:
+                assert_op_runs_on_neuron("native_layer_norm")
+        expected = fn(x.float(), None if weight is None else weight.float())
+
+        assert actual.dtype == dtype
+        eps = torch.finfo(dtype).eps
+        torch.testing.assert_close(actual.cpu().float(), expected, rtol=eps, atol=0)

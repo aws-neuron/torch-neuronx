@@ -45,6 +45,13 @@ TEST_F(PlatformUtilsTest, GetInstanceType_Trn3PDS98) {
   EXPECT_EQ(GetInstanceType(), "trn3u");
 }
 
+TEST_F(PlatformUtilsTest, GetInstanceType_Trn3EN) {
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN3EN);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_EQ(GetInstanceType(), "trn3en");
+}
+
 TEST_F(PlatformUtilsTest, GetInstanceType_NrtFailure) {
   EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _)).WillOnce(Return(NRT_FAILURE));
   EXPECT_THROW(GetInstanceType(), std::runtime_error);
@@ -66,11 +73,119 @@ TEST_F(PlatformUtilsTest, GetPlatformTarget_Trn3_B1Revision) {
   EXPECT_EQ(GetPlatformTarget(), "trn3");
 }
 
+TEST_F(PlatformUtilsTest, GetPlatformTarget_Trn3EN) {
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN3EN);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_EQ(GetPlatformTarget(), "trn3");
+}
+
 TEST_F(PlatformUtilsTest, GetPlatformTarget_Trn2_NoRevision) {
   auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
   EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
       .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
   EXPECT_EQ(GetPlatformTarget(), "trn2");
+}
+
+// --- GetVncHbmLimitScale tests ---
+
+// Mocks NRT and saves NEURON_LOGICAL_NC_CONFIG. Cardinality is load-bearing: the
+// code reads the instance type once when the variable is set, twice when unset.
+class GetVncHbmLimitScaleTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const char* existing = std::getenv("NEURON_LOGICAL_NC_CONFIG");
+    saved_value_ = existing ? std::string(existing) : "";
+    had_value_ = existing != nullptr;
+  }
+
+  void TearDown() override {
+    if (had_value_) {
+      ::setenv("NEURON_LOGICAL_NC_CONFIG", saved_value_.c_str(), /*overwrite=*/1);
+    } else {
+      ::unsetenv("NEURON_LOGICAL_NC_CONFIG");
+    }
+  }
+
+  torch_neuronx::testing::MockNRTSession mock_session_;
+  torch_neuronx::testing::MockNRT* mock_nrt_ = torch_neuronx::testing::MockNRT::GetInstance();
+  std::string saved_value_;
+  bool had_value_ = false;
+};
+
+TEST_F(GetVncHbmLimitScaleTest, Trn2ActiveLncOneHalvesScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "1", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 0.5);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, Trn2ActiveLncTwoKeepsFullScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "2", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, Trn2UnsetLncConfigKeepsFullScale) {
+  ::unsetenv("NEURON_LOGICAL_NC_CONFIG");
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .Times(2)
+      .WillRepeatedly(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, Trn1KeepsFullScale) {
+  ::unsetenv("NEURON_LOGICAL_NC_CONFIG");
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN1);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .Times(2)
+      .WillRepeatedly(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, ActiveLncAboveDefaultKeepsFullScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "4", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, ZeroLncConfigKeepsFullScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "0", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, NonNumericLncConfigKeepsFullScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "abc", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN2);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
+}
+
+TEST_F(GetVncHbmLimitScaleTest, Trn3ActiveLncOneHalvesScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "1", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(NRT_INSTANCE_TRN3);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 0.5);
+}
+
+// Locks the safe fallback: an unknown or new device keeps 1.0, not a silent under-report.
+TEST_F(GetVncHbmLimitScaleTest, UnknownInstanceKeepsFullScale) {
+  ::setenv("NEURON_LOGICAL_NC_CONFIG", "1", /*overwrite=*/1);
+  auto info = MakeInstanceInfo(/*family=*/9999);
+  EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+      .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_DOUBLE_EQ(GetVncHbmLimitScale(), 1.0);
 }
 
 // --- GetCompilerVersion tests ---
@@ -158,6 +273,54 @@ TEST_F(IsHloContentKeyEnabledTest, TrueForNonZeroStrings) {
   EXPECT_TRUE(IsHloContentKeyEnabled());
   ::setenv("TORCH_NEURONX_NEFF_KEY_FROM_HLO", "", /*overwrite=*/1);
   EXPECT_TRUE(IsHloContentKeyEnabled());
+}
+
+class GetHloCacheModeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const char* existing = std::getenv("TORCH_NEURONX_HLO_CACHE");
+    had_value_ = existing != nullptr;
+    if (had_value_) saved_value_ = existing;
+  }
+
+  void TearDown() override {
+    if (had_value_) {
+      ::setenv("TORCH_NEURONX_HLO_CACHE", saved_value_.c_str(), /*overwrite=*/1);
+    } else {
+      ::unsetenv("TORCH_NEURONX_HLO_CACHE");
+    }
+  }
+
+  std::string saved_value_;
+  bool had_value_ = false;
+};
+
+TEST_F(GetHloCacheModeTest, ReadHintWhenUnset) {
+  ::unsetenv("TORCH_NEURONX_HLO_CACHE");
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kReadHint);
+}
+
+TEST_F(GetHloCacheModeTest, ParsesEachMode) {
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "read_hint", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kReadHint);
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "read_hlo", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kReadHlo);
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "off", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kOff);
+}
+
+// "1" and "0" are the values of the old on/off flag.
+TEST_F(GetHloCacheModeTest, AcceptsTheOldValues) {
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "1", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kReadHint);
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "0", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kOff);
+}
+
+// hlo_cache.py also turns the cache off for an unknown value, so the two languages agree.
+TEST_F(GetHloCacheModeTest, OffForAnUnknownValue) {
+  ::setenv("TORCH_NEURONX_HLO_CACHE", "true", /*overwrite=*/1);
+  EXPECT_EQ(GetHloCacheMode(), HloCacheMode::kOff);
 }
 
 }  // namespace

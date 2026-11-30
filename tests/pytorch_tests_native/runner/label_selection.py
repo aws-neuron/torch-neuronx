@@ -9,7 +9,7 @@ Inputs:
   * the PR's labels (list of strings — typically resolved by
     ``_reusable-resolve-labels.yml`` from the merge commit's PR)
   * a "force full suite" override (typically driven by the
-    ``ciflow:run-full-suite`` manual label)
+    ``ciflow:full-suite`` manual label)
 
 Outputs:
   * the dist config — either unmodified (full suite) or filtered to a

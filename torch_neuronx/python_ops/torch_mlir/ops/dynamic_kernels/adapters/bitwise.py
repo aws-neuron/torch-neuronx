@@ -16,24 +16,19 @@ result has to be viewed back to bool.
 
 import torch
 
-from torch_neuronx.utils import get_logical_neuron_cores
-
 from ..adapter_utils import (
     _TILE_M,
     _compile_or_load_neff,
     _hidden_compile_key,
     _int16_dest_buffer,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
 
 _GRAPH_NAME = "dynamic_nki_bitwise_or"
 
-# Row-interleaved LNC sharding, same scheme as the binary elementwise ops: M is
-# padded to one row tile per program, and the NEFF is traced at that many rows.
-_NUM_PROGRAMS = int(get_logical_neuron_cores())
-_ROW_GROUP = _TILE_M * _NUM_PROGRAMS
+_ROW_GROUP = _TILE_M
 
 # Only bool is supported/tested for now (the workload's attention masks). Integer
 # dtypes would work in the kernel but are intentionally left out until tested.
@@ -61,7 +56,7 @@ def _can_handle_bitwise_or(input_a, input_b, out=None, **_) -> bool:
 
 
 def _compile_fn(compile_key):
-    """Compile one row tile per LNC program at [_ROW_GROUP, H//2] int16 (the
+    """Compile one row tile at [_ROW_GROUP, H//2] int16 (the
     operands' int16 view) — H + dtype baked."""
     from torch_neuronx.python_ops.torch_mlir.kernel import TorchMlirKernel
 
@@ -78,38 +73,39 @@ def _compile_fn(compile_key):
 
 
 def _prepare_io(input_a, input_b, dest=None, **_):
-    """Pad rows so every LNC program executes the same number of row tiles, view
-    both operands + the output as int16 ([M_ceil, H//2]); reshape_output views the
-    int16 result back to bool."""
+    """Use exact rows for M >= 128 and view all buffers as int16."""
     H = input_a.shape[-1]  # noqa: N806
     M = input_a.numel() // H  # noqa: N806
     M_ceil = -(-M // _ROW_GROUP) * _ROW_GROUP  # noqa: N806
     device = input_a.device
 
+    exact_rows = M >= _TILE_M
+    rows = M if exact_rows else M_ceil
+
     def to_16(t):
-        """Pad a boolean operand and view its bytes as ``int16``.
+        """Flatten a boolean operand, pad it below one row tile, and view it as ``int16``.
 
         Args:
             t (torch.Tensor): Boolean operand to prepare.
 
         Returns:
-            torch.Tensor: Padded ``int16`` view; the view shares storage with the
-                prepared Boolean tensor.
+            torch.Tensor: ``int16`` view; the view shares storage with the prepared
+                Boolean tensor.
         """
-        return _pad_or_contig(t.reshape(-1, H), M_ceil).view(torch.int16)
+        view = t.reshape(-1, H)
+        prepared = view.contiguous() if exact_rows else _pad_or_contig(view, M_ceil)
+        return prepared.view(torch.int16)
 
     a16 = to_16(input_a)
     b16 = to_16(input_b)
-    nm = _num_tiles_tensor(M_ceil // _ROW_GROUP, device)
-    # Output buffer is M_ceil rows; a caller dest= (M*H) can only back it unpadded.
-    dest_buf = dest if M_ceil == M else None
-    outputs = (_int16_dest_buffer(dest_buf, M_ceil, H, device),)
+    nm = _num_rows_tensor(rows, device)
+    dest_buf = dest if exact_rows else None
+    outputs = (_int16_dest_buffer(dest_buf, rows, H, device),)
     return (a16, b16, nm), outputs, M
 
 
 def _reshape_output(outputs, original_args):
-    """View the int16 result back to bool ([M_ceil, H]), slice off padded rows,
-    restore the operand shape."""
+    """View the result as bool and restore the operand shape."""
     x = original_args[0]
     H = x.shape[-1]  # noqa: N806
     M = x.numel() // H  # noqa: N806

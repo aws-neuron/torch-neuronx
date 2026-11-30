@@ -11,11 +11,13 @@
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
+#include "torch_neuronx/csrc/core/cache/CacheUtils.h"
 #include "torch_neuronx/csrc/core/compilation/NeuronCompiler.h"
 #include "torch_neuronx/csrc/core/compilation/experimental/TensorizerCompiler.h"
 #include "torch_neuronx/csrc/core/dispatch/Int64Policy.h"
 #include "torch_neuronx/csrc/core/runtime/NRTHandler.h"
 #include "torch_neuronx/csrc/core/runtime/NRTUtils.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/NonTemporalMemcpy.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
@@ -69,8 +71,7 @@ std::string XLACompilableKernelExecution::GetXLAAdditionalArgs(const std::string
   // compile command line matches the legacy non-int64 stack.
   if (has_int64_io && torch_neuronx::dispatch::IsS64Passthrough()) {
     static const bool full_cast = [] {
-      const char* env = std::getenv("TORCH_NEURONX_INT64_FULL_CAST");
-      return env != nullptr && std::string(env) == "1";
+      return utils::GetEnv("TORCH_NEURONX_INT64_FULL_CAST") == "1";
     }();
     auto decision = torch_neuronx::dispatch::DecideInt64(op_name);
     if (decision == torch_neuronx::dispatch::Int64Decision::NATIVE) {
@@ -90,8 +91,14 @@ std::string XLACompilableKernelExecution::GetXLAAdditionalArgs(const std::string
   }
 
   // Append user-provided XLA flags from environment
-  if (const char* cc_flags_env = std::getenv("NEURON_CC_FLAGS")) {
-    args += " " + std::string(cc_flags_env);
+  if (auto cc_flags_env = utils::GetEnv("NEURON_CC_FLAGS")) {
+    args += " " + *cc_flags_env;
+  }
+
+  // The runtime fails to load some bound-checked grouped_mm NEFFs, so every _grouped_mm skips it.
+  const std::string no_bound_check = "--disable-internal-gather-scatter-bound-check";
+  if (op_name == "aten::_grouped_mm" && args.find(no_bound_check) == std::string::npos) {
+    args += " " + no_bound_check;
   }
 
   return args;
@@ -99,10 +106,7 @@ std::string XLACompilableKernelExecution::GetXLAAdditionalArgs(const std::string
 
 std::string XLACompilableKernelExecution::GetXLAOptimizationLevel() {
   // Get optimization level from environment or use default
-  if (const char* opt_level_env = std::getenv("NEURON_COMPILER_OPT_LEVEL")) {
-    return std::string(opt_level_env);
-  }
-  return "-O1";
+  return utils::GetEnv("NEURON_COMPILER_OPT_LEVEL").value_or("-O1");
 }
 
 XLACompilableKernelExecution::XLACompilableKernelExecution(
@@ -123,19 +127,63 @@ XLACompilableKernelExecution::XLACompilableKernelExecution(
           device_id),
       hlo_bytes_(hlo_bytes) {}
 
+const std::vector<uint8_t>& DeferredHlo::Get() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!bytes_.empty()) return bytes_;
+
+  auto hlo = cache_utils::HloCacheStore().Get(cache_utils::HashHloCacheKey(hlo_cache_key_));
+  if (!hlo || cache_utils::ComputeXXH3Hash128(*hlo) != hlo_hash_) {
+    if (on_missing_) {
+      try {
+        on_missing_();
+      } catch (const std::exception& e) {
+        TORCH_NEURONX_WARN("Failed to drop the stale dispatch entry", "op=", op_name_,
+                           "error=", e.what());
+      }
+    }
+    throw DeferredHloError("The HLO cache entry of op '" + op_name_ +
+                           "' is missing or changed. The next dispatch of this op lowers it "
+                           "again. Keep TORCH_NEURONX_HLO_CACHE_DIR in place while a process "
+                           "runs.");
+  }
+  bytes_ = std::move(*hlo);
+  return bytes_;
+}
+
 bool XLACompilableKernelExecution::ValidateImpl() const {
-  return CompilableKernelExecution::ValidateImpl() && !hlo_bytes_.empty();
+  return CompilableKernelExecution::ValidateImpl() &&
+         (!hlo_bytes_.empty() || deferred_hlo_ != nullptr);
+}
+
+bool XLACompilableKernelExecution::MaterializeIr() const {
+  if (!hlo_bytes_.empty()) return true;
+  if (!deferred_hlo_) return false;
+
+  hlo_bytes_ = deferred_hlo_->Get();
+  deferred_hlo_.reset();
+  GetCompilationCacheKey().InvalidateCachedStrings();
+  return true;
 }
 bool XLACompilableKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                                             c10::StreamId stream_id) const {
-  const std::string& operation_name = GetOpName();
-  TORCH_NEURONX_DEBUG("Scheduling compilable kernel", "operation=", operation_name);
-
   const CompilableKernelExecution& compilable_kernel =
       static_cast<const CompilableKernelExecution&>(*this);
   int device_id = GetDeviceId();
   NRTHandler::ExecutionConfig config(device_id, 1 /* num_cores */);
   auto model = NRTHandler::GetOrLoadModel(compilable_kernel, config);
+  return ScheduleLoadedModel(model, nrt_status, sequence_id, stream_id);
+}
+
+// Dispatch with a model that the caller retains, without a cache lookup. The
+// retained shared_ptr keeps the model alive for the whole NRT call.
+bool XLACompilableKernelExecution::ScheduleLoadedModel(
+    const std::shared_ptr<nrt::ModelHandle>& model, NRT_STATUS* nrt_status,
+    nrt::SequenceId* sequence_id, c10::StreamId stream_id) const {
+  const std::string& operation_name = GetOpName();
+  TORCH_NEURONX_DEBUG("Scheduling compilable kernel", "operation=", operation_name);
+
+  int device_id = GetDeviceId();
+  NRTHandler::ExecutionConfig config(device_id, 1 /* num_cores */);
 
   // Create slices for tensors with storage_offset > 0
   const auto src_data_ptrs = HandleContiguousSlicing(GetSrcDataPtrs(), src_tensor_ctxs_);
@@ -170,35 +218,45 @@ std::vector<uint8_t> XLACompilableKernelExecution::CompileToNeff() const {
 }
 
 // CompileOnlyKernelExecution implementation
-std::string CompileOnlyKernelExecution::GetCompileAdditionalArgs() {
+std::string CompileOnlyKernelExecution::GetCompileAdditionalArgs(const std::string& extra_args,
+                                                                 const std::string& compiler_args) {
   std::string args = "--model-type transformer --auto-cast=none";
 
   // Append user-provided flags from environment
-  if (const char* cc_flags_env = std::getenv("NEURON_CC_FLAGS")) {
-    args += " " + std::string(cc_flags_env);
+  if (auto cc_flags_env = utils::GetEnv("NEURON_CC_FLAGS")) {
+    args += " " + *cc_flags_env;
   }
 
+  if (!extra_args.empty() && args.find(extra_args) == std::string::npos) {
+    args += " " + extra_args;
+  }
+
+  // The graph flags come last, as they are. neuronx-cc parses them and keeps the last value of a
+  // repeated flag, so a graph --model-type or --auto-cast replaces the default.
+  if (!compiler_args.empty()) {
+    args += " " + compiler_args;
+  }
   return args;
 }
 
 std::string CompileOnlyKernelExecution::GetCompileOptimizationLevel() {
   // Get optimization level from environment or use default
-  if (const char* opt_level_env = std::getenv("NEURON_COMPILER_OPT_LEVEL")) {
-    return std::string(opt_level_env);
-  }
-  return "-O2";
+  return utils::GetEnv("NEURON_COMPILER_OPT_LEVEL").value_or("-O2");
 }
 
 CompileOnlyKernelExecution::CompileOnlyKernelExecution(const std::string& base_cache_key,
                                                        const std::vector<uint8_t>& mlir_bytes,
-                                                       bool has_collectives, CompileMode mode)
+                                                       bool has_collectives, CompileMode mode,
+                                                       const std::string& extra_args,
+                                                       const std::string& compiler_args)
     // WLO identity rides on the "|wlo" suffix of base_cache_key (added by the frontend), which
     // CompilationCacheKey inspects; no separate flag is threaded through the key.
-    : CompilableKernelExecution(CompilationCacheKey(base_cache_key, GetCompileAdditionalArgs(),
-                                                    GetCompileOptimizationLevel(), &mlir_bytes_,
-                                                    CacheKeySource::TORCH_COMPILE),
-                                GetCompileAdditionalArgs(), GetCompileOptimizationLevel(),
-                                has_collectives),
+    : CompilableKernelExecution(
+          CompilationCacheKey(base_cache_key, GetCompileAdditionalArgs(extra_args, compiler_args),
+                              GetCompileOptimizationLevel(), &mlir_bytes_,
+                              CacheKeySource::TORCH_COMPILE),
+          GetCompileAdditionalArgs(extra_args, compiler_args), GetCompileOptimizationLevel(),
+          has_collectives),
       NeuronKernelExecution("torch_compile", -1, false),
       mlir_bytes_(mlir_bytes),
       use_tensorizer_(mode == CompileMode::kTensorizer),
@@ -296,20 +354,33 @@ bool NeffDirectKernelExecution::ValidateImpl() const { return HasOutputs(); }
 
 std::vector<uint8_t> NeffDirectKernelExecution::CompileToNeff() const {
   // NEFF is pre-compiled. Must always result in a cache hit.
-  throw std::logic_error("NeffDirectKernelExecution expects pre-compiled graphs.");
+  throw std::logic_error(
+      "No NEFF is available for cache key '" + GetCompileKey() +
+      "'. This execution has no IR, so the compiler cannot make a NEFF. Write the NEFF with "
+      "put_neff_cache(persistent_key, neff_bytes, base_key) before execute_compiled_graph().");
 }
 
 bool NeffDirectKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                                          c10::StreamId stream_id) const {
-  // Create slices for tensors with storage_offset > 0
-  const auto src_data_ptrs = HandleContiguousSlicing(GetSrcDataPtrs(), src_tensor_ctxs_);
-  const auto dst_data_ptrs = HandleContiguousSlicing(GetDstDataPtrs(), dst_tensor_ctxs_);
-
   const CompilableKernelExecution& compilable_kernel =
       static_cast<const CompilableKernelExecution&>(*this);
   int device_id = GetDeviceId();
   NRTHandler::ExecutionConfig config(device_id, 1);
   auto model = NRTHandler::GetOrLoadModel(compilable_kernel, config);
+  return ScheduleLoadedModel(model, nrt_status, sequence_id, stream_id);
+}
+
+// Same contract as XLACompilableKernelExecution::ScheduleLoadedModel().
+bool NeffDirectKernelExecution::ScheduleLoadedModel(const std::shared_ptr<nrt::ModelHandle>& model,
+                                                    NRT_STATUS* nrt_status,
+                                                    nrt::SequenceId* sequence_id,
+                                                    c10::StreamId stream_id) const {
+  // Create slices for tensors with storage_offset > 0
+  const auto src_data_ptrs = HandleContiguousSlicing(GetSrcDataPtrs(), src_tensor_ctxs_);
+  const auto dst_data_ptrs = HandleContiguousSlicing(GetDstDataPtrs(), dst_tensor_ctxs_);
+
+  int device_id = GetDeviceId();
+  NRTHandler::ExecutionConfig config(device_id, 1);
   NRTHandler::DispatchModelExecution(model, src_data_ptrs, dst_data_ptrs, config, nrt_status,
                                      sequence_id, stream_id, GetInputNames(), GetOutputNames());
   return true;
@@ -450,6 +521,11 @@ bool AllocDirectKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceI
   }
   event_op_.Schedule(nrt_status, sequence_id, stream_id);
   return false;
+}
+
+bool AllocDirectKernelExecution::PredictAllocFailure() const {
+  return c10_neuron::NeuronCachingAllocator::lazy::PredictAllocFailure(dst_ptrs_[0], size_bytes_,
+                                                                       device_id_);
 }
 
 DeallocDirectKernelExecution::DeallocDirectKernelExecution(const std::string& op_name,
@@ -637,6 +713,8 @@ bool EventDirectKernelExecution::IsReady() const {
   if (action_ == EventAction::kSignal) {
     return true;
   }
+  // Do not throw: the runtime worker calls IsReady() while it picks work.
+  // Schedule() reports the event error.
   return event_->query();
 }
 
@@ -644,8 +722,8 @@ bool EventDirectKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceI
                                           c10::StreamId stream_id) const {
   // Events are host-side operations - always execute synchronously
   if (action_ == EventAction::kWait) {
-    // At this point, the event is assumed to have completed
-    EXECUTION_RUNTIME_CHECK(IsReady(), "Event not ready for wait");
+    // query() propagates an event error. The runtime then fails the consumer stream.
+    EXECUTION_RUNTIME_CHECK(GetEvent().query(), "Event not ready for wait");
     return false;
   }
   event_->complete_event();

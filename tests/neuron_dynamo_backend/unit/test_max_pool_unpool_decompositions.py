@@ -444,3 +444,99 @@ class TestMaxPoolUnpoolDecompositionsE2E:
         assert floor_vals.shape != ceil_vals.shape
         assert floor_vals.shape == (1, 1, 1, 1)
         assert ceil_vals.shape == (1, 1, 2, 2)
+
+    # --- Rank-3 (CHW) input ---
+    # Rank-3 input is unsqueezed to [1, C, H, W], decomposed through the
+    # rank-4 im2col path, and squeezed back. Every forward test returns the
+    # indices: if they were unused, the op would be canonicalized to plain
+    # max_pool2d and these tests would not reach the rank-3 code.
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize(
+        "shape,kernel,stride,padding,dilation",
+        [
+            # Each tuple is (shape, kernel, stride, padding, dilation).
+            ((3, 8, 8), 2, 2, 0, 1),  # basic
+            ((3, 8, 10), 2, 2, 0, 1),  # H != W
+            ((3, 8, 8), 3, 2, 1, 1),  # padding
+            ((3, 16, 16), 3, 2, 0, 2),  # dilation
+            ((1, 8, 8), 2, 2, 0, 1),  # C=1, which squeeze must keep
+        ],
+    )
+    def test_max_pool2d_rank3_with_indices(self, shape, kernel, stride, padding, dilation, dtype):
+        """Rank-3 forward values, indices, and output shape match CPU."""
+
+        def fn(x):
+            return torch.nn.functional.max_pool2d(
+                x, kernel, stride, padding, dilation, return_indices=True
+            )
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        torch.manual_seed(42)
+        x_cpu = torch.randn(*shape, dtype=dtype)
+        ref_vals, ref_idx = fn(x_cpu)
+        out_vals, out_idx = compiled_fn(x_cpu.clone().to("neuron"))
+
+        assert out_vals.shape == ref_vals.shape
+        assert out_idx.shape == ref_idx.shape
+        assert torch.equal(out_vals.cpu(), ref_vals)
+        assert torch.equal(out_idx.cpu(), ref_idx)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_max_pool2d_rank3_ceil_mode(self, dtype):
+        """Rank-3 ceil_mode keeps the partial last window.
+
+        kernel=2, stride=2 on 7x7: floor mode gives 3x3, ceil mode gives 4x4.
+        """
+
+        def fn(x):
+            return torch.nn.functional.max_pool2d(
+                x, 2, 2, 0, 1, ceil_mode=True, return_indices=True
+            )
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        torch.manual_seed(42)
+        x_cpu = torch.randn(3, 7, 7, dtype=dtype)
+        ref_vals, ref_idx = fn(x_cpu)
+        out_vals, out_idx = compiled_fn(x_cpu.clone().to("neuron"))
+
+        assert out_vals.shape == (3, 4, 4)
+        assert out_idx.shape == (3, 4, 4)
+        assert torch.equal(out_vals.cpu(), ref_vals)
+        assert torch.equal(out_idx.cpu(), ref_idx)
+
+    def test_max_pool2d_rank3_int8_padded(self):
+        """Rank-3 int8 with padding: promote, pad, cast back, then squeeze."""
+        torch.manual_seed(42)
+        x_cpu = torch.randint(0, 50, (3, 6, 6), dtype=torch.int8)
+
+        def fn(x):
+            return torch.nn.functional.max_pool2d(x, 3, 2, 1, return_indices=True)
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        ref_vals, ref_idx = fn(x_cpu)
+        out_vals, out_idx = compiled_fn(x_cpu.clone().to("neuron"))
+
+        assert out_vals.cpu().dtype == torch.int8
+        assert out_vals.shape == ref_vals.shape
+        assert torch.equal(out_vals.cpu(), ref_vals)
+        assert torch.equal(out_idx.cpu(), ref_idx)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_max_pool2d_rank3_backward(self, dtype):
+        """Rank-3 backward gradient matches CPU.
+
+        The indices are not returned, but autograd needs them for the backward,
+        so the compiled graph still contains the rank-3 max_pool2d_with_indices.
+        """
+
+        def fn(x):
+            return torch.nn.functional.max_pool2d(x, 3, 2, 1).sum()
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        torch.manual_seed(0)
+        x_cpu = torch.randn(3, 8, 8, dtype=dtype, requires_grad=True)
+        x_neuron = x_cpu.detach().clone().to("neuron").requires_grad_(True)
+        fn(x_cpu).backward()
+        compiled_fn(x_neuron).backward()
+        _close(x_neuron.grad.cpu(), x_cpu.grad, dtype)

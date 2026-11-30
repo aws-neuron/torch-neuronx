@@ -5,11 +5,17 @@ wait on the lock and read the entry it stored. This holds even when an entry is
 already on disk in a form the reader declines.
 """
 
+import contextlib
+import hashlib
+import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import MagicMock, patch
 
+import filelock
 import pytest
 import torch
 
@@ -68,6 +74,58 @@ def _make_kernel():
 
     kernel = TorchMlirKernel(lambda x: x, "test_op")
     return kernel
+
+
+POLL_S = 0.02
+TIMEOUT_S = 0.3
+
+# The holder releases the lock after 60 s. This puts a time limit on a waiter that does not poll.
+_HOLD_LOCK_SCRIPT = """
+import select
+import sys
+
+import filelock
+
+lock = filelock.FileLock(sys.argv[1])
+lock.acquire()
+print("locked", flush=True)
+select.select([sys.stdin], [], [], 60)
+lock.release()
+"""
+
+
+@contextlib.contextmanager
+def _lock_held_by_other_process(lock_path):
+    """Hold the lock at ``lock_path`` in a child process, as the rank that does the lowering."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK_SCRIPT, lock_path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout.readline() == "locked\n", "The lock holder process did not start"
+        yield proc
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+
+def _lock_is_held(lock_path):
+    """Return True if a different lock object holds ``lock_path``."""
+    probe = filelock.FileLock(lock_path)
+    try:
+        probe.acquire(timeout=0)
+    except filelock.Timeout:
+        return True
+    probe.release()
+    return False
+
+
+def _kernel_lock_path(cache_key):
+    return os.path.join(
+        _hlo_cache_mod.CACHE_DIR, hashlib.sha256(cache_key.encode()).hexdigest() + ".lock"
+    )
 
 
 class TestHloFileLockSingleGeneration:
@@ -274,3 +332,147 @@ class TestHloFileLockSingleGeneration:
         for i, err in enumerate(errors):
             assert err is None, f"Thread {i} raised: {err}"
         assert generate_count == 1
+
+
+class TestAcquireOrGet:
+    """The kernel waits for the per-key lock with acquire_or_get."""
+
+    def test_free_lock_is_acquired(self, tmp_path):
+        lock = filelock.FileLock(str(tmp_path / "key.lock"))
+        try:
+            assert _hlo_cache_mod.acquire_or_get(lock, "free_lock_key", POLL_S, TIMEOUT_S) is None
+            assert lock.is_locked
+            assert _lock_is_held(lock.lock_file)
+        finally:
+            lock.release()
+
+    def test_entry_stored_by_lock_holder_is_returned_without_the_lock(self, tmp_path):
+        """The waiter gets the entry a short time after the write. Another process has the lock."""
+        lock_path = str(tmp_path / "key.lock")
+        cache_key = "stored_while_held_key"
+        poll_s = 0.05
+        stored_at = []
+
+        def store():
+            time.sleep(0.3)
+            _hlo_cache_put(cache_key, _make_dummy_entry())
+            stored_at.append(time.monotonic())
+
+        lock = filelock.FileLock(lock_path)
+        with _lock_held_by_other_process(lock_path):
+            writer = threading.Thread(target=store)
+            writer.start()
+            entry = _hlo_cache_mod.acquire_or_get(lock, cache_key, poll_s, 10)
+            returned_at = time.monotonic()
+            writer.join()
+            assert _lock_is_held(lock_path)
+
+        assert entry is not None
+        assert entry.hlo_bytes == _make_dummy_entry().hlo_bytes
+        assert not lock.is_locked
+        assert returned_at - stored_at[0] < 20 * poll_s
+
+    def test_lock_released_without_an_entry_is_acquired(self, tmp_path):
+        """The holder releases the lock and stores nothing. The waiter then holds the lock."""
+        lock_path = str(tmp_path / "key.lock")
+        lock = filelock.FileLock(lock_path)
+        with _lock_held_by_other_process(lock_path) as holder:
+            threading.Timer(0.2, holder.stdin.close).start()
+            try:
+                assert _hlo_cache_mod.acquire_or_get(lock, "released_key", POLL_S, 10) is None
+                assert lock.is_locked
+            finally:
+                lock.release()
+
+    def test_times_out_when_the_entry_is_not_stored(self, tmp_path):
+        lock_path = str(tmp_path / "key.lock")
+        lock = filelock.FileLock(lock_path)
+        with _lock_held_by_other_process(lock_path):
+            start = time.monotonic()
+            with pytest.raises(filelock.Timeout):
+                _hlo_cache_mod.acquire_or_get(lock, "never_stored_key", POLL_S, TIMEOUT_S)
+            elapsed = time.monotonic() - start
+
+        assert not lock.is_locked
+        assert TIMEOUT_S <= elapsed < TIMEOUT_S + 5
+
+    @pytest.mark.parametrize("partial", ["payload_only", "hash_mismatch"])
+    def test_partial_entry_is_not_returned(self, tmp_path, partial):
+        """An entry that is not complete is a miss. put writes the manifest last."""
+        cache_key = f"partial_{partial}_key"
+        backend = _hlo_cache_mod._get_backend()
+        backend._put_hlo_cache(
+            _hlo_cache_mod._blob_key(cache_key, "hlo"), _make_dummy_entry().hlo_bytes
+        )
+        if partial == "hash_mismatch":
+            manifest = {"hlo_sha256": hashlib.sha256(b"a different payload").hexdigest()}
+            backend._put_hlo_cache(
+                _hlo_cache_mod._blob_key(cache_key, "meta"), json.dumps(manifest).encode()
+            )
+        assert _hlo_cache_mod.get(cache_key) is None
+
+        lock_path = str(tmp_path / "key.lock")
+        lock = filelock.FileLock(lock_path)
+        with (
+            _lock_held_by_other_process(lock_path),
+            patch.object(_hlo_cache_mod, "get", wraps=_hlo_cache_mod.get) as spy_get,
+            pytest.raises(filelock.Timeout),
+        ):
+            _hlo_cache_mod.acquire_or_get(lock, cache_key, POLL_S, TIMEOUT_S)
+
+        assert spy_get.call_count >= 2
+        assert not lock.is_locked
+
+
+class TestHloFileLockPolling:
+    """Tests for the cache poll in _get_or_compile_hlo."""
+
+    def test_read_is_repeated_under_the_lock(self):
+        """The read under the lock finds an entry that another process wrote after the first read.
+
+        Thus the kernel does not do the lowering again.
+        """
+        kernel = _make_kernel()
+        cache_key = "test_poll_reread_under_lock_key"
+        lock_path = _kernel_lock_path(cache_key)
+        stored = _make_dummy_entry()
+        held_at_read = []
+
+        def get_entry(key, **kwargs):
+            held_at_read.append(_lock_is_held(lock_path))
+            return None if len(held_at_read) == 1 else stored
+
+        kernel.hlo_cache.clear()
+
+        with (
+            patch.object(kernel, "_generate_unified_cache_key", return_value=cache_key),
+            patch.object(kernel, "_generate_hlo") as mock_generate,
+            patch("torch_neuronx.python_ops.compilation.hlo_cache.get", side_effect=get_entry),
+        ):
+            result = kernel._get_or_compile_hlo((torch.empty(4, 8, device="meta"),), {}, None)
+
+        mock_generate.assert_not_called()
+        assert held_at_read == [False, True]
+        assert result[0] == stored.hlo_bytes
+        assert not _lock_is_held(lock_path)
+
+    def test_waiter_reads_the_entry_without_the_lock(self):
+        kernel = _make_kernel()
+        cache_key = "test_poll_waiter_key"
+        lock_path = _kernel_lock_path(cache_key)
+        writer = threading.Timer(0.3, _hlo_cache_put, args=(cache_key, _make_dummy_entry()))
+
+        kernel.hlo_cache.clear()
+
+        with (
+            _lock_held_by_other_process(lock_path),
+            patch.object(kernel, "_generate_unified_cache_key", return_value=cache_key),
+            patch.object(kernel, "_generate_hlo") as mock_generate,
+        ):
+            writer.start()
+            result = kernel._get_or_compile_hlo((torch.empty(4, 8, device="meta"),), {}, None)
+            writer.join()
+            assert _lock_is_held(lock_path)
+
+        mock_generate.assert_not_called()
+        assert result[0] == _make_dummy_entry().hlo_bytes

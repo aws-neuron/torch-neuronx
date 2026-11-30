@@ -37,8 +37,8 @@ def _capture_post_aot_graph(model, inputs, marks):
         return make_boxed_func(gm.forward)
 
     for i, dims in marks.items():
-        for dim, _, _ in dims:
-            torch._dynamo.mark_dynamic(inputs[i], dim)
+        for dim, lo, hi in dims:
+            torch._dynamo.mark_dynamic(inputs[i], dim, min=lo, max=hi)
 
     compiled = torch.compile(model, backend=aot_autograd(fw_compiler=fw_compiler))
     with torch.no_grad():
@@ -52,8 +52,9 @@ def _normalize(constraints):
     """Canonicalize non-deterministic sympy symbol names (s77, s27, ...) to
     s0, s1, ... by argument-index order so results compare exactly across runs.
 
-    Returns (symbol_to_arg_index, tensor_dim_exprs) with canonical symbol names,
-    or None when there are no constraints.
+    Returns (symbol_to_arg_index, tensor_dim_exprs, symbol_lower_bounds,
+    symbol_upper_bounds) with canonical symbol names, or None when there are no
+    constraints.
     """
     if constraints is None:
         return None
@@ -70,7 +71,9 @@ def _normalize(constraints):
         arg: {dim: canon(expr) for dim, expr in dim_map.items()}
         for arg, dim_map in constraints.tensor_dim_exprs.items()
     }
-    return symbols, tensor_dims
+    lower = {rename[name]: bound for name, bound in constraints.symbol_lower_bounds.items()}
+    upper = {rename[name]: bound for name, bound in constraints.symbol_upper_bounds.items()}
+    return symbols, tensor_dims, lower, upper
 
 
 class _AddOne(nn.Module):
@@ -101,9 +104,9 @@ class _RelatedLengths(nn.Module):
         return x.sum() + y.sum()
 
 
-# (name, model, inputs, marks, expected) where expected is None or the
-# normalized (symbol_to_arg_index, tensor_dim_exprs) pair. Symbols are canonical
-# s0/s1/... ordered by arg index; SymInt inputs always precede tensor inputs.
+# (name, model, inputs, marks, expected) where expected is None or the normalized
+# (symbol_to_arg_index, tensor_dim_exprs, lower_bounds, upper_bounds) tuple. Symbols
+# are canonical s0/s1/... ordered by arg index; SymInt inputs always precede tensor inputs.
 _CASES = [
     (
         "static_no_constraints",
@@ -117,42 +120,61 @@ _CASES = [
         _AddOne,
         (torch.randn(4, 4),),
         {0: [(0, 2, 1024)]},
-        ({"s0": 0}, {1: {0: "s0"}}),
+        ({"s0": 0}, {1: {0: "s0"}}, {"s0": 2}, {"s0": 1024}),
     ),
     (
         "matmul_pins_contract_dim",
         _MatMul,
         (torch.randn(4, 4),),
         {0: [(0, 2, 1024)]},
-        ({"s0": 0}, {1: {0: "s0"}}),
+        ({"s0": 0}, {1: {0: "s0"}}, {"s0": 2}, {"s0": 1024}),
     ),
     (
         "reshape_input_is_bare_symbol",
         _ReshapeDouble,
         (torch.randn(4, 4),),
         {0: [(0, 2, 1024)]},
-        ({"s0": 0}, {1: {0: "s0"}}),
+        ({"s0": 0}, {1: {0: "s0"}}, {"s0": 2}, {"s0": 1024}),
     ),
     (
         "cat_two_dynamic_tensors",
         _Cat,
         (torch.randn(4, 8), torch.randn(3, 8)),
         {0: [(0, 2, 1024)], 1: [(0, 2, 512)]},
-        ({"s0": 0, "s1": 2}, {1: {0: "s0"}, 3: {0: "s1"}}),
+        (
+            {"s0": 0, "s1": 2},
+            {1: {0: "s0"}, 3: {0: "s1"}},
+            {"s0": 2, "s1": 2},
+            {"s0": 1024, "s1": 512},
+        ),
     ),
     (
         "middle_dim_dynamic_3d",
         _AddOne,
         (torch.randn(2, 4, 8),),
         {0: [(1, 2, 1024)]},
-        ({"s0": 0}, {1: {1: "s0"}}),
+        ({"s0": 0}, {1: {1: "s0"}}, {"s0": 2}, {"s0": 1024}),
     ),
     (
         "composite_dim_expr",
         _RelatedLengths,
         (torch.randn(5), torch.randn(6)),
-        {0: [(0, 2, 1024)], 1: [(0, 2, 1024)]},
-        ({"s0": 1}, {0: {0: "s0 + 1"}, 2: {0: "s0"}}),
+        {0: [(0, 2, 1024)], 1: [(0, 3, 1025)]},
+        ({"s0": 1}, {0: {0: "s0 + 1"}, 2: {0: "s0"}}, {"s0": 2}, {"s0": 1024}),
+    ),
+    (
+        "custom_min_bound",
+        _AddOne,
+        (torch.randn(8, 4),),
+        {0: [(0, 4, 64)]},
+        ({"s0": 0}, {1: {0: "s0"}}, {"s0": 4}, {"s0": 64}),
+    ),
+    (
+        "unbounded_has_no_upper_bound",
+        _AddOne,
+        (torch.randn(4, 4),),
+        {0: [(0, None, None)]},
+        ({"s0": 0}, {1: {0: "s0"}}, {"s0": 2}, {}),
     ),
 ]
 
@@ -213,7 +235,12 @@ def test_constant_symint_input_is_skipped():
     t = _make_symbolic_tensor()
     graph = _graph_with_placeholder_vals([_const_symint(3), t.size(0), t.size(1), t])
     constraints = build_dynamic_dim_constraints(graph)
-    assert _normalize(constraints) == ({"s0": 1, "s1": 2}, {3: {0: "s0", 1: "s1"}})
+    assert _normalize(constraints) == (
+        {"s0": 1, "s1": 2},
+        {3: {0: "s0", 1: "s1"}},
+        {"s0": 2, "s1": 2},
+        {},
+    )
 
 
 def test_tensor_dim_references_unmapped_symbol_raises():

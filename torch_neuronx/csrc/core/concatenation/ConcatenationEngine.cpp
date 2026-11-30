@@ -1,5 +1,6 @@
 #include "ConcatenationEngine.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ConcatenationMetrics.h"
 #include "torch_neuronx/csrc/core/KernelExecution.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/concatenation/ConcatenationCore.h"
@@ -18,6 +20,10 @@
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
 
 namespace at::neuron {
+
+using torch_neuronx::ConcatCounter;
+using torch_neuronx::ConcatenationMetrics;
+using torch_neuronx::ConcatSample;
 
 // Pimpl implementation class to hide implementation details from header
 class ConcatenationEngine::BufferingImpl {
@@ -105,7 +111,7 @@ bool ConcatenationEngine::IsNonFusibleBoundaryOperation(const OperationContext* 
                          "stream_id=", stream_id, "current_buffer_size=", current_buffer_size,
                          "buffer_size_limit=", buffer_size_limit);
       // Buffer size limit is configurable via TORCH_NEURONX_CONCATENATION_BUFFER_SIZE_LIMIT env var
-      TORCH_NEURONX_COUNTER("Concatenation.BufferLimitHits", 1);
+      TORCH_NEURONX_CONCAT_COUNTER(BufferLimitHits);
       return true;
     }
   }
@@ -119,13 +125,25 @@ std::list<OperationContext*> ConcatenationEngine::FlushStreamBuffer(StreamImpl* 
     return {};
   }
 
-  TORCH_NEURONX_COUNTER("Concatenation.BoundaryFlushes", 1);
-  TORCH_NEURONX_METRIC("Concatenation.BufferSize", static_cast<double>(buffer.size()));
+  TORCH_NEURONX_CONCAT_COUNTER(BoundaryFlushes);
+  ConcatenationMetrics::getInstance().sample(ConcatSample::BufferSize,
+                                             static_cast<double>(buffer.size()));
 
   // IR analysis must see submission order (skip-intermediates / dealloc pruning
   // depend on it); the partition below only changes execution order.
   uint64_t cutoff_index = 0;
   MaybeTryConcatenate(buffer, stream, &cutoff_index);
+
+  if (std::none_of(buffer.begin(), buffer.end(),
+                   [](const auto* op) { return op->GetConcatenationState() != nullptr; })) {
+    for (auto* op : buffer) {
+      op->CompleteConcatenation();
+    }
+    std::list<OperationContext*> result;
+    result.splice(result.end(), buffer);
+    buffering_impl_->output_ptrs_.clear();
+    return result;
+  }
 
   // Partition for execution order allocs → compute → deallocs. Under lazy
   // alloc the merged op resolves all I/O VAs at dispatch, so kAllocs must
@@ -246,7 +264,7 @@ std::list<OperationContext*> ConcatenationEngine::Flush(size_t num_to_flush) {
 
 std::list<OperationContext*> ConcatenationEngine::ProcessConcatenationTask(
     OperationContext* operation) {
-  auto concat_task_start = std::chrono::steady_clock::now();
+  auto concat_task_start = ConcatenationMetrics::getInstance().start_time();
 
   // ========================================================================
   // Validate operation and stream
@@ -268,7 +286,7 @@ std::list<OperationContext*> ConcatenationEngine::ProcessConcatenationTask(
   // Handle stream change - flush previous stream
   bool is_stream_change = (last_processed_stream_ != nullptr && last_processed_stream_ != stream);
   if (is_stream_change) {
-    TORCH_NEURONX_COUNTER("Concatenation.StreamChangeFlushes", 1);
+    TORCH_NEURONX_CONCAT_COUNTER(StreamChangeFlushes);
     auto flushed = FlushStreamBuffer(last_processed_stream_);
     result.splice(result.end(), flushed);
   }
@@ -327,10 +345,7 @@ std::list<OperationContext*> ConcatenationEngine::ProcessConcatenationTask(
   // Update stream tracker
   last_processed_stream_ = stream;
 
-  auto concat_task_end = std::chrono::steady_clock::now();
-  // Time-series metric: each sample is one invocation's duration (nanoseconds).
-  // The metrics system stores all samples and computes accumulator (total), count, etc.
-  TORCH_NEURONX_TIME_METRIC("Concatenation.ProcessingTime", concat_task_start, concat_task_end);
+  ConcatenationMetrics::getInstance().duration(ConcatSample::ProcessingTime, concat_task_start);
 
   return result;
 }
@@ -350,7 +365,7 @@ std::list<OperationContext*> ConcatenationEngine::MaybeTryConcatenate(
   // Concatenation.Attempts counts how many times we attempted concatenation.
   // Corresponding Concatenation.Successes and Concatenation.Failures are tracked
   // in ConcatenationCore::ProcessBufferedOperationsImpl and ProcessConcatenationFailure.
-  TORCH_NEURONX_COUNTER("Concatenation.Attempts", 1);
+  TORCH_NEURONX_CONCAT_COUNTER(Attempts);
 
   // Delegate to ConcatenationCore for the actual concatenation logic
   auto result = concatenation_core_->ProcessBufferedOperations(buffered_ops);
@@ -394,7 +409,7 @@ void ConcatenationEngine::ProcessConcatenationFailure(OperationContext* failed_c
   // Invoke the failure callback stored in the ConcatenationState
   // The callback handles cache invalidation and clearing cascading ops' state
   // Note: callback is guaranteed to be set (required by ConcatenationState constructor)
-  TORCH_NEURONX_COUNTER("Concatenation.Failures", 1);
+  TORCH_NEURONX_CONCAT_COUNTER(Failures);
   state->InvokeFailureCallback(failed_concatenated_op);
 }
 

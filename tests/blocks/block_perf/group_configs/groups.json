@@ -1,0 +1,58 @@
+{
+  "groups": [
+    {
+      "both_modes": true,
+      "config": "tests/blocks/block_perf/group_configs/qwen3.json",
+      "display_name": "Block Perf Qwen3",
+      "id": "qwen3-group",
+      "platforms": [
+        "trn2",
+        "trn3pds-b1"
+      ],
+      "suites": [
+        "pr",
+        "full"
+      ]
+    },
+    {
+      "both_modes": true,
+      "config": "tests/blocks/block_perf/group_configs/gpt_oss.json",
+      "display_name": "Block Perf GPT-OSS",
+      "id": "gpt-oss-group",
+      "platforms": [
+        "trn2",
+        "trn3pds-b1"
+      ],
+      "suites": [
+        "pr",
+        "full"
+      ]
+    },
+    {
+      "both_modes": false,
+      "config": "tests/blocks/block_perf/group_configs/infra.json",
+      "display_name": "Block Perf Infra",
+      "id": "infra-group",
+      "platforms": [
+        "trn2",
+        "trn3pds-b1"
+      ],
+      "suites": [
+        "pr",
+        "full"
+      ]
+    },
+    {
+      "both_modes": false,
+      "config": "tests/blocks/block_perf/group_configs/nanochat.json",
+      "display_name": "Block Perf nanochat",
+      "id": "nanochat-group",
+      "platforms": [
+        "trn2"
+      ],
+      "suites": [
+        "full"
+      ]
+    }
+  ]
+}

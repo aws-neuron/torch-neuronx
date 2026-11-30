@@ -107,6 +107,13 @@ def _can_handle_div(x, other, *, rounding_mode=None, out=None, **_) -> bool:
     # Row mode needs one divisor per row of [M, H], which the [numel, 1] collapse breaks.
     if mode == "row" and other.numel() != M:
         return False
+    # The tail can divide a row two times, so an out= that shares memory with an operand declines.
+    if out is not None and any(
+        isinstance(t, torch.Tensor)
+        and t.untyped_storage().data_ptr() == out.untyped_storage().data_ptr()
+        for t in (x, other)
+    ):
+        return False
     return out is None or _dest_reusable(out, M, H, x.dtype, x.device)
 
 
@@ -124,7 +131,7 @@ def _compile_fn(compile_key):
     # the cold compile from dispatching to the device.
     graph_name = f"dynamic_nki_div_{mode}"
     x = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
-    ctrl = torch.empty(2, 1, dtype=torch.int32, device="meta")
+    ctrl = torch.empty(1, 3, dtype=torch.int32, device="meta")
     out = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
     if mode == "tensor":
         divisor = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
@@ -134,7 +141,7 @@ def _compile_fn(compile_key):
         divisor = torch.empty(_TILE_M, 1, dtype=torch.float32, device="meta")
 
     kernel = TorchMlirKernel(torch_fn=_WRAPPERS[mode], op_name=graph_name)
-    return _compile_or_load_neff(kernel, graph_name, (x, divisor, ctrl), out)
+    return _compile_or_load_neff(kernel, graph_name, (x, divisor, ctrl), out, barrier_free=True)
 
 
 def _prepare_io(x, other, *, dest=None, rounding_mode=None, **_):

@@ -50,6 +50,8 @@ tests/nki/                                          @aws-neuron/torch-ops-approv
 tests/distributed/                                  @aws-neuron/torch-distributed-approvers @aws-neuron/torch-neuronx-approvers
 tests/neuron_dynamo_backend/                        @aws-neuron/torch-compile-approvers @aws-neuron/torch-ops-approvers @aws-neuron/torch-neuronx-approvers
 tests/distributed/neuron_dynamo_backend/            @aws-neuron/torch-compile-approvers @aws-neuron/torch-ops-approvers @aws-neuron/torch-neuronx-approvers
+# -- Tests: model suite harness (same owners as /testing/) --
+tests/testing/neuron_model_suite/                   @aws-neuron/torch-infra-approvers @aws-neuron/torch-neuronx-approvers
 # Upstream PyTorch test infra (runner, conftest, dist config, registries)
 # requires top-level torch-neuronx-approvers because changes here can
 # affect the entire upstream test surface.
@@ -67,3 +69,5 @@ tests/pytorch_tests_native/                         @aws-neuron/torch-neuronx-ap
 /setup.py                                           @aws-neuron/torch-infra-approvers @aws-neuron/torch-neuronx-approvers
 /pyproject.toml                                     @aws-neuron/torch-infra-approvers @aws-neuron/torch-neuronx-approvers
 /*.sh                                               @aws-neuron/torch-infra-approvers @aws-neuron/torch-neuronx-approvers
+# -- Model suite workflows --
+/.github/workflows/*neuron-model-suite*              @aws-neuron/torch-infra-approvers @aws-neuron/torch-neuronx-approvers

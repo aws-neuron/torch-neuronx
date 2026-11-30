@@ -6,9 +6,9 @@ session end, which feeds the Grafana panel. A pytest case per op gives per-op
 reporting, isolation so one bad op cannot lose the sweep, and ``-k`` selection for
 free. Measurement lives in ``internal/dispatch_timing.py``.
 
-Run with ``-n 1``. This is a host-side measurement at microsecond scale, so xdist
-workers would add scheduler noise, and ``met.clear_all()`` would wipe
-process-global metrics for anything sharing the interpreter.
+Run with ``-n 1``. This is a host-side measurement at microsecond scale, and
+parallel workers competing for the host add scheduler noise to it. CI runs it
+through ``testing/vertical/run_vertical.py --mode dispatch``.
 
 Export ``NEURON_LAUNCH_BLOCKING=0`` before starting python; the fixture below
 checks it.
@@ -59,8 +59,9 @@ def _dispatch_metrics_enabled():
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
 class TestDispatchLatency:
     def test_op(self, op_info):
-        iters = max(1, int(os.environ.get("NEURON_DISPATCH_ITERS", "5")))
-        warmup = max(0, int(os.environ.get("NEURON_DISPATCH_WARMUP", "2")))
+        # "or", not a get() default: a cleared workflow input arrives as "".
+        iters = max(1, int(os.environ.get("NEURON_DISPATCH_ITERS") or 5))
+        warmup = max(0, int(os.environ.get("NEURON_DISPATCH_WARMUP") or 2))
 
         row = measure_one_op(op_info, iters=iters, warmup=warmup)
 

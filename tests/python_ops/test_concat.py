@@ -1,4 +1,6 @@
 import os
+import random
+import re
 
 import pytest
 import torch
@@ -9,6 +11,18 @@ from tests.utils.neuron_test_utils import (
     assert_op_runs_on_neuron,
     track_neuron_ops,
 )
+
+
+def _compiled_cat_ranks(debug_dir):
+    cat_ranks, slice_ranks = [], []
+    for meta in debug_dir.glob("neuronx-cc/*/metadata.txt"):
+        if "aten::cat" not in meta.read_text():
+            continue
+        mlir = (meta.parent / "module.mlir").read_text()
+        pattern = r"stablehlo\.(concatenate|slice) [^(]*\(tensor<([0-9x]+)x[a-z]"
+        for op, dims in re.findall(pattern, mlir):
+            (cat_ranks if op == "concatenate" else slice_ranks).append(dims.count("x") + 1)
+    return cat_ranks, slice_ranks
 
 
 class TestConcat:
@@ -618,6 +632,72 @@ class TestConcat:
 
         torch.testing.assert_close(out_neuron.cpu(), out_cpu)
 
+    @pytest.mark.parametrize(
+        "shape, dtype",
+        [
+            ((4, 256, 2, 64), torch.float32),
+            ((4, 256, 4, 64), torch.float32),
+            ((4, 256, 2, 128), torch.bfloat16),
+            ((8, 64, 2, 128), torch.bfloat16),
+            ((4, 256, 2, 64), torch.int32),
+        ],
+    )
+    @pytest.mark.parametrize("sign", [-1, 1])
+    def test_concat_rotate_half_small_rows(self, shape, dtype, sign):
+        """Test the rotate_half concat of slice views with 256-512 byte rows."""
+        x = (torch.randn(shape) * 8).to(dtype)
+        half = shape[-1] // 2
+        out_cpu = torch.cat((sign * x[..., half:], x[..., :half]), dim=-1)
+        x_neuron = x.to("neuron")
+
+        with track_neuron_ops():
+            out_neuron = torch.cat((sign * x_neuron[..., half:], x_neuron[..., :half]), dim=-1)
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::cat")
+
+        torch.testing.assert_close(out_neuron.cpu(), out_cpu)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("use_out", [False, True])
+    def test_concat_two_slices_of_one_tensor_small_rows(self, dtype, use_out):
+        """Test a cat of two last-dim slices of one tensor with 256 byte rows."""
+        x = torch.randn(4, 256, 2, 256 // dtype.itemsize, dtype=dtype)
+        half = x.shape[-1] // 2
+        out_cpu = torch.cat((x[..., half:], x[..., :half]), dim=-1)
+        x_neuron = x.to("neuron")
+
+        with track_neuron_ops():
+            if use_out:
+                out_neuron = torch.empty_like(x_neuron)
+                torch.cat((x_neuron[..., half:], x_neuron[..., :half]), dim=-1, out=out_neuron)
+            else:
+                out_neuron = torch.cat((x_neuron[..., half:], x_neuron[..., :half]), dim=-1)
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::cat")
+
+        torch.testing.assert_close(out_neuron.cpu(), out_cpu)
+
+    @pytest.mark.parametrize(
+        "shape, dim",
+        [((64, 4, 6, 8), 2), ((4, 16, 2, 2, 64), -1), ((4, 16, 8, 64), -1), ((4, 16, 2, 32), -1)],
+        ids=["dim2", "rank5", "1KiB_rows", "128B_rows"],
+    )
+    def test_concat_slices_outside_small_row_gate(self, shape, dim):
+        """Test a cat of slice views that keeps the rank-4 or rank-5 form."""
+        x = torch.randn(shape)
+        half = shape[dim] // 2
+        out_cpu = torch.cat((x.narrow(dim, half, half), x.narrow(dim, 0, half)), dim)
+        x_neuron = x.to("neuron")
+
+        with track_neuron_ops():
+            out_neuron = torch.cat(
+                (x_neuron.narrow(dim, half, half), x_neuron.narrow(dim, 0, half)), dim
+            )
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::cat")
+
+        torch.testing.assert_close(out_neuron.cpu(), out_cpu)
+
     def test_concat_all_empty_2d_tensors_preserve_shape(self):
         """Test cat with all-empty multi-dimensional tensors preserves correct shape.
 
@@ -675,3 +755,73 @@ class TestConcat:
         y1_cpu, y2_cpu = torch.chunk(x_cpu, 2, dim=-1)
         (torch.nn.functional.silu(y1_cpu) * y2_cpu).sum().backward()
         assert x_cpu.grad.shape == x.grad.shape
+
+    @pytest.mark.parametrize("inputs", ["tensors", "slices", "slices_out"])
+    @pytest.mark.parametrize(
+        "lead, widths, dtype, dim, cat_rank, slice_ranks",
+        [
+            ((4,), [32, 32], torch.float32, -1, 3, {3}),
+            ((4,), [64, 64], torch.float32, -1, 3, {3}),
+            ((4,), [64, 64], torch.bfloat16, 3, 3, {3}),
+            ((4,), [128, 128], torch.bfloat16, -1, 3, {3}),
+            ((4,), [32, 48, 64], torch.float32, -1, 3, {3}),
+            ((4,), [31, 31], torch.float32, -1, 4, {4}),
+            ((4,), [65, 65], torch.float32, -1, 4, {4}),
+            ((4,), [129, 129], torch.bfloat16, -1, 4, {4}),
+            ((4,), [32, 128], torch.float32, -1, 4, {3, 4}),
+            ((4,), [16, 16], torch.float32, -1, 4, {4}),
+            ((4,), [32, 32], torch.float32, 2, 4, {3}),
+            ((4,), [32, 32], torch.float32, 0, 4, {3}),
+            ((2, 4), [32, 32], torch.float32, -1, 5, {5}),
+        ],
+        ids=[
+            "fp32_256B",
+            "fp32_512B",
+            "bf16_256B",
+            "bf16_512B",
+            "3_inputs",
+            "fp32_248B",
+            "fp32_520B",
+            "bf16_516B",
+            "one_1KiB_row",
+            "128B_rows",
+            "dim2",
+            "dim0",
+            "rank5",
+        ],
+    )
+    def test_cat_small_rows_compiled_rank(
+        self, monkeypatch, tmp_path, inputs, lead, widths, dtype, dim, cat_rank, slice_ranks
+    ):
+        """Test that only a last-dim rank-4 cat with 256-512 byte rows compiles at rank 3."""
+        # cat is not on the dynamic-NKI allowlist, so this keeps it on the static path.
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "1")
+        monkeypatch.setenv("TORCH_NEURONX_DEBUG_DIR", str(tmp_path))
+        monkeypatch.setenv("TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS", "1")
+        # A fresh row count, so the graph compiles in this process and is dumped.
+        shape = (*lead, random.randrange(1 << 8, 1 << 14), 2)
+        if dim not in (-1, len(shape)):
+            widths = widths[:1] * 2
+        base = torch.randn(*shape, sum(widths)).to(dtype)
+        starts = [sum(widths[:i]) for i in range(len(widths))]
+        views = list(zip(starts, widths, strict=True))[::-1]
+        base_neuron = base.to("neuron")
+        if inputs == "tensors":
+            parts = [base.narrow(-1, s, w).contiguous() for s, w in views]
+            parts_neuron = [p.to("neuron") for p in parts]
+        else:
+            parts = [base.narrow(-1, s, w) for s, w in views]
+            parts_neuron = [base_neuron.narrow(-1, s, w) for s, w in views]
+        expected = torch.cat(parts, dim)
+
+        if inputs == "slices_out":
+            out = torch.empty(expected.shape, dtype=dtype, device="neuron")
+            torch.cat(parts_neuron, dim, out=out)
+        else:
+            out = torch.cat(parts_neuron, dim)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+        cat_ranks, compiled_slice_ranks = _compiled_cat_ranks(tmp_path)
+        assert cat_ranks == [cat_rank], cat_ranks
+        if inputs != "tensors":
+            assert set(compiled_slice_ranks) == slice_ranks, compiled_slice_ranks

@@ -78,5 +78,9 @@ namespace torch_neuronx {
 
 // Lazy initialization helper - initializes Neuron runtime if not already initialized
 void maybe_lazy_init();
+// A stalled operation or a detached worker can still use runtime resources. After
+// a mark, process teardown keeps those resources alive and skips nrt_close().
+void mark_teardown_unsafe();
+bool is_teardown_unsafe();
 
 }  // namespace torch_neuronx

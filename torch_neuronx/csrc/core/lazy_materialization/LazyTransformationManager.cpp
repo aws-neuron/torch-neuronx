@@ -3,16 +3,20 @@
 #include <chrono>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
 #include "torch_neuronx/csrc/core/KernelExecution.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/OperationContext.h"
+#include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/concatenation/OpConcatUtils.h"
 #include "torch_neuronx/csrc/core/lazy_materialization/TypeUtils.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 
 namespace c10_neuron {
 namespace lazy {
@@ -123,12 +127,102 @@ void ApplyInputDedup(at::neuron::XLACompilableKernelExecution* kernel,
                       "deduped=", deduped_count);
 }
 
+// The dedup signature is part of the merged key, so different storage layouts get different
+// entries.
+std::string DedupKeySuffix(const std::vector<size_t>& dedup_map, size_t deduped_count) {
+  if (deduped_count >= dedup_map.size()) return "";
+  std::stringstream ss;
+  ss << "_dedup";
+  for (size_t slot : dedup_map) {
+    ss << "_" << slot;
+  }
+  return ss.str();
+}
+
+// The merged epilogue program has one extra input (the flat base storage) per SCATTER_IOTA
+// output. The output buffer is that storage, so add it as one extra src per scatter output,
+// in the order of scatter_indices.
+void AddScatterIotaSources(at::neuron::XLACompilableKernelExecution* kernel,
+                           const std::vector<size_t>& scatter_indices, const std::string& op_name) {
+  if (scatter_indices.empty()) return;
+  const auto& dst_ptrs = kernel->GetDstPtrs();
+  const auto& dst_ctxs = kernel->GetOutputContexts();
+  const auto& dst_refs = kernel->GetDstRefs();
+  auto src_refs = kernel->GetSrcRefs();
+  auto src_ctxs = kernel->GetSrcTensorContexts();
+  for (size_t out_idx : scatter_indices) {
+    if (out_idx < dst_ptrs.size() && out_idx < dst_ctxs.size() && out_idx < dst_refs.size()) {
+      src_refs.push_back(dst_refs[out_idx]);
+      src_ctxs.push_back(dst_ctxs[out_idx]);
+      TORCH_NEURONX_DEBUG("Added flat storage as extra src input (SCATTER_IOTA)", "op=", op_name,
+                          "output_idx=", out_idx);
+    }
+  }
+  kernel->UpdateSrcData(std::move(src_refs), src_ctxs);
+}
+
+// The merge path and ApplyTransformationsWithoutMerge use these keys and this input layout. A
+// later process finds the merged NEFF by the key and runs it with the layout, so they must agree.
+struct PrologueKey {
+  std::string prologue_key;
+  std::vector<size_t> input_dedup_map;
+  size_t deduped_input_count = 0;
+  std::string merged_key;
+};
+
+struct EpilogueKey {
+  std::string epilogue_key;
+  std::string merged_key;
+};
+
+// The prologue key wraps base_key.
+PrologueKey ComputePrologueKey(const at::neuron::XLACompilableKernelExecution& kernel,
+                               const std::string& op_name, const std::string& base_key) {
+  const auto& input_ptrs = kernel.GetSrcPtrs();
+  const auto& input_contexts = kernel.GetInputContexts();
+  PrologueKey key;
+  key.prologue_key = OperationPrologue::ComputePrologueCacheKey(input_ptrs, input_contexts, op_name,
+                                                                kernel.GetInputTransformations());
+  // Inputs share a DMA slot only when they have the same storage base pointer and shape.
+  std::tie(key.input_dedup_map, key.deduped_input_count) =
+      ComputeInputDedupMap(input_ptrs, input_contexts);
+  key.merged_key = key.prologue_key + DedupKeySuffix(key.input_dedup_map, key.deduped_input_count) +
+                   "_" + base_key;
+  return key;
+}
+
+// The epilogue key wraps base_key, which is the prologue key when the op has a prologue.
+EpilogueKey ComputeEpilogueKey(const at::neuron::XLACompilableKernelExecution& kernel,
+                               const std::string& op_name, const std::string& base_key) {
+  EpilogueKey key;
+  key.epilogue_key = OperationEpilogue::ComputeEpilogueCacheKey(
+      kernel.GetDstPtrs(), kernel.GetOutputContexts(), op_name, kernel.GetOutputTransformations());
+  key.merged_key = key.epilogue_key + "_" + base_key;
+  return key;
+}
+
+// Gives the kernel one input per deduped slot, in the order of the merged program. Returns the
+// slot shapes, or an empty list when no inputs share a slot.
+std::vector<std::vector<int64_t>> ApplyDedupedInputs(
+    at::neuron::XLACompilableKernelExecution* kernel, const PrologueKey& key,
+    const std::string& op_name) {
+  if (key.deduped_input_count == 0 || key.deduped_input_count >= key.input_dedup_map.size()) {
+    return {};
+  }
+  auto shapes = OperationPrologue::DedupedInputShapes(
+      kernel->GetSrcPtrs(), kernel->GetInputContexts(), op_name, kernel->GetInputTransformations(),
+      key.input_dedup_map, key.deduped_input_count);
+  ApplyInputDedup(kernel, key.input_dedup_map, key.deduped_input_count, shapes, op_name);
+  return shapes;
+}
+
 }  // anonymous namespace
 
 std::vector<uint8_t> LazyTransformationManager::ProcessPrologueWithMlirMerge(
     const PrologueResult& prologue_result, const std::string& op_name,
     at::neuron::XLACompilableKernelExecution* compilable_kernel) {
   // Get original operation's MLIR and pointer addresses
+  compilable_kernel->MaterializeIr();
   const auto& original_hlo_bytes = compilable_kernel->GetHloBytes();
   std::string original_mlir_str(original_hlo_bytes.begin(), original_hlo_bytes.end());
   const auto& original_input_ptrs = compilable_kernel->GetSrcPtrs();
@@ -245,29 +339,9 @@ void LazyTransformationManager::ProcessOperationInputs(
   const auto& input_ptrs = xla_compilable->GetSrcPtrs();
   const auto& input_contexts = xla_compilable->GetInputContexts();
 
-  // Compute prologue cache key using pointers and contexts
-  std::string prologue_cache_key = OperationPrologue::ComputePrologueCacheKey(
-      input_ptrs, input_contexts, op_name, kernel_transforms);
-
-  // Compute input deduplication: inputs share a DMA slot only when they have the
-  // same storage base pointer AND the same shape.
-  // This must happen before cache lookup so the dedup signature is part of the key.
-  auto [input_dedup_map, deduped_input_count] = ComputeInputDedupMap(input_ptrs, input_contexts);
-
-  // Include dedup signature in cache key so different storage layouts get different entries
-  std::string dedup_suffix;
-  if (deduped_input_count < input_ptrs.size()) {
-    std::stringstream ss;
-    ss << "_dedup";
-    for (size_t slot : input_dedup_map) {
-      ss << "_" << slot;
-    }
-    dedup_suffix = ss.str();
-  }
-
-  // Generate merged operation cache key (prologue + dedup + operation)
-  std::string merged_operation_cache_key =
-      prologue_cache_key + dedup_suffix + "_" + xla_compilable->GetCompileKey();
+  const PrologueKey key =
+      ComputePrologueKey(*xla_compilable, op_name, xla_compilable->GetCompileKey());
+  const std::string& merged_operation_cache_key = key.merged_key;
 
   // Check MergedOperationCache FIRST - avoid prologue generation if cached result exists
   {
@@ -292,9 +366,9 @@ void LazyTransformationManager::ProcessOperationInputs(
                       "key=", merged_operation_cache_key);
 
   // Generate prologue using pointers and contexts, passing the pre-computed cache key and dedup
-  auto prologue_result =
-      OperationPrologue::GeneratePrologue(input_ptrs, input_contexts, op_name, kernel_transforms,
-                                          prologue_cache_key, input_dedup_map, deduped_input_count);
+  auto prologue_result = OperationPrologue::GeneratePrologue(
+      input_ptrs, input_contexts, op_name, kernel_transforms, key.prologue_key, key.input_dedup_map,
+      key.deduped_input_count);
 
   // Check for errors
   if (!prologue_result.success) {
@@ -309,30 +383,58 @@ void LazyTransformationManager::ProcessOperationInputs(
   // Apply merged MLIR bytes to kernel
   ApplyCachedMlirToKernel(xla_compilable, merged_mlir_bytes, merged_operation_cache_key);
 
-  // Build deduped input shapes for cache entry
-  std::vector<std::vector<int64_t>> deduped_shapes;
-  if (prologue_result.deduped_input_count > 0 &&
-      prologue_result.deduped_input_count < input_ptrs.size()) {
-    deduped_shapes.resize(prologue_result.deduped_input_count);
-    std::vector<bool> filled(prologue_result.deduped_input_count, false);
-    for (size_t i = 0; i < input_ptrs.size(); ++i) {
-      size_t slot = prologue_result.input_dedup_map[i];
-      if (!filled[slot]) {
-        deduped_shapes[slot] = prologue_result.tasks[i].input_shape;
-        filled[slot] = true;
-      }
-    }
-    // Apply dedup to kernel src data
-    ApplyInputDedup(xla_compilable, prologue_result.input_dedup_map,
-                    prologue_result.deduped_input_count, deduped_shapes, op_name);
-  }
+  auto deduped_shapes = ApplyDedupedInputs(xla_compilable, key, op_name);
 
   // Cache the result for future use
   std::lock_guard<std::mutex> lock(g_merged_operation_cache_mutex);
-  g_merged_operation_cache[merged_operation_cache_key] =
-      MergedOperationCacheEntry{merged_mlir_bytes, prologue_result.input_dedup_map,
-                                prologue_result.deduped_input_count, deduped_shapes};
+  g_merged_operation_cache[merged_operation_cache_key] = MergedOperationCacheEntry{
+      merged_mlir_bytes, key.input_dedup_map, key.deduped_input_count, deduped_shapes};
   TORCH_NEURONX_DEBUG("Cached merged result", "op=", op_name);
+}
+
+bool LazyTransformationManager::ApplyTransformationsWithoutMerge(
+    at::neuron::OperationContext* operation_context,
+    at::neuron::CompilationCache& compilation_cache) {
+  auto* xla_compilable = dynamic_cast<at::neuron::XLACompilableKernelExecution*>(
+      operation_context->kernel_execution.get());
+  if (!xla_compilable || !xla_compilable->HasDeferredHlo()) return false;
+  const bool has_input_transforms = xla_compilable->HasInputTransformations();
+  const bool has_output_transforms = xla_compilable->HasOutputTransformations();
+  if (!has_input_transforms && !has_output_transforms) return false;
+
+  const std::string& op_name = operation_context->GetOpName();
+
+  std::string merged_key = xla_compilable->GetCompileKey();
+  std::optional<PrologueKey> prologue_key;
+  if (has_input_transforms) {
+    prologue_key = ComputePrologueKey(*xla_compilable, op_name, merged_key);
+    merged_key = prologue_key->merged_key;
+  }
+  if (has_output_transforms) {
+    merged_key = ComputeEpilogueKey(*xla_compilable, op_name, merged_key).merged_key;
+  }
+
+  // Only the merge path compiles a NEFF under a merged key, so a NEFF under this key is the
+  // merged program.
+  at::neuron::CompilationCacheKey candidate = xla_compilable->GetCompilationCacheKey();
+  candidate.SetKey(merged_key);
+  if (!compilation_cache.LoadNeffWithoutIr(candidate)) return false;
+
+  if (prologue_key) ApplyDedupedInputs(xla_compilable, *prologue_key, op_name);
+  if (has_output_transforms) {
+    AddScatterIotaSources(xla_compilable,
+                          OperationEpilogue::ScatterIotaOutputIndices(
+                              xla_compilable->GetDstPtrs(), xla_compilable->GetOutputContexts(),
+                              op_name, xla_compilable->GetOutputTransformations()),
+                          op_name);
+  }
+  xla_compilable->UpdateCompileKey(merged_key);
+  xla_compilable->DropDeferredHlo();
+
+  TORCH_NEURONX_COUNTER("LazyTransformation.MergesSkipped", 1);
+  TORCH_NEURONX_DEBUG("Skipped the MLIR merge: the merged NEFF is available", "op=", op_name,
+                      "key=", merged_key);
+  return true;
 }
 
 void LazyTransformationManager::ClearMergedOperationCache() {
@@ -373,13 +475,10 @@ void LazyTransformationManager::ProcessOperationOutputs(
   const auto& output_ptrs = xla_compilable->GetDstPtrs();
   const auto& output_contexts = xla_compilable->GetOutputContexts();
 
-  // Compute epilogue cache key
-  std::string epilogue_cache_key = OperationEpilogue::ComputeEpilogueCacheKey(
-      output_ptrs, output_contexts, op_name, kernel_transforms);
-
-  // Generate epilogue cache key for merged result
-  std::string merged_epilogue_cache_key =
-      epilogue_cache_key + "_" + xla_compilable->GetCompileKey();
+  const EpilogueKey key =
+      ComputeEpilogueKey(*xla_compilable, op_name, xla_compilable->GetCompileKey());
+  const std::string& epilogue_cache_key = key.epilogue_key;
+  const std::string& merged_epilogue_cache_key = key.merged_key;
 
   // Check MergedOperationCache for cached epilogue result
   {
@@ -389,29 +488,9 @@ void LazyTransformationManager::ProcessOperationOutputs(
       TORCH_NEURONX_DEBUG("MergedOperationCache HIT (epilogue)", "op=", op_name);
       ApplyCachedMlirToKernel(xla_compilable, it->second.mlir_bytes, merged_epilogue_cache_key);
 
-      // Re-wire extra src tensors for SCATTER_IOTA on cache hit.
-      // The merged MLIR expects num_outputs + K inputs, where K is the number of
-      // SCATTER_IOTA outputs (each adds an extra base/flat-storage input). The
-      // kernel only has its original src tensors, so we must re-add one extra src
-      // (the output buffer, which IS the flat storage) per scatter output — in the
-      // SAME order the merged program's arguments were built (ascending output
-      // index, matching scatter_iota_output_indices).
-      if (!it->second.scatter_iota_output_indices.empty()) {
-        const auto& dst_ptrs = xla_compilable->GetDstPtrs();
-        const auto& dst_ctxs = xla_compilable->GetOutputContexts();
-        const auto& dst_refs = xla_compilable->GetDstRefs();
-        auto src_refs = xla_compilable->GetSrcRefs();
-        auto src_ctxs = xla_compilable->GetSrcTensorContexts();
-        for (size_t out_idx : it->second.scatter_iota_output_indices) {
-          if (out_idx < dst_ptrs.size() && out_idx < dst_ctxs.size() && out_idx < dst_refs.size()) {
-            src_refs.push_back(dst_refs[out_idx]);
-            src_ctxs.push_back(dst_ctxs[out_idx]);
-            TORCH_NEURONX_DEBUG("Epilogue cache HIT: re-wired extra src for SCATTER_IOTA",
-                                "op=", op_name, "output_idx=", out_idx);
-          }
-        }
-        xla_compilable->UpdateSrcData(std::move(src_refs), src_ctxs);
-      }
+      // Re-wire extra src tensors for SCATTER_IOTA on cache hit. The kernel only has its
+      // original src tensors, and the merged MLIR expects one extra input per scatter output.
+      AddScatterIotaSources(xla_compilable, it->second.scatter_iota_output_indices, op_name);
       return;
     }
   }
@@ -458,6 +537,7 @@ void LazyTransformationManager::ProcessOperationOutputs(
 std::vector<uint8_t> LazyTransformationManager::ProcessEpilogueWithMlirMerge(
     const EpilogueResult& epilogue_result, const std::string& op_name,
     at::neuron::XLACompilableKernelExecution* compilable_kernel) {
+  compilable_kernel->MaterializeIr();
   const auto& original_hlo_bytes = compilable_kernel->GetHloBytes();
   std::string original_mlir_str(original_hlo_bytes.begin(), original_hlo_bytes.end());
   const auto& original_output_ptrs = compilable_kernel->GetDstPtrs();

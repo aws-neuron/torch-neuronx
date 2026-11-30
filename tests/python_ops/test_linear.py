@@ -316,3 +316,15 @@ class TestLinearBackward:
             )
         elif bias_tensor is not None and not requires_grads[1] and not requires_grads[2]:
             assert bias_neuron.grad is None
+
+    def test_output_mask_selects_the_inferred_dtypes(self):
+        """A call must not reuse the inferred output dtypes of a call with another mask."""
+        input_neuron = torch.randn(2, 7, dtype=torch.float64).to("neuron")
+        grad_output = torch.randn(2, 5, dtype=torch.float64).to("neuron")
+        weight = torch.randn(5, 7, dtype=torch.float64).to("neuron")
+        torch.ops.aten.linear_backward(input_neuron, grad_output, weight, [False, True, True])
+        grad_input, _, _ = torch.ops.aten.linear_backward(
+            input_neuron, grad_output, weight, [True, False, False]
+        )
+        # A stale inference marks grad_input as undefined, so the float32 result is not upcast.
+        assert grad_input.dtype == torch.float64

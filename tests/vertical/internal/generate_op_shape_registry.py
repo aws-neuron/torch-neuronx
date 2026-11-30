@@ -25,9 +25,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .neuron_op_info import _resolve_op
-
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 _NON_ATEN = {"all_gather", "reduce_scatter", "prologue", "epilogue"}
@@ -273,6 +270,9 @@ def parse_cache_key(cache_key: str) -> ParsedCacheKey | None:
 
 def _get_schema(op_name: str):
     """Get the op schema using NeuronOpInfo's resolver."""
+    # Import here. neuron_shape_registry imports this module while neuron_op_info loads.
+    from .neuron_op_info import _resolve_op
+
     op = _resolve_op(op_name)
     return getattr(op, "_schema", None) if op else None
 
@@ -574,18 +574,50 @@ def _annotate_repeat_interleave(arg_shapes: dict) -> dict:
     return {**arg_shapes, "output_size": None}
 
 
+def _annotate_scatter(arg_shapes: dict) -> dict:
+    """Set the index range to [0, self.size(dim)), the valid scatter index values.
+
+    Without a range the sample builder fills the index from [0, 4). A self dim
+    smaller than 4 then gets an out-of-bounds index and the kernel fails to lower.
+    A negative dim counts from the end, as in Python. Keep an existing low. Leave
+    the entry unchanged when the index has a high, distinct or expand, or when dim
+    is out of range.
+    """
+    index = arg_shapes.get("index")
+    dim = arg_shapes.get("dim", 0)
+    if not isinstance(index, dict) or not isinstance(dim, int):
+        return arg_shapes
+    if "high" in index or index.get("distinct") or index.get("expand") is not None:
+        return arg_shapes
+    self_spec = arg_shapes.get("self")
+    self_shape = self_spec.get("shape") if isinstance(self_spec, dict) else self_spec
+    if not isinstance(self_shape, list | tuple) or not self_shape:
+        return arg_shapes
+    resolved_dim = dim + len(self_shape) if dim < 0 else dim
+    if not 0 <= resolved_dim < len(self_shape):
+        return arg_shapes
+    high = max(1, int(self_shape[resolved_dim]))
+    return {**arg_shapes, "index": {"low": 0, **index, "high": high}}
+
+
+_SCATTER_ANNOTATORS = dict.fromkeys(
+    ("scatter", "scatter_", "scatter_add", "scatter_add_", "scatter_reduce", "scatter_reduce_"),
+    _annotate_scatter,
+)
+
 _ANNOTATORS = {
     "_grouped_mm": _annotate_grouped_mm,
     "index": _annotate_index,
     "repeat_interleave": _annotate_repeat_interleave,
+    **_SCATTER_ANNOTATORS,
 }
 
 
-def _annotate(op_name: str, arg_shapes: dict) -> dict:
+def _annotate(op_name: str, arg_shapes: dict, annotators: dict = _ANNOTATORS) -> dict:
     """Apply per-op annotator, if any. Returns arg_shapes unchanged when no
     annotator is registered for the base op name."""
     base = op_name.replace("aten::", "").split(".", 1)[0]
-    fn = _ANNOTATORS.get(base)
+    fn = annotators.get(base)
     return fn(arg_shapes) if fn else arg_shapes
 
 
@@ -626,6 +658,7 @@ def main():
     parser.add_argument("--merge", help="Existing registry to merge into")
     parser.add_argument("-o", "--output", default="op_shape_registry.json")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     entries: list[ParsedCacheKey] = []
     if args.dirs:

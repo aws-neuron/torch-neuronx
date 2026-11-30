@@ -34,8 +34,7 @@
 // CHECK:         %[[T19:.*]] = arith.index_cast %[[DIM_4]] : index to i64
 // CHECK:         %[[C0_I64_5:.*]] = arith.constant 0 : i64
 // CHECK:         %[[C1_I64:.*]] = arith.constant 1 : i64
-// CHECK:         %[[T20:.*]] = arith.cmpi eq, %[[T16]], %[[C0_I64_5]] : i64
-// CHECK:         %[[T21:.*]] = arith.select %[[T20]], %[[T17]], %[[T16]] : i64
+// CHECK:         %[[T21:.*]] = arith.maxsi %[[T10]], %[[T16]] : i64
 // CHECK:         %[[FROM_ELEMENTS:.*]] = tensor.from_elements %[[T10]], %[[C0_I64_5]], %[[C0_I64_5]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_6:.*]] = tensor.from_elements %[[T21]], %[[T18]], %[[T19]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_7:.*]] = tensor.from_elements %[[T2]], %[[C1_I64]], %[[C1_I64]] : tensor<3xi64>
@@ -86,8 +85,7 @@ func.func @torch.aten.slice.strided$slice_like(%arg0: !torch.vtensor<[?,?,?],f32
 // CHECK:         %[[T19:.*]] = arith.index_cast %[[DIM_4]] : index to i64
 // CHECK:         %[[C0_I64_5:.*]] = arith.constant 0 : i64
 // CHECK:         %[[C1_I64:.*]] = arith.constant 1 : i64
-// CHECK:         %[[T20:.*]] = arith.cmpi eq, %[[T16]], %[[C0_I64_5]] : i64
-// CHECK:         %[[T21:.*]] = arith.select %[[T20]], %[[T17]], %[[T16]] : i64
+// CHECK:         %[[T21:.*]] = arith.maxsi %[[T10]], %[[T16]] : i64
 // CHECK:         %[[FROM_ELEMENTS:.*]] = tensor.from_elements %[[T10]], %[[C0_I64_5]], %[[C0_I64_5]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_6:.*]] = tensor.from_elements %[[T21]], %[[T18]], %[[T19]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_7:.*]] = tensor.from_elements %[[T2]], %[[C1_I64]], %[[C1_I64]] : tensor<3xi64>
@@ -138,8 +136,7 @@ func.func @torch.aten.slice.strided.static$slice_like(%arg0: !torch.vtensor<[4,6
 // CHECK:         %[[T19:.*]] = arith.index_cast %[[DIM_4]] : index to i64
 // CHECK:         %[[C0_I64_5:.*]] = arith.constant 0 : i64
 // CHECK:         %[[C1_I64:.*]] = arith.constant 1 : i64
-// CHECK:         %[[T20:.*]] = arith.cmpi eq, %[[T16]], %[[C0_I64_5]] : i64
-// CHECK:         %[[T21:.*]] = arith.select %[[T20]], %[[T18]], %[[T16]] : i64
+// CHECK:         %[[T21:.*]] = arith.maxsi %[[T10]], %[[T16]] : i64
 // CHECK:         %[[FROM_ELEMENTS:.*]] = tensor.from_elements %[[C0_I64_5]], %[[T10]], %[[C0_I64_5]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_6:.*]] = tensor.from_elements %[[T17]], %[[T21]], %[[T19]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_7:.*]] = tensor.from_elements %[[C1_I64]], %[[T2]], %[[C1_I64]] : tensor<3xi64>
@@ -194,8 +191,7 @@ func.func @torch.aten.slice.last.static$slice_like(%arg0: !torch.vtensor<[4,65,2
 // CHECK:         %[[T5:.*]] = arith.index_cast %[[DIM_3]] : index to i64
 // CHECK:         %[[C0_I64_4:.*]] = arith.constant 0 : i64
 // CHECK:         %[[C1_I64:.*]] = arith.constant 1 : i64
-// CHECK:         %[[T6:.*]] = arith.cmpi eq, %[[T2]], %[[C0_I64_4]] : i64
-// CHECK:         %[[T7:.*]] = arith.select %[[T6]], %[[T4]], %[[T2]] : i64
+// CHECK:         %[[T7:.*]] = arith.maxsi %[[C0_I64]], %[[T2]] : i64
 // CHECK:         %[[FROM_ELEMENTS:.*]] = tensor.from_elements %[[C0_I64_4]], %[[C0_I64]], %[[C0_I64_4]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_5:.*]] = tensor.from_elements %[[T3]], %[[T7]], %[[T5]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_6:.*]] = tensor.from_elements %[[C1_I64]], %[[T1]], %[[C1_I64]] : tensor<3xi64>
@@ -233,8 +229,7 @@ func.func @torch.aten.slice.none$slice_like(%arg0: !torch.vtensor<[?,?,?],f32>) 
 // CHECK:         %[[T5:.*]] = arith.index_cast %[[DIM_3]] : index to i64
 // CHECK:         %[[C0_I64_4:.*]] = arith.constant 0 : i64
 // CHECK:         %[[C1_I64:.*]] = arith.constant 1 : i64
-// CHECK:         %[[T6:.*]] = arith.cmpi eq, %[[T2]], %[[C0_I64_4]] : i64
-// CHECK:         %[[T7:.*]] = arith.select %[[T6]], %[[T4]], %[[T2]] : i64
+// CHECK:         %[[T7:.*]] = arith.maxsi %[[C0_I64]], %[[T2]] : i64
 // CHECK:         %[[FROM_ELEMENTS:.*]] = tensor.from_elements %[[C0_I64_4]], %[[C0_I64]], %[[C0_I64_4]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_5:.*]] = tensor.from_elements %[[T3]], %[[T7]], %[[T5]] : tensor<3xi64>
 // CHECK:         %[[FROM_ELEMENTS_6:.*]] = tensor.from_elements %[[C1_I64]], %[[T1]], %[[C1_I64]] : tensor<3xi64>

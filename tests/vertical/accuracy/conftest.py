@@ -15,6 +15,7 @@ import csv
 import json
 import logging
 import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,11 +108,18 @@ def pytest_generate_tests(metafunc):
 @pytest.fixture(scope="session")
 def accuracy_config(request) -> dict:
     """Resolved knobs, plus the gate values that decided which shapes are eligible."""
+    # Import the shared default lazily; the suite dir is not on sys.path when
+    # pytest first loads this conftest.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from internal.common import DEFAULT_MAX_SHAPES_PER_OP
+
     opt = request.config.getoption
     return {
         "seed_base": opt("--seed-base"),
         "gates": {
-            "max_shapes_per_op": int(os.environ.get("NEURON_MAX_SHAPES_PER_OP", "10")),
+            "max_shapes_per_op": int(
+                os.environ.get("NEURON_MAX_SHAPES_PER_OP", str(DEFAULT_MAX_SHAPES_PER_OP))
+            ),
             "max_tensor_elems": int(
                 os.environ.get("NEURON_MAX_TENSOR_ELEMS", str(512 * 1024 * 1024))
             ),

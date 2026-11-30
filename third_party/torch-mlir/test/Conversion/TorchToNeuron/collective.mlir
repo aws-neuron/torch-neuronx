@@ -5,7 +5,7 @@ module {
   func.func @test_reduce_scatter_sum(%arg0: !torch.vtensor<[8,4,2],f32>) -> !torch.vtensor<[4,4,2],f32> {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8,4,2],f32> -> tensor<8x4x2xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, scatter_dimension = 0 : i64, use_global_device_ids}> ({
@@ -24,7 +24,7 @@ module {
   func.func @test_reduce_scatter_sum_non_default(%arg0: !torch.vtensor<[8,4,2],f32>) -> !torch.vtensor<[4,4,2],f32> {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "0"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8,4,2],f32> -> tensor<8x4x2xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, scatter_dimension = 0 : i64, use_global_device_ids}> ({
@@ -43,7 +43,7 @@ module {
   func.func @test_reduce_scatter_avg(%arg0: !torch.vtensor<[8,4,2],f32>) -> !torch.vtensor<[4,4,2],f32> {
     %str = torch.constant.str "avg"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0
     // CHECK: %[[REDUCE_RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]])
@@ -67,7 +67,7 @@ module {
   // CHECK-LABEL: func.func @test_all_gather_basic
   func.func @test_all_gather_basic(%arg0: !torch.vtensor<[2,4],f32>) -> !torch.vtensor<[4,4],f32> {
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[2,4],f32> -> tensor<2x4xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.all_gather"(%[[INPUT]]) <{all_gather_dim = 0 : i64, channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, use_global_device_ids}> : (tensor<2x4xf32>) -> tensor<4x4xf32>
@@ -81,7 +81,7 @@ module {
   // CHECK-LABEL: func.func @test_all_reduce_sum
   func.func @test_all_reduce_sum(%arg0: !torch.vtensor<[4,4],f32>) -> !torch.vtensor<[4,4],f32> {
     %str = torch.constant.str "sum"
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[4,4],f32> -> tensor<4x4xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.all_reduce"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, use_global_device_ids}> ({
@@ -99,7 +99,7 @@ module {
   // CHECK-LABEL: func.func @test_all_reduce_avg
   func.func @test_all_reduce_avg(%arg0: !torch.vtensor<[4,4],f32>) -> !torch.vtensor<[4,4],f32> {
     %str = torch.constant.str "avg"
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0
     // CHECK: %[[REDUCE_RESULT:.*]] = "stablehlo.all_reduce"(%[[INPUT]])
@@ -114,7 +114,7 @@ module {
   // CHECK-LABEL: func.func @test_all_reduce_coalesced
   func.func @test_all_reduce_coalesced(%arg0: !torch.vtensor<[4,4],f32>, %arg1: !torch.vtensor<[2,2],f32>) -> (!torch.vtensor<[4,4],f32>, !torch.vtensor<[2,2],f32>) {
     %str = torch.constant.str "sum"
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT0:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[4,4],f32> -> tensor<4x4xf32>
     // CHECK: %[[INPUT1:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[2,2],f32> -> tensor<2x2xf32>

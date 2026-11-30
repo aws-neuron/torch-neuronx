@@ -73,9 +73,24 @@ def _hash_source_tree(hasher, directory: Path, base: Path) -> None:
         hasher.update(path.read_bytes())
 
 
-@functools.lru_cache(maxsize=1)
 def global_version_hash() -> str:
-    """Compute a process-cached version hash for persistent caches.
+    """Compute the version hash for persistent caches.
+
+    Returns:
+        str: The source and version digest, then ``lowering_environment_hash()``.
+
+    Note:
+        The source and version digest is cached for the process, because it reads every
+        lowering source file. The environment hash is read on each call. Call
+        ``global_version_hash.cache_clear()`` after a change to a source file or a package.
+        The result holds no ``:``, because a cache key ends with ``:<version hash>``.
+    """
+    return f"{_source_version_hash()}_{lowering_environment_hash()}"
+
+
+@functools.lru_cache(maxsize=1)
+def _source_version_hash() -> str:
+    """Compute a process-cached digest of the lowering sources and package versions.
 
     Returns:
         str: SHA-256 digest covering lowering sources and package versions.
@@ -125,6 +140,21 @@ def global_version_hash() -> str:
     hasher.update(os.environ.get("TORCH_NEURONX_INT64_MODE", "native").encode())
 
     return hasher.hexdigest()
+
+
+global_version_hash.cache_clear = _source_version_hash.cache_clear
+
+
+def lowering_environment_hash() -> str:
+    """Compute the hash of the environment variables that change a lowering.
+
+    ``global_version_hash()`` includes this hash. Two processes that lower one op
+    under different settings then never share an HLO cache entry, a NEFF base key,
+    or a key hint.
+    """
+    from torch_neuronx import _C
+
+    return _C._lowering_environment_hash()
 
 
 # ==================== Tensor Utilities ====================
@@ -219,14 +249,29 @@ def use_dynamic_nki_kernels():
     """Check whether dynamic-shape NKI kernels are preferred.
 
     Returns:
-        bool: ``True`` when ``TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS`` is
-        ``"1"``.
+        bool: ``True`` unless ``TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS`` is
+        ``"0"``. The kernels are on by default.
 
     Note:
         Enabled ops use registered ``dynamic_kernels`` implementations instead
         of default MLIR or PyTorch lowering when compile-time constraints hold.
     """
-    return os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "0") == "1"
+    return os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1") != "0"
+
+
+def use_tiled_grouped_mm_kernels():
+    """Check whether the tiled grouped_mm NKI kernels are enabled.
+
+    Returns:
+        bool: ``True`` when ``TORCH_NEURONX_USE_TILED_GROUPED_MM_KERNELS`` is
+        ``"1"``.
+
+    Note:
+        The tiled kernels accept unaligned ``offs`` without padding and also
+        serve ``torch.compile``. ``TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS`` has
+        priority in eager mode.
+    """
+    return os.environ.get("TORCH_NEURONX_USE_TILED_GROUPED_MM_KERNELS", "0") == "1"
 
 
 def is_sync_mode_enabled():
@@ -543,21 +588,74 @@ def is_float8_e4m3fn_supported():
     """Check whether the platform supports the E4M3FN dtype.
 
     Returns:
-        bool: ``True`` on platforms other than ``trn2``.
+        bool: ``False`` on ``trn1`` and ``trn2``, ``True`` otherwise.
 
     Raises:
         RuntimeError: If the runtime instance family is unknown or unsupported.
     """
-    return get_platform_target() != "trn2"
+    return get_platform_target() not in ("trn1", "trn2")
 
 
 def is_float8_e8m0fnu_supported():
     """Check whether the platform supports the E8M0FNU dtype.
 
     Returns:
-        bool: ``True`` on platforms other than ``trn2``.
+        bool: ``False`` on ``trn1`` and ``trn2``, ``True`` otherwise.
     """
-    return get_platform_target() != "trn2"
+    return get_platform_target() not in ("trn1", "trn2")
+
+
+def is_float8_e5m2_supported():
+    """Check whether the platform supports the E5M2 dtype.
+
+    Returns:
+        bool: ``False`` on ``trn1``, ``True`` otherwise.
+    """
+    return get_platform_target() != "trn1"
+
+
+def is_float8_e4m3fnuz_supported():
+    """Check whether the platform supports the E4M3FNUZ dtype.
+
+    Returns:
+        bool: ``False``. The FNUZ variant is unsupported on Neuron today.
+    """
+    return False
+
+
+def is_float8_e5m2fnuz_supported():
+    """Check whether the platform supports the E5M2FNUZ dtype.
+
+    Returns:
+        bool: ``False``. The FNUZ variant is unsupported on Neuron today.
+    """
+    return False
+
+
+# dtype -> support predicate. Stores helper function references (not their results), so this is a
+# true module constant: nothing queries the platform target at import, and the target is read
+# lazily when a helper is called (so NEURON_PLATFORM_TARGET_OVERRIDE / compile_only
+# cross-compilation is respected). A precomputed bool map would be wrong (stale under override).
+_FP8_SUPPORT_CHECK_MAP = {
+    torch.float8_e5m2: is_float8_e5m2_supported,
+    torch.float8_e4m3fn: is_float8_e4m3fn_supported,
+    torch.float8_e4m3fnuz: is_float8_e4m3fnuz_supported,
+    torch.float8_e5m2fnuz: is_float8_e5m2fnuz_supported,
+    torch.float8_e8m0fnu: is_float8_e8m0fnu_supported,
+}
+
+
+def get_fp8_support(dtype):
+    """Check whether ``dtype`` is an fp8 dtype supported on the platform.
+
+    Args:
+        dtype (torch.dtype): The dtype to check.
+
+    Returns:
+        bool or None: ``True`` for a supported fp8 dtype and ``False`` for an unsupported one.
+        An unlisted dtype gives ``False`` if it is fp8 and ``None`` otherwise (e.g. bf16/f16/f32).
+    """
+    return _FP8_SUPPORT_CHECK_MAP.get(dtype, lambda: False if "float8_" in str(dtype) else None)()
 
 
 def is_mxocp_supported():

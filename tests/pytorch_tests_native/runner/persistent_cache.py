@@ -25,6 +25,7 @@ compile, so caching never blocks or fails a test run.
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import json
 import os
 import re
@@ -47,6 +48,10 @@ SEEDING_REF_PATTERN = re.compile(
 # staged in and out around it. Kept off any network FS on purpose. This is the
 # torch-neuronx default (TORCH_NEURONX_NEFF_CACHE_DIR), so we don't override it.
 NEFF_CACHE_DIR = "/tmp/neff_cache"
+
+# Do not sync key hints. A hint name depends on the version hash, so a new commit never reuses it.
+# The hints add many small files and make the transfer exceed TRANSFER_TIMEOUT.
+HINT_FILE_PATTERN = "*.hint"
 
 # Per-transfer wall-clock ceiling so a hung aws cp can't eat the pytest budget.
 TRANSFER_TIMEOUT = 600
@@ -92,9 +97,8 @@ def _dir_stats(path: str) -> tuple[int, int]:
 class PersistentNeffCache:
     """Hydrate/seed the shared NEFF cache for one matrix job (shard).
 
-    The S3 prefix (version=<compiler>/<job_name>/) scopes the cache per shard, so
-    shards never clobber each other and a nightly seed is reused by the same shard
-    in later dep-guard and merge-queue runs.
+    The S3 prefix separates compiler versions, standalone NKL versions, and shards.
+    The same shard can reuse a nightly cache in later guard and merge-queue runs.
     """
 
     def __init__(self, job_name: str):
@@ -111,8 +115,12 @@ class PersistentNeffCache:
         return f"s3://{bucket}/{prefix}" if prefix else f"s3://{bucket}"
 
     def _prefix(self, base: str) -> str:
-        """S3 prefix for this job's NEFF cache, keyed on compiler version."""
-        return f"{base}/version={_compiler_version()}/{self.job_name}/neff_cache/"
+        """Keep standalone NKL builds separate from the compiler's bundled cache."""
+        prefix = f"{base}/version={_compiler_version()}"
+        for package in ("nki-library", "nki-library-private"):
+            with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+                prefix += f"/{package}={importlib.metadata.version(package)}"
+        return f"{prefix}/{self.job_name}/neff_cache/"
 
     @staticmethod
     def _aws_cp(src: str, dst: str) -> None:
@@ -124,7 +132,17 @@ class PersistentNeffCache:
         """
         try:
             result = subprocess.run(
-                ["aws", "s3", "cp", "--recursive", "--only-show-errors", src, dst],
+                [
+                    "aws",
+                    "s3",
+                    "cp",
+                    "--recursive",
+                    "--only-show-errors",
+                    "--exclude",
+                    HINT_FILE_PATTERN,
+                    src,
+                    dst,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=TRANSFER_TIMEOUT,

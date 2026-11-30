@@ -27,9 +27,6 @@ from .dtensor.rank_env_not_set import DTENSOR_RANK_ENV_NOT_SET as DTENSOR_RANK_E
 from .dtype_mismatch.float64_downcast import (
     DTYPE_MISMATCH_FLOAT64_DOWNCAST as DTYPE_MISMATCH_FLOAT64_DOWNCAST,
 )
-from .dtype_mismatch.narrow_int_random_downcast import (
-    DTYPE_MISMATCH_NARROW_INT_RANDOM_DOWNCAST as DTYPE_MISMATCH_NARROW_INT_RANDOM_DOWNCAST,
-)
 from .dtype_mismatch.object_comparison import (
     DTYPE_MISMATCH_OBJECT_COMPARISON as DTYPE_MISMATCH_OBJECT_COMPARISON,
 )
@@ -122,7 +119,6 @@ from .error_not_raised.runtime_error import (
 )
 from .error_not_raised.warning import ERROR_NOT_RAISED_WARNING as ERROR_NOT_RAISED_WARNING
 from .extremal_ref_numerics import EXTREMAL_REF_NUMERICS as EXTREMAL_REF_NUMERICS
-from .foreach_different_devices import FOREACH_DIFFERENT_DEVICES as FOREACH_DIFFERENT_DEVICES
 from .foreach_norm_integer import FOREACH_NORM_INTEGER as FOREACH_NORM_INTEGER
 from .index_error import INDEX_ERROR as INDEX_ERROR
 from .logit_integer_bool import LOGIT_INTEGER_BOOL as LOGIT_INTEGER_BOOL

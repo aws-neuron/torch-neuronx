@@ -32,7 +32,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from write_vertical_parquet import (
+    ARTIFACT_ROOT,
     _get_run_metadata,
+    _partition_path,
     read_coverage_csv,
     write_op_coverage_parquet,
     write_run_metrics_parquet,
@@ -41,12 +43,6 @@ from write_vertical_parquet import (
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
 
-# Top-level dir the DevOps mirror copies to S3 verbatim.
-ARTIFACT_ROOT = "custom-test-artifacts"
-# Suite family under the artifact root -- keeps vertical tables separate from
-# the upstream_pytorch tables in the same bucket.
-TABLE_FAMILY = "vertical_ops"
-
 # Map the coverage-CSV suite tag to the dashboard table variant. Each suite
 # writes its own table (op_coverage_eager / op_coverage_torch_compile), so the
 # existing dashboard queries keep working.
@@ -54,18 +50,6 @@ _SUITE_VARIANT = {
     "target_ops_coverage": "eager",
     "target_ops_compile_coverage": "torch_compile",
 }
-
-
-def _partition_path(root: Path, table: str, branch: str, run_id: str, run_date: str) -> Path:
-    """Build the ``<table>/branch=.../dt=.../run_<id>.parquet`` partition path."""
-    return (
-        root
-        / TABLE_FAMILY
-        / table
-        / f"branch={branch}"
-        / f"dt={run_date}"
-        / f"run_{run_id}.parquet"
-    )
 
 
 def _parse_args(argv: list | None = None) -> argparse.Namespace:

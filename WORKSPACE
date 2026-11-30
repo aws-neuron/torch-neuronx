@@ -70,7 +70,8 @@ http_archive(
 load("@llvm-raw//utils/bazel:configure.bzl", "llvm_configure")
 llvm_configure(
     name = "llvm-project",
-    targets = ["X86", "NVPTX"],
+    # LLVM needs the host backend for its native target hooks, so list each host arch.
+    targets = ["X86", "NVPTX", "AArch64"],
 )
 
 http_archive(

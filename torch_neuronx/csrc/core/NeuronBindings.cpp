@@ -3,6 +3,8 @@
 #include <c10/core/Device.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
+#include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <pthread.h>
 #include <torch/csrc/Generator.h>
 #include <torch/csrc/autograd/engine.h>
@@ -11,13 +13,18 @@
 #include <torch/extension.h>
 #include <torch/library.h>
 
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <unordered_set>
 #include <vector>
@@ -33,6 +40,7 @@
 #include "torch_neuronx/csrc/core/Coexistence.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/NeuronOpTracking.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h"
 #include "torch_neuronx/csrc/core/utils/ErrorHandler.h"
 #include "torch_neuronx/csrc/core/utils/OpErrorHandler.h"
 // Include dispatch helpers (HasComplexInput)
@@ -46,6 +54,8 @@
 #include "torch_neuronx/csrc/core/cache/CacheUtils.h"
 #include "torch_neuronx/csrc/core/cache/PersistentCacheBackend.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
+#include "torch_neuronx/csrc/core/precompiled/PrecompiledLibrary.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
@@ -87,9 +97,11 @@
 // Internal operations
 #include "torch_neuronx/csrc/ops/InternalOps.h"
 #include "torch_neuronx/csrc/profiler/ContinuousExporter.h"
+#include "torch_neuronx/csrc/profiler/OpTimelineDump.h"
 #include "torch_neuronx/csrc/profiler/Registration.h"
 
 // Neuron C++ Dispatcher
+#include "torch_neuronx/csrc/core/dispatch/DispatchCacheRecord.h"
 #include "torch_neuronx/csrc/core/dispatch/LoweringResult.h"
 #include "torch_neuronx/csrc/core/dispatch/NeuronDispatcher.h"
 #include "torch_neuronx/csrc/core/dispatch/NkiDispatcher.h"
@@ -104,6 +116,10 @@ extern "C" {
 }
 
 namespace torch_neuronx {
+
+namespace {
+std::atomic<bool> g_teardown_unsafe{false};
+}  // namespace
 
 // Forward declarations
 bool are_python_ops_registered();
@@ -384,6 +400,45 @@ PrepareKernelTensors(const std::vector<torch::Tensor>& tensors, bool allow_non_c
   return {std::move(refs), std::move(contexts)};
 }
 
+namespace {
+
+// True when Executor._prepare_input changes this tensor: a CPU tensor goes to the device, a
+// non-contiguous one is made contiguous, and a 64-bit or complex128 dtype is narrowed. Keep this
+// in step with that method.
+bool NeedsGraphInputPreparation(const at::Tensor& tensor) {
+  if (tensor.device().type() == c10::DeviceType::CPU || !tensor.is_contiguous()) return true;
+  switch (tensor.scalar_type()) {
+    case at::kLong:
+    case at::kUInt64:
+    case at::kDouble:
+    case at::kComplexDouble:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The kernel refs and contexts of a compiled graph's contiguous inputs or outputs. The runtime
+// worker resolves each ref's NRT tensor from its address when it schedules the NEFF, so the refs
+// carry the address only.
+std::pair<std::vector<at::neuron::TensorDataRef>, std::vector<at::neuron::TensorContext>>
+PrepareGraphTensors(const std::vector<torch::Tensor>& tensors) {
+  std::vector<at::neuron::TensorDataRef> refs;
+  std::vector<at::neuron::TensorContext> contexts;
+  refs.reserve(tensors.size());
+  contexts.reserve(tensors.size());
+  for (const auto& t : tensors) {
+    if (!t.is_contiguous()) {
+      throw std::runtime_error("Cannot process non-contiguous tensors");
+    }
+    contexts.push_back(at::neuron::TensorContext::FromTensor(t));
+    refs.emplace_back(nullptr, const_cast<void*>(t.storage().data()));
+  }
+  return {std::move(refs), std::move(contexts)};
+}
+
+}  // namespace
+
 // Whitelist of view operations that only manipulate metadata
 static const std::unordered_set<std::string> VIEW_OPS_WHITELIST = {
     // Basic reshaping
@@ -465,40 +520,12 @@ static c10::optional<c10::Device> FindPrivateUse1ReadInputDevice(
   return device;
 }
 
-// Custom CPU fallback with warning system.
-//
-// Registered as the global PrivateUse1 fallback: routes ops with no
-// Neuron kernel (complex variants, aten::uniform_, rare dtypes, etc.)
-// to CPU.
-//
-// Honors TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1 ONLY for
-// complex-dtype inputs — keeps test_dtypes consistency checks honest
-// while preserving silent fallback for unimplemented ops that tests
-// depend on (random factories, etc.).
+// Unregistered ops can use CPU fallback for any dtype supported by CPU.
+// NeuronDispatcher enforces the fallback policy for registered ops.
 void neuron_cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   auto op_name = c10::toString(op.schema().operator_name());
 
-  static const bool kFallbackOnlyForUnimplemented = []() {
-    const char* env = std::getenv("TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS");
-    return env != nullptr && std::string(env) == "1";
-  }();
-
   const bool is_whitelisted_view = VIEW_OPS_WHITELIST.find(op_name) != VIEW_OPS_WHITELIST.end();
-
-  // Check inputs only. An op reaching this handler with real-only inputs
-  // has no registered kernel — it's just an unregistered op and should
-  // fall back silently, matching the default behavior for any other
-  // unregistered op (aten::uniform_, aten::random_.from, etc.).
-  if (kFallbackOnlyForUnimplemented && !is_whitelisted_view) {
-    const auto& schema = op.schema();
-    auto n_args = schema.arguments().size();
-    TORCH_INTERNAL_ASSERT(stack->size() >= n_args,
-                          "neuron_cpu_fallback: stack has fewer IValues than op schema args");
-    std::vector<c10::IValue> peek_args(stack->end() - n_args, stack->end());
-    if (torch_neuronx::dispatch::HasComplexNonOutputInput(peek_args, schema)) {
-      torch_neuronx::dispatch::RaiseComplexFallbackDisabled(op_name);
-    }
-  }
 
   // Cross-device out= guard. A write-aliased (out=/inplace) tensor on a device
   // different from the Neuron inputs is the same-device violation PyTorch
@@ -575,6 +602,65 @@ struct __attribute__((visibility("hidden"))) NeuronDeviceProperties {
 // Forward declarations
 static void neuron_cleanup_atexit();
 
+// The core reset helper that torch_neuronx/distributed/core_reset.py started at import.
+// Every nrt_init waits for it, so no runtime init overlaps the helper's hold on the cores.
+static std::mutex core_reset_mutex;
+static std::string core_reset_claim;
+static long core_reset_helper_pid = 0;
+static unsigned long long core_reset_helper_start = 0;
+
+static std::string read_file(const std::string& path) {
+  std::ifstream f(path);
+  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// Start time of a running process, or 0 if it exited (zombies count as exited).
+static unsigned long long process_start(long pid) {
+  std::string stat = read_file("/proc/" + std::to_string(pid) + "/stat");
+  auto end = stat.rfind(')');
+  if (end == std::string::npos) {
+    return 0;
+  }
+  std::istringstream rest(stat.substr(end + 1));
+  std::vector<std::string> fields{std::istream_iterator<std::string>(rest),
+                                  std::istream_iterator<std::string>()};
+  if (fields.size() < 20 || fields[0] == "Z" || fields[0] == "X") {
+    return 0;
+  }
+  return std::stoull(fields[19]);
+}
+
+static void set_core_reset_wait(const std::string& claim, long helper_pid,
+                                unsigned long long helper_start) {
+  std::lock_guard<std::mutex> lock(core_reset_mutex);
+  core_reset_claim = claim;
+  core_reset_helper_pid = helper_pid;
+  core_reset_helper_start = helper_start;
+}
+
+static void wait_core_reset_helper() {
+  std::string claim;
+  long pid;
+  unsigned long long start;
+  {
+    std::lock_guard<std::mutex> lock(core_reset_mutex);
+    claim = core_reset_claim;
+    pid = core_reset_helper_pid;
+    start = core_reset_helper_start;
+    core_reset_helper_pid = 0;
+  }
+  if (pid <= 0 || start == 0) {
+    return;
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (process_start(pid) != start || read_file(claim).find(" ok") != std::string::npos) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
 // Runtime initialization
 void neuron_init() {
   if (c10_neuron::is_initialized()) {
@@ -594,6 +680,8 @@ void neuron_init() {
   // Disable NRT's automatic OOM logging/file dumps. We control when to report
   // OOM ourselves (only on final OOM, not on every recoverable retry).
   setenv("NEURON_RT_ENABLE_DEVICE_MEMORY_OOM_LOG", "0", 0);  // 0 = don't overwrite if user set
+
+  wait_core_reset_helper();
 
   // Compile-only: nrt_init failure is non-fatal; compilation uses streams only.
   NRT_STATUS status = nrt_init(NRT_FRAMEWORK_TYPE_PYTORCH,  // Framework type
@@ -726,10 +814,25 @@ NeuronDeviceProperties neuron_getDeviceProperties(int64_t device_id) {
 }
 
 // Cleanup function
+void mark_teardown_unsafe() { g_teardown_unsafe.store(true, std::memory_order_release); }
+
+bool is_teardown_unsafe() { return g_teardown_unsafe.load(std::memory_order_acquire); }
+
+void reset_teardown_unsafe_for_testing() {
+  g_teardown_unsafe.store(false, std::memory_order_release);
+}
+
 void neuron_close() { nrt_close(); }
 
 // Static cleanup function for atexit
-static void neuron_cleanup_atexit() { neuron_close(); }
+static void neuron_cleanup_atexit() {
+  if (is_teardown_unsafe()) {
+    TORCH_NEURONX_ERROR(
+        "A runtime call can still be running on the device. Skip Neuron runtime close.");
+    return;
+  }
+  neuron_close();
+}
 
 }  // namespace torch_neuronx
 
@@ -791,6 +894,12 @@ struct ContiguousAutogradFn : public torch::autograd::Function<ContiguousAutogra
                         " requires_grad=", self.requires_grad(), " device=", self.device().str());
     auto memory_format = static_cast<c10::MemoryFormat>(memory_format_int);
     auto dispatch_key_set = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+    // Keep the Python keys when a TorchDispatchMode is active, so that the mode sees
+    // this op once and not the internal ops of the contiguous path.
+    if (c10::impl::TorchDispatchModeTLS::any_modes_set() &&
+        !c10::impl::tls_is_dispatch_key_excluded(c10::DispatchKey::Python)) {
+      dispatch_key_set = dispatch_key_set | c10::python_ks;
+    }
     auto result = at::_ops::contiguous::redispatch(dispatch_key_set, self, memory_format);
     TORCH_NEURONX_DEBUG("[ContiguousAutogradFn::forward] EXIT", " result_shape=", result.sizes(),
                         " result_strides=", result.strides(),
@@ -1056,6 +1165,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "registration; Python-side registrations gate on this to match the C++ "
         "yield. See Coexistence.h.");
   m.def("_neuron_init", &torch_neuronx::neuron_init, "Initialize Neuron runtime");
+  m.def("_set_core_reset_wait", &torch_neuronx::set_core_reset_wait,
+        "Make the next nrt_init wait for this core reset helper", py::arg("claim"),
+        py::arg("helper_pid"), py::arg("helper_start"));
   m.def("_neuron_getDeviceCount", &torch_neuronx::neuron_getDeviceCount,
         "Get the number of Neuron devices");
   m.def("_neuron_getCurrentDevice", &torch_neuronx::neuron_getCurrentDevice,
@@ -1123,8 +1235,34 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   m.def(
       "_neuron_synchronize",
-      [](c10::DeviceIndex device_index) { at::neuron::synchronize(device_index); },
-      "Synchronize all streams on device", py::arg("device_index") = -1);
+      [](c10::DeviceIndex device_index, bool wait_off_stream) {
+        at::neuron::synchronize(device_index);
+        // The user-facing syncs and NeuronGuardImpl::synchronizeDevice wait for P2P Works.
+        // An internal caller passes wait_off_stream=False, see synchronize_off_stream.
+        if (wait_off_stream) {
+          py::gil_scoped_release no_gil;
+          at::neuron::synchronize_off_stream(device_index);
+        }
+        if (auto* dump = at::neuron::OpTimelineDump::Get()) dump->RequestFlush();
+      },
+      "Synchronize all streams and RDMA P2P Works on device", py::arg("device_index") = -1,
+      py::arg("wait_off_stream") = true);
+
+  m.def(
+      "_init_op_timeline",
+      [](const std::string& version) { at::neuron::OpTimelineDump::Initialize(version); },
+      "Start the op timeline dump and the compile stats when TORCH_NEURONX_OP_TIMELINE is 1",
+      py::arg("version"));
+
+  m.def(
+      "_compile_stats_json",
+      []() -> std::string {
+        auto* stats = at::neuron::CompileStats::Get();
+        if (stats == nullptr) return "";
+        py::gil_scoped_release release;
+        return stats->ToJson();
+      },
+      "Return the compile stats as JSON text, or an empty string when the stats are off");
 
   // Bind the lazy per-op error context handed to Python error handlers. Its
   // accessors materialize tensors to CPU only when asked; shapes/scalars come
@@ -1222,6 +1360,69 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // Test-only: re-parse TORCH_NEURONX_INT64_MODE into the C++ mode storage.
   m.def("_reset_int64_mode_from_env", &torch_neuronx::dispatch::ResetInt64ModeFromEnv,
         "TEST ONLY: re-read TORCH_NEURONX_INT64_MODE into the C++ mode storage.");
+
+  m.def(
+      "_dynamic_nki_allow_list",
+      []() {
+        std::vector<std::string> names;
+        for (std::string_view name : torch_neuronx::dispatch::kDynNkiAllowList) {
+          names.emplace_back(name);
+        }
+        return names;
+      },
+      "Ops that may get a dynamic NKI kernel while TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST is on.");
+
+  m.def(
+      "_dynamic_nki_shape_gates",
+      []() {
+        namespace d = torch_neuronx::dispatch;
+        auto names = [](const auto& list) {
+          std::vector<std::string> out;
+          for (std::string_view name : list) {
+            out.emplace_back(name);
+          }
+          return out;
+        };
+        const auto& g = d::g_dyn_nki_shape_gates;
+        py::dict thresholds;
+        thresholds["POW2_SPLIT_MIN"] = g.pow2_split_min;
+        thresholds["CLIFF_MIN_BYTES"] = g.cliff_min_bytes;
+        thresholds["CLIFF_ALIGN_BYTES"] = g.cliff_align_bytes;
+        thresholds["LANE_MIN_NUMEL"] = g.lane_min_numel;
+        thresholds["LANE_CLAMP_MIN_NUMEL"] = g.lane_clamp_min_numel;
+        thresholds["LANE_MAX_NUMEL"] = g.lane_max_numel;
+        py::dict gates;
+        gates["row_split_ops"] = py::cast(names(d::kDynNkiRowSplitOps));
+        gates["lane_ops"] = py::cast(names(d::kDynNkiLaneOps));
+        gates["thresholds"] = thresholds;
+        return gates;
+      },
+      "Op names and shape thresholds of the row split and lane dynamic NKI adapters.");
+
+  m.def(
+      "_set_dynamic_nki_shape_gate",
+      [](const std::string& name, int64_t value) {
+        auto& g = torch_neuronx::dispatch::g_dyn_nki_shape_gates;
+        int64_t* field = name == "POW2_SPLIT_MIN"         ? &g.pow2_split_min
+                         : name == "CLIFF_MIN_BYTES"      ? &g.cliff_min_bytes
+                         : name == "CLIFF_ALIGN_BYTES"    ? &g.cliff_align_bytes
+                         : name == "LANE_MIN_NUMEL"       ? &g.lane_min_numel
+                         : name == "LANE_CLAMP_MIN_NUMEL" ? &g.lane_clamp_min_numel
+                         : name == "LANE_MAX_NUMEL"       ? &g.lane_max_numel
+                                                          : nullptr;
+        TORCH_CHECK(field != nullptr, "unknown dynamic NKI shape gate: ", name);
+        *field = value;
+      },
+      "TEST ONLY: set one threshold of the C++ shape pre-check.");
+
+  m.def(
+      "_set_dynamic_nki_unrestricted",
+      [](bool on) {
+        bool prev = torch_neuronx::dispatch::g_dyn_nki_unrestricted;
+        torch_neuronx::dispatch::g_dyn_nki_unrestricted = on;
+        return prev;
+      },
+      "Let every op on this thread reach the dynamic NKI dispatch. Returns the previous value.");
 
   // CPU fallback helper for the python-dispatch path.
   // Mirrors what neuron_cpu_fallback / NeuronDispatcher do for the C++ path,
@@ -1357,6 +1558,67 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       },
       "Get mapping of concatenated op names to their original constituent op names");
 
+  m.attr("_CONCAT_RECORD_LIMIT") = torch_neuronx::kConcatRecordLimit;
+  m.attr("_CONCAT_SAMPLE_LIMIT") = torch_neuronx::kConcatSampleLimit;
+  m.attr("_CONCAT_PROFILE_TYPE_LIMIT") = torch_neuronx::kConcatProfileTypeLimit;
+
+  m.def(
+      "_set_concatenation_metrics_enabled",
+      [](bool enabled, size_t max_records) {
+        torch_neuronx::ConcatenationMetrics::getInstance().configure(enabled, max_records);
+      },
+      py::arg("enabled"), py::arg("max_records") = torch_neuronx::kConcatRecordLimit);
+
+  m.def("_get_concatenation_metrics", [] {
+    auto& metrics = torch_neuronx::ConcatenationMetrics::getInstance();
+    py::dict result;
+    result["enabled"] = metrics.is_enabled();
+    result["counters"] = py::cast(metrics.counters());
+    result["completed_group_size_histogram"] = py::cast(metrics.completed_group_sizes());
+    result["dropped_definitions"] =
+        torch_neuronx::ConcatenatedOpTracker::getInstance().dropped_records();
+    return result;
+  });
+
+  m.def("_clear_concatenation_counters",
+        [] { torch_neuronx::ConcatenationMetrics::getInstance().clear(); });
+  m.def("_clear_concatenation_diagnostics", [] {
+    torch_neuronx::ConcatenationGroupTracker::getInstance().clear();
+    torch_neuronx::ConcatenatedOpTracker::getInstance().clear();
+    torch_neuronx::ConcatenationProfiler::getInstance().clear();
+  });
+
+  m.def(
+      "_get_concatenation_group_metrics",
+      []() {
+        auto snapshot = torch_neuronx::ConcatenationGroupTracker::getInstance().snapshot();
+        py::list groups;
+        for (const auto& group : snapshot.groups) {
+          py::dict row;
+          row["group_id"] = group.group_id;
+          row["original_op_count"] = group.original_op_count;
+          row["device_id"] = group.device_id;
+          row["stream_id"] = group.stream_id;
+          row["state"] = torch_neuronx::ConcatGroupEventName(group.state);
+          row["device_submitted"] = group.device_submitted;
+          groups.append(row);
+        }
+        py::list fallbacks;
+        for (const auto& fallback : snapshot.fallbacks) {
+          py::dict row;
+          row["fallback_id"] = fallback.fallback_id;
+          row["reason"] = torch_neuronx::ConcatFallbackReasonName(fallback.reason);
+          row["original_op_count"] = fallback.original_op_count;
+          fallbacks.append(row);
+        }
+        py::dict result;
+        result["groups"] = groups;
+        result["fallbacks"] = fallbacks;
+        result["dropped_records"] = snapshot.dropped_records;
+        return result;
+      },
+      "Get group and buffer fallback records. Synchronize first for completed results.");
+
   m.def(
       "_get_concatenated_op_execution_counts",
       []() {
@@ -1367,8 +1629,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }
         return result;
       },
-      "Get per-op execution counts for concatenated ops (count=1 means uncached first execution, "
-      "count>1 means subsequent executions were cache hits)");
+      "Get legacy group-formation counts by operation name. These are not execution or cache "
+      "counts.");
 
   m.def(
       "_get_concatenation_profiles",
@@ -1380,6 +1642,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           profile_dict["merge_times_ns"] = py::cast(profile.merge_times_ns);
           profile_dict["group_sizes"] = py::cast(profile.group_sizes);
           profile_dict["invocation_count"] = py::cast(profile.invocation_count);
+          profile_dict["dropped_samples"] =
+              profile.invocation_count - profile.merge_times_ns.size();
           result[py::cast(op_name)] = profile_dict;
         }
         return result;
@@ -1388,11 +1652,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   m.def(
       "_set_concatenation_profiling_enabled",
-      [](bool enabled) {
-        torch_neuronx::ConcatenationProfiler::getInstance().set_enabled(enabled);
+      [](bool enabled, size_t max_samples, size_t max_types) {
+        torch_neuronx::ConcatenationProfiler::getInstance().set_enabled(enabled, max_samples,
+                                                                        max_types);
       },
-      "Enable/disable detailed per-type concatenation profiling (debug feature, default: off)",
-      py::arg("enabled"));
+      "Set bounded concat timing collection. Synchronize before a change.", py::arg("enabled"),
+      py::arg("max_samples") = torch_neuronx::kConcatSampleLimit,
+      py::arg("max_types") = torch_neuronx::kConcatProfileTypeLimit);
+
+  m.def("_get_concatenation_profiling_status",
+        [] { return torch_neuronx::ConcatenationProfiler::getInstance().status(); });
 
   m.def(
       "_is_concatenation_profiling_enabled",
@@ -1409,14 +1678,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // (op_name, shapes, dtypes, strides, static_args) and holds none of those values, so a
   // replay returns the wrong shape. skip_cache makes the dispatcher call lower_func on
   // every invocation. Python derives it from preprocessing=Preprocessing.VALUE_DEPENDENT.
+  // cache_if_set_argnames: with skip_cache, a call is cached when each named static arg is
+  // set. The value then comes from the call, so the cache key holds it.
   m.def(
       "_register_neuron_op",
       [](const std::string& op_name, py::object python_wrapper, py::object lower_func,
          std::vector<int64_t> static_argnums, std::vector<std::string> static_argnames,
-         bool skip_cache, py::object lowering_result_transform) {
+         bool skip_cache, py::object lowering_result_transform,
+         std::vector<std::string> cache_if_set_argnames, py::object broadcast_fn,
+         py::object cpu_fallback_if, py::object validate_inputs) {
         torch_neuronx::dispatch::NeuronDispatcher::Instance().RegisterOp(
             op_name, std::move(python_wrapper), std::move(lower_func), std::move(static_argnums),
-            std::move(static_argnames), skip_cache, std::move(lowering_result_transform));
+            std::move(static_argnames), skip_cache, std::move(lowering_result_transform),
+            std::move(cache_if_set_argnames), std::move(broadcast_fn), std::move(cpu_fallback_if),
+            std::move(validate_inputs));
       },
       "Register an op with the C++ NeuronDispatcher.\n"
       "  python_wrapper: Full Python execution fallback (Phase 1)\n"
@@ -1424,11 +1699,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "  lowering_result_transform: Optional output metadata callback\n"
       "  static_argnums: Positional arg indices that are compile-time constants\n"
       "  static_argnames: Kwarg names that are compile-time constants\n"
-      "  skip_cache: If true, always call lower_func (never cache the lowering result)",
+      "  skip_cache: If true, always call lower_func (never cache the lowering result)\n"
+      "  cache_if_set_argnames: With skip_cache, cache a call when all these static args are set\n"
+      "  broadcast_fn: Optional callback for a broadcast tensor argument; None continues\n"
+      "  cpu_fallback_if: Optional predicate over the logical args; True runs the op on CPU\n"
+      "  validate_inputs: Optional validate_static_inputs; runs before a dispatch record is used",
       py::arg("op_name"), py::arg("python_wrapper"), py::arg("lower_func") = py::none(),
       py::arg("static_argnums") = std::vector<int64_t>{},
       py::arg("static_argnames") = std::vector<std::string>{}, py::arg("skip_cache") = false,
-      py::arg("lowering_result_transform") = py::none());
+      py::arg("lowering_result_transform") = py::none(),
+      py::arg("cache_if_set_argnames") = std::vector<std::string>{},
+      py::arg("broadcast_fn") = py::none(), py::arg("cpu_fallback_if") = py::none(),
+      py::arg("validate_inputs") = py::none());
 
   m.def(
       "_get_neuron_dispatcher_ops",
@@ -1745,6 +2027,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         result["num_alloc_deferred"] = stats.num_alloc_deferred;
         result["num_alloc_drain_retry_ok"] = stats.num_alloc_drain_retry_ok;
         result["num_alloc_drain_retry_fail"] = stats.num_alloc_drain_retry_fail;
+        result["num_alloc_deferred_predicted"] = stats.num_alloc_deferred_predicted;
         result["num_scalar_cache_hits"] = stats.num_scalar_cache_hits;
         result["num_scalar_cache_misses"] = stats.num_scalar_cache_misses;
         result["scalar_cache_size"] = stats.scalar_cache_size;
@@ -1805,6 +2088,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         result["num_alloc_deferred"] = peak.stats.num_alloc_deferred;
         result["num_alloc_drain_retry_ok"] = peak.stats.num_alloc_drain_retry_ok;
         result["num_alloc_drain_retry_fail"] = peak.stats.num_alloc_drain_retry_fail;
+        result["num_alloc_deferred_predicted"] = peak.stats.num_alloc_deferred_predicted;
         return result;
       },
       "Get peak memory stats snapshot for a device", py::arg("device_index"));
@@ -1993,10 +2277,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
       "compile_graph",
       [](const std::string& base_cache_key, py::bytes mlir_bytes, bool has_collectives,
-         bool use_tensorizer, bool wlo) -> std::string {
+         bool use_tensorizer, bool wlo, const std::string& extra_args,
+         const std::string& compiler_args) -> std::string {
         if (wlo && use_tensorizer) {
           throw std::runtime_error(
               "compile_graph: wlo=True is not supported with use_tensorizer=True");
+        }
+        if (use_tensorizer && !compiler_args.empty()) {
+          throw std::runtime_error(
+              "compile_graph: the tensorizer path ignores compiler_args. Remove compiler_args or "
+              "use_tensorizer=True.");
         }
         std::string_view mlir_str = mlir_bytes.cast<std::string_view>();
         std::vector<uint8_t> mlir_vec(mlir_str.begin(), mlir_str.end());
@@ -2005,7 +2295,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                         : (use_tensorizer ? at::neuron::CompileMode::kTensorizer
                                           : at::neuron::CompileMode::kStandard);
         auto compile_kernel = std::make_unique<at::neuron::CompileOnlyKernelExecution>(
-            base_cache_key, mlir_vec, has_collectives, mode);
+            base_cache_key, mlir_vec, has_collectives, mode, extra_args, compiler_args);
         std::string cache_key = compile_kernel->GetCompileKey();
 
         auto context =
@@ -2017,9 +2307,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return cache_key;
       },
       "Compile MLIR to NEFF and store in cache, return final cache key (wlo=True emits a "
-      "wrapped_neff.hlo sidecar recoverable via get_wrapped_neff_hlo)",
+      "wrapped_neff.hlo sidecar recoverable via get_wrapped_neff_hlo). extra_args adds "
+      "compiler flags to this compile only. compiler_args adds the neuronx-cc flags of this graph; "
+      "they come after NEURON_CC_FLAGS, and neuronx-cc keeps the last value of a repeated flag. "
+      "Known limit: an explicit NEURON_COMPILER_OPT_LEVEL=-O1 plus a graph -O2 or -O3 keeps "
+      "modular compilation on, as NEURON_CC_FLAGS does today. base_cache_key must identify them.",
       py::arg("base_cache_key"), py::arg("mlir_bytes"), py::arg("has_collectives"),
-      py::arg("use_tensorizer") = false, py::arg("wlo") = false);
+      py::arg("use_tensorizer") = false, py::arg("wlo") = false, py::arg("extra_args") = "",
+      py::arg("compiler_args") = "");
 
   m.def(
       "get_wrapped_neff_hlo",
@@ -2069,6 +2364,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("base_cache_key"), py::arg("mlir_bytes"), py::arg("has_collectives"),
       py::arg("additional_args"), py::arg("optimization_level"));
 
+  m.def(
+      "_graph_inputs_to_prepare",
+      [](const py::list& inputs) {
+        py::list indices;
+        const Py_ssize_t count = PyList_GET_SIZE(inputs.ptr());
+        for (Py_ssize_t i = 0; i < count; ++i) {
+          PyObject* obj = PyList_GET_ITEM(inputs.ptr(), i);
+          // A Tensor or a Parameter only: a subclass can change what its device or dtype means.
+          if (!THPVariable_CheckExact(obj) ||
+              torch_neuronx::NeedsGraphInputPreparation(THPVariable_Unpack(obj))) {
+            indices.append(i);
+          }
+        }
+        return indices;
+      },
+      "Return the indices of the compiled-graph inputs that Executor._prepare_inputs must prepare.",
+      py::arg("inputs"));
+
   // torch.compile: execute compiled graph using cache key
   m.def(
       "execute_compiled_graph",
@@ -2086,8 +2399,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         int target_device_id = c10_neuron::GetTargetDeviceId(inputs, outputs);
 
         // Extract tensor data with contiguity validation
-        auto [input_refs, input_contexts] = torch_neuronx::PrepareKernelTensors(inputs);
-        auto [output_refs, output_contexts] = torch_neuronx::PrepareKernelTensors(outputs);
+        auto [input_refs, input_contexts] = torch_neuronx::PrepareGraphTensors(inputs);
+        auto [output_refs, output_contexts] = torch_neuronx::PrepareGraphTensors(outputs);
 
         auto kernel = std::make_unique<at::neuron::NeffDirectKernelExecution>(
             graph_name, cache_key, std::move(input_refs), std::move(output_refs), input_contexts,
@@ -2165,10 +2478,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
         // Bind the base key so a later execute_compiled_graph() finds this NEFF. Only a
         // caller that stages a NEFF without a compile step in this process needs it.
+        // The NEFF also goes in the in-memory cache, for more efficient access in this process.
         if (!base_key.empty()) {
-          at::neuron::NeuronResourceManager::Instance()
-              .GetCompilationCache()
-              .RegisterPersistentKeyHint(base_key, persistent_key);
+          at::neuron::NeuronResourceManager::Instance().GetCompilationCache().StageNeff(
+              base_key, persistent_key, std::move(neff_vec));
         }
         return true;
       },
@@ -2200,9 +2513,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
       "_put_hlo_cache",
       [](const std::string& key, py::bytes data) -> bool {
-        const char* cache_dir_env = std::getenv("TORCH_NEURONX_HLO_CACHE_DIR");
-        std::filesystem::path cache_dir = cache_dir_env ? cache_dir_env : "/tmp/hlo_cache";
-        at::neuron::PersistentCacheBackend cache(cache_dir, ".bin");
+        auto cache = at::neuron::cache_utils::HloCacheStore();
 
         // The HLO cache has no NEFF, so it must not use the content-addressed NEFF key.
         const std::string pk = at::neuron::cache_utils::HashHloCacheKey(key);
@@ -2221,9 +2532,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
       "_get_hlo_cache",
       [](const std::string& key) -> py::object {
-        const char* cache_dir_env = std::getenv("TORCH_NEURONX_HLO_CACHE_DIR");
-        std::filesystem::path cache_dir = cache_dir_env ? cache_dir_env : "/tmp/hlo_cache";
-        at::neuron::PersistentCacheBackend cache(cache_dir, ".bin");
+        auto cache = at::neuron::cache_utils::HloCacheStore();
 
         const std::string pk = at::neuron::cache_utils::HashHloCacheKey(key);
 
@@ -2240,9 +2549,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
       "_exists_hlo_cache",
       [](const std::string& key) -> bool {
-        const char* cache_dir_env = std::getenv("TORCH_NEURONX_HLO_CACHE_DIR");
-        std::filesystem::path cache_dir = cache_dir_env ? cache_dir_env : "/tmp/hlo_cache";
-        at::neuron::PersistentCacheBackend cache(cache_dir, ".bin");
+        auto cache = at::neuron::cache_utils::HloCacheStore();
 
         return cache.Exists(at::neuron::cache_utils::HashHloCacheKey(key));
       },
@@ -2255,6 +2562,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return at::neuron::cache_utils::HashHloCacheKey(key);
       },
       "Return the HLO cache storage name for a frontend key", py::arg("key"));
+
+  m.def("_environ_comparison_count", &at::neuron::utils::EnvironComparisonCountForTesting,
+        "Return the number of times that the calling thread compared environ with its copy");
+  m.def("_lowering_environment_hash", &torch_neuronx::dispatch::LoweringEnvironmentHash,
+        "Return the hash of the environment variables that change a lowering");
+  m.def("_lowering_environment_variables", &torch_neuronx::dispatch::LoweringEnvironmentVariables,
+        "Return the names of the environment variables that change a lowering");
 
   // torch.compile MegaCache: get NEFF info from in-memory compilation cache
   m.def(
@@ -2277,11 +2591,46 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "found, raises the stored compiler error if the compilation failed",
       py::arg("cache_key"));
 
+  m.def(
+      "_precompiled_set_root",
+      [](const std::string& root) { at::neuron::precompiled::Library::SetRoot(root); },
+      "Set the root directory of the pre-compiled packs. An empty root turns the library off. "
+      "Call before the first compile.",
+      py::arg("root"));
+
+  m.def(
+      "_precompiled_status", []() { return at::neuron::precompiled::Library::Instance().Status(); },
+      "Return \"ok\", \"off\", or the reason why the pre-compiled library is empty.");
+
+  m.def(
+      "_precompiled_fingerprint",
+      []() {
+        py::dict d;
+        d["format"] = at::neuron::precompiled::Library::kFormat;
+        d["target"] = at::neuron::utils::GetPlatformTarget();
+        d["lnc"] = at::neuron::utils::GetLogicalNeuronCores();
+        d["neuronx_cc"] = at::neuron::utils::GetCompilerVersion();
+        return d;
+      },
+      "Return the pack header fields that the pre-compiled library of this process checks.");
+
+  m.def(
+      "_precompiled_hash",
+      [](py::bytes data) {
+        std::string_view view = data.cast<std::string_view>();
+        return at::neuron::cache_utils::ComputeXXH3Hash128(
+            std::vector<uint8_t>(view.begin(), view.end()));
+      },
+      "Return the XXH3-128 hex digest that a pre-compiled index stores for a file.",
+      py::arg("data"));
+
   // Register cleanup function that runs during module destruction
   // This happens before Python's atexit handlers and before C++ destructors
   static auto module_cleanup_func = +[]() {
     // Drain any in-flight device ops submitted
     at::neuron::drain_visible_device_streams("module_cleanup:pre");
+    // The host worker is still alive, so the P2P batches can finalize.
+    torch_neuronx::distributed::DrainP2PWorks("module_cleanup:pre");
     try {
       torch_neuronx::dispatch::NeuronDispatcher::Instance().Cleanup();
       torch_neuronx::distributed::NeuronBackend::Cleanup();

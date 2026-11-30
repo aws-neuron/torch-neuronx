@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "torch_neuronx/csrc/core/cache/PersistentCacheBackend.h"
+
 namespace at::neuron {
 namespace cache_utils {
 
@@ -33,6 +35,11 @@ std::string HashCacheKeyString(const std::string& key);
 // (flex-attention bakes `grid: [lnc]` into the graph) and the eager frontend key carries
 // no platform target and no LNC count.
 std::string HashHloCacheKey(const std::string& key);
+
+// Returns the persistent HLO cache store in TORCH_NEURONX_HLO_CACHE_DIR (default
+// /tmp/hlo_cache). Name each entry with HashHloCacheKey(). The extension selects one
+// kind of entry: ".bin" for the HLO and manifest blobs of python_ops/compilation/hlo_cache.py.
+PersistentCacheBackend HloCacheStore(const std::string& extension = ".bin");
 
 // Returns the full compilation working directory path for a given kernel ID.
 //

@@ -65,12 +65,14 @@ link_directories(${TORCH_LIBRARY_DIRS})
 set(COMPILATION_SOURCES
     torch_neuronx/csrc/core/compilation/CacheEntry.cpp
     torch_neuronx/csrc/core/compilation/CompilationCache.cpp
+    torch_neuronx/csrc/core/compilation/service/NccWorker.cpp
     torch_neuronx/csrc/core/compilation/NeuronCompiler.cpp
 )
 
 set(COMPILATION_HEADERS
     torch_neuronx/csrc/core/compilation/CacheEntry.h
     torch_neuronx/csrc/core/compilation/CompilationCache.h
+    torch_neuronx/csrc/core/compilation/service/NccWorker.h
     torch_neuronx/csrc/core/compilation/NeuronCompiler.h
 )
 
@@ -92,10 +94,13 @@ set(CORE_SOURCES
     torch_neuronx/csrc/core/KernelExecution.cpp
     torch_neuronx/csrc/core/NeuronDevice.cpp
     torch_neuronx/csrc/core/OperationExecutionEngine.cpp
+    torch_neuronx/csrc/core/OperationExecutionEngineSequencePublisher.cpp
+    torch_neuronx/csrc/core/OperationExecutionEngineStallDetector.cpp
     torch_neuronx/csrc/core/utils/CPUFallbackExecutor.cpp
     torch_neuronx/csrc/core/utils/ErrorHandler.cpp
     torch_neuronx/csrc/core/utils/ErrorRecovery.cpp
     torch_neuronx/csrc/core/utils/NeuronResourceManager.cpp
+    torch_neuronx/csrc/core/utils/Environment.cpp
     torch_neuronx/csrc/core/utils/PlatformUtils.cpp
     ${COMPILATION_SOURCES}
     ${RUNTIME_SOURCES}
@@ -111,6 +116,7 @@ set(CORE_HEADERS
     torch_neuronx/csrc/core/utils/ErrorHandler.h
     torch_neuronx/csrc/core/utils/ErrorRecovery.h
     torch_neuronx/csrc/core/utils/NeuronResourceManager.h
+    torch_neuronx/csrc/core/utils/Environment.h
     torch_neuronx/csrc/core/utils/PlatformUtils.h
     ${COMPILATION_HEADERS}
     ${RUNTIME_HEADERS}

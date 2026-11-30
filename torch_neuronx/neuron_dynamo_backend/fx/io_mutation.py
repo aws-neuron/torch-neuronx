@@ -294,8 +294,10 @@ def get_alias_output_buffer_map(
     Note:
         Both mutation and passthrough aliases are translated through subsequent
         passes. Eliminated aliases are dropped, and the first duplicate mapping wins.
+        XLA lets an input alias one output only. Thus a passthrough alias gets an
+        input only when no mutation alias or previous alias uses that input.
     """
-    alias_output_to_input_map: dict[int, int] = {}
+    alias_pairs: list[tuple[str, bool, int, int]] = []
     for i, pm in enumerate(pass_mutations):
         for m in pm.output_mutations:
             if m.kind != MutationKind.ALIAS:
@@ -313,16 +315,28 @@ def get_alias_output_buffer_map(
                 source=m,
             )
             for out_idx, in_idx in zip(neff_out, neff_in, strict=True):
-                if out_idx is None or in_idx is None:
-                    continue
-                if out_idx in alias_output_to_input_map:
-                    logger.debug(
-                        f"Skipping duplicate alias for output[{out_idx}]: "
-                        f"already mapped to input[{alias_output_to_input_map[out_idx]}], "
-                        f"ignoring mapping to input[{in_idx}] from {pm.pass_name}"
-                    )
-                    continue
-                alias_output_to_input_map[out_idx] = in_idx
+                if out_idx is not None and in_idx is not None:
+                    alias_pairs.append((pm.pass_name, bool(m.is_mutation), out_idx, in_idx))
+
+    mutated_inputs = {in_idx for _, is_mutation, _, in_idx in alias_pairs if is_mutation}
+    alias_output_to_input_map: dict[int, int] = {}
+    aliased_inputs: set[int] = set()
+    for pass_name, is_mutation, out_idx, in_idx in alias_pairs:
+        if out_idx in alias_output_to_input_map:
+            logger.debug(
+                f"Skipping duplicate alias for output[{out_idx}]: "
+                f"already mapped to input[{alias_output_to_input_map[out_idx]}], "
+                f"ignoring mapping to input[{in_idx}] from {pass_name}"
+            )
+            continue
+        if not is_mutation and (in_idx in mutated_inputs or in_idx in aliased_inputs):
+            logger.debug(
+                f"input[{in_idx}] has a different alias. The map does not use the "
+                f"passthrough alias for output[{out_idx}] from {pass_name}."
+            )
+            continue
+        alias_output_to_input_map[out_idx] = in_idx
+        aliased_inputs.add(in_idx)
     logger.debug(f"Generated alias output->input buffers: {alias_output_to_input_map}")
     return alias_output_to_input_map
 

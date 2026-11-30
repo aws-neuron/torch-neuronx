@@ -97,6 +97,39 @@ at::Tensor CoalesceAdjacentViews(const c10::List<at::Tensor>& tensors) {
   return first.as_strided({total}, {1}, first.storage_offset());
 }
 
+bool CoalesceSmallRowView(const at::Tensor& t, std::vector<int64_t>& sizes,
+                          std::vector<int64_t>& strides) {
+  constexpr int64_t kMinRowBytes = 65;
+  constexpr int64_t kMaxRowBytes = 128;
+  sizes.clear();
+  strides.clear();
+  const auto dtype = t.scalar_type();
+  if (t.dim() < 3 ||
+      (dtype != at::kFloat && dtype != at::kBFloat16 && dtype != at::kHalf && dtype != at::kInt)) {
+    return false;
+  }
+  const int64_t last = t.dim() - 1;
+  const int64_t row_bytes = t.size(last) * t.element_size();
+  if (t.stride(last) != 1 || row_bytes < kMinRowBytes || row_bytes > kMaxRowBytes) {
+    return false;
+  }
+  for (int64_t d = 0; d < last; ++d) {
+    if (t.size(d) == 1) {
+      continue;
+    }
+    if (!sizes.empty() && strides.back() == t.stride(d) * t.size(d)) {
+      sizes.back() *= t.size(d);
+      strides.back() = t.stride(d);
+    } else {
+      sizes.push_back(t.size(d));
+      strides.push_back(t.stride(d));
+    }
+  }
+  sizes.push_back(t.size(last));
+  strides.push_back(1);
+  return static_cast<int64_t>(sizes.size()) < t.dim();
+}
+
 bool IsIndexOp(const std::string& op_name) {
   // Index-family ops where PyTorch's Meta dispatch does NOT validate
   // shapes/bounds.  CPU dispatch errors on these when shapes are invalid,
@@ -111,6 +144,16 @@ bool IsIndexOp(const std::string& op_name) {
   };
   auto base = ExtractBaseOpName(op_name);
   return kIndexOps.count(base) > 0;
+}
+
+bool IsEmptySentinelOp(const std::string& op_name) {
+  static const std::unordered_set<std::string> kEmptySentinelOps = {
+      "_embedding_bag",
+      "_embedding_bag_forward_only",
+      "_embedding_bag_backward",
+      "_embedding_bag_per_sample_weights_backward",
+  };
+  return kEmptySentinelOps.count(ExtractBaseOpName(op_name)) > 0;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -149,6 +192,42 @@ bool HasComplexNonOutputInput(const std::vector<c10::IValue>& args,
   return HasComplexInput(inputs_only);
 }
 
+std::optional<c10::Device> FindInputOnOtherDevice(const std::vector<c10::IValue>& args,
+                                                  const c10::FunctionSchema& schema,
+                                                  c10::Device device) {
+  const auto& schema_args = schema.arguments();
+  for (size_t i = 0; i < args.size() && i < schema_args.size(); ++i) {
+    const auto& alias_info = schema_args[i].alias_info();
+    if (alias_info && alias_info->isWrite()) continue;
+    if (!args[i].isTensor()) continue;
+    const auto& t = args[i].toTensor();
+    if (!t.defined() || t.device() == device) continue;
+    if (t.dim() == 0 && t.device().is_cpu()) continue;  // a scalar operand
+    return t.device();
+  }
+  return std::nullopt;
+}
+
+bool HasWrittenArgument(const c10::FunctionSchema& schema) {
+  for (const auto& arg : schema.arguments()) {
+    if (arg.alias_info() && arg.alias_info()->isWrite()) return true;
+  }
+  return false;
+}
+
+bool HasTensorListArgument(const c10::FunctionSchema& schema) {
+  for (const auto& arg : schema.arguments()) {
+    const auto* list = arg.type()->castRaw<c10::ListType>();
+    if (!list) continue;
+    auto element = list->getElementType();
+    if (const auto* optional = element->castRaw<c10::OptionalType>()) {
+      element = optional->getElementType();
+    }
+    if (element->kind() == c10::TypeKind::TensorType) return true;
+  }
+  return false;
+}
+
 static const std::unordered_set<std::string>& NativeComplexOpsAllowlist() {
   static const std::unordered_set<std::string> kOps = {
       "mul.Tensor",  "mul.Scalar", "mul.out", "mul.Scalar_out",
@@ -183,6 +262,9 @@ bool IsSupportedDtype(c10::ScalarType dt) {
 
 static c10::ScalarType CastTarget(c10::ScalarType dt) {
   if (dt == c10::ScalarType::Double) return c10::ScalarType::Float;
+  // An int target truncates a float8 value to an integer (0.5 became 0). Every float8
+  // value is exact in float32, so the cast back to float8 loses nothing.
+  if (c10::isFloat8Type(dt)) return c10::ScalarType::Float;
   // A complex dtype must stay complex. An int target keeps only the truncated
   // real part, so a complex64 tensor times 1j gave 0 instead of a rotation.
   if (dt == c10::ScalarType::ComplexDouble || dt == c10::ScalarType::ComplexHalf)
@@ -208,13 +290,28 @@ void DowncastArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& sch
   // TODO: replace with the proper long-term fix for the cross-stream int64 hazard.
   static const std::unordered_set<std::string> kCpuBounceInt64Ops = {"aten::embedding"};
   const bool cpu_bounce_op = kCpuBounceInt64Ops.count(schema.name()) > 0;
+  // Ops whose lowering takes int8/uint8/int16 natively. _to_copy is the cast
+  // the widening below runs through: keeping its narrow dtypes makes it one
+  // convert kernel on device. Widening it instead would recurse back here.
+  static const std::unordered_set<std::string> kNarrowIntNativeOps = {"aten::_to_copy"};
+  const bool narrow_int_native = kNarrowIntNativeOps.count(schema.name()) > 0;
+  // Ops whose lowering takes fp8 data and e8m0 scale tensors natively, also in tensor lists.
+  // Casting them to fp32 would make the op's fp8 gate reject them.
+  static const std::unordered_set<std::string> kFp8NativeOps = {"aten::_scaled_mm",
+                                                                "aten::_scaled_mm_v2"};
+  const bool op_takes_native_fp8 = kFp8NativeOps.count(schema.name()) > 0;
+  auto keep_native = [&](c10::ScalarType dt) {
+    return (narrow_int_native && IsNarrowInt(dt)) || (op_takes_native_fp8 && c10::isFloat8Type(dt));
+  };
+  bool downcasts_uint64 = false;
   for (size_t i = 0; i < args.size() && i < schema_args.size(); ++i) {
     auto& arg = args[i];
 
     // Downcast any ScalarType kwarg with unsupported dtype
     if (IsScalarTypeArg(schema_args[i]) && arg.isInt()) {
       auto dt = static_cast<c10::ScalarType>(arg.toInt());
-      if (!IsSupportedDtype(dt)) {
+      if (!IsSupportedDtype(dt) && !keep_native(dt)) {
+        if (dt == c10::ScalarType::UInt64) downcasts_uint64 = true;
         auto target = CastTarget(dt);
         args[i] = c10::IValue(static_cast<int64_t>(target));
         TORCH_NEURONX_DISPATCH_DEBUG("[DowncastArgs] ", schema_args[i].name(), " kwarg ", dt, " → ",
@@ -231,7 +328,8 @@ void DowncastArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& sch
         continue;
       }
       auto dt = t.scalar_type();
-      if (!IsSupportedDtype(dt)) {
+      if (!IsSupportedDtype(dt) && !keep_native(dt)) {
+        if (dt == c10::ScalarType::UInt64) downcasts_uint64 = true;
         auto target = CastTarget(dt);
         args[i] = c10::IValue(NeuronSafeCast(t, target));
         TORCH_NEURONX_DISPATCH_DEBUG("[DowncastArgs] arg[", i, "] ", dt, " → ", target);
@@ -243,7 +341,7 @@ void DowncastArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& sch
         at::Tensor t = tl[j];
         if (!t.defined()) continue;
         auto dt = t.scalar_type();
-        if (!IsSupportedDtype(dt)) {
+        if (!IsSupportedDtype(dt) && !keep_native(dt)) {
           tl[j] = NeuronSafeCast(t, CastTarget(dt));
           changed = true;
         }
@@ -259,13 +357,26 @@ void DowncastArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& sch
         auto t = elem.toTensor();
         if (!t.defined()) continue;
         auto dt = t.scalar_type();
-        if (!IsSupportedDtype(dt)) {
+        if (!IsSupportedDtype(dt) && !keep_native(dt)) {
           list.set(j, c10::IValue(NeuronSafeCast(t, CastTarget(dt))));
           changed = true;
         }
       }
       if (changed) args[i] = c10::IValue(list);
     }
+  }
+
+  // uint64 runs as int32, and the result is sign-extended back to uint64. An
+  // integer Scalar outside int32 wraps (full(2**32) gave 0), so raise.
+  if (!downcasts_uint64) return;
+  constexpr int64_t kInt32Min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
+  for (size_t i = 0; i < args.size() && i < schema_args.size(); ++i) {
+    if (schema_args[i].type()->kind() != c10::TypeKind::NumberType || !args[i].isInt()) continue;
+    const int64_t val = args[i].toInt();
+    TORCH_CHECK(val >= kInt32Min && val <= kInt32Max, schema.name(), ": the uint64 value ", val,
+                " does not fit int32. Neuron computes uint64 in int32. Use a value from ",
+                kInt32Min, " to ", kInt32Max, ".");
   }
 }
 
@@ -294,7 +405,15 @@ bool DowncastTensorList(std::vector<at::Tensor>& tensors) {
     const bool needs_downcast = !IsSupportedDtype(dt) || dt == c10::ScalarType::Long;
     if (!needs_downcast) continue;
     auto target = CastTarget(dt);
-    tensors[i] = NeuronSafeCast(t, target);
+    // A narrow int (int8/uint8/int16) is cast through the host here, as before
+    // narrow ints got an on-device cast: a collective's tensors can be read from
+    // another stream (a DDP comm hook's future callback), and the on-device cast
+    // into or out of a collective breaks that ordering (the upstream
+    // test_ddp_comm_hook_quantize_per_tensor_hook). The copy back uses
+    // CastViaHost too (NeuronBackend).
+    // TODO: use the on-device cast once cross-stream consumers order after it.
+    tensors[i] = IsNarrowInt(dt) && t.is_privateuseone() ? CastViaHost(t, target)
+                                                         : NeuronSafeCast(t, target);
     any_changed = true;
     TORCH_NEURONX_DISPATCH_DEBUG("[DowncastTensorList] idx=", i, " ", dt, " → ", target);
   }

@@ -27,7 +27,6 @@
 """
 
 import logging
-import os
 from unittest.mock import patch
 
 import pytest
@@ -47,28 +46,15 @@ from tests.utils.neuron_test_utils import max_all_close
 logger = logging.getLogger(__name__)
 
 
-@pytest.fixture(autouse=True, scope="module")
-def enable_nki_free_var():
-    """Enable NKI free-variable lowering for the suite.
-
-    Masks/scores that capture tensors (e.g. document_mask) only lower correctly
-    when TORCH_NEURONX_ENABLE_NKI_FREE_VAR is set; it is off by default.
-    """
-    prev = os.environ.get("TORCH_NEURONX_ENABLE_NKI_FREE_VAR")
-    os.environ["TORCH_NEURONX_ENABLE_NKI_FREE_VAR"] = "1"
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("TORCH_NEURONX_ENABLE_NKI_FREE_VAR", None)
-        else:
-            os.environ["TORCH_NEURONX_ENABLE_NKI_FREE_VAR"] = prev
-
-
 @pytest.fixture(autouse=True)
 def disable_flex_attention_device_check():
     with patch("torch.nn.attention.flex_attention._validate_device", lambda *args, **kwargs: None):
         yield
+
+
+def causal_or_first_key(b, h, q_idx, kv_idx):
+    # Not exactly causal, so the document route leaves it to the NKI lowering.
+    return (q_idx >= kv_idx) | (kv_idx == 0)
 
 
 def causal(b, h, q_idx, kv_idx):
@@ -198,7 +184,7 @@ def make_svg_temporal_mask(prompt_length, num_frames, token_per_frame, width=2):
 
 
 def make_doc_mask(lengths, device="neuron"):
-    # Captures tensors → exercises mask_mod_other_buffers path.
+    # The mask captures tensors, so FlexAttentionLegalization takes the call.
     offsets = torch.cumsum(torch.tensor([0, *lengths], dtype=torch.int32, device=device), dim=-1)
     counts = offsets[1:] - offsets[:-1]
     document_id = torch.repeat_interleave(
@@ -725,11 +711,28 @@ class TestFlexAttentionE2E:
     @pytest.mark.parametrize(
         "batch,q_heads,kv_heads,q_len,kv_len,qk_dim,v_dim,k_tile_size,mask_mod,scale,bwd_nki",
         [
-            pytest.param(2, 4, 2, 512, 512, 192, 128, 128, causal, None, True, id="qk192-v128-gqa"),
-            pytest.param(2, 2, 2, 512, 512, 128, 192, 128, causal, None, True, id="wide-value"),
+            pytest.param(
+                2,
+                4,
+                2,
+                512,
+                512,
+                192,
+                128,
+                128,
+                causal_or_first_key,
+                None,
+                True,
+                id="qk192-v128-gqa",
+            ),
+            pytest.param(
+                2, 2, 2, 512, 512, 128, 192, 128, causal_or_first_key, None, True, id="wide-value"
+            ),
             pytest.param(1, 2, 2, 512, 512, 256, 256, 128, causal, None, True, id="d256"),
             pytest.param(1, 1, 1, 512, 512, 512, 512, 128, noop_mask, None, True, id="d512"),
-            pytest.param(1, 2, 2, 512, 512, 192, 128, 512, causal, None, True, id="k-tile-512"),
+            pytest.param(
+                1, 2, 2, 512, 512, 192, 128, 512, causal_or_first_key, None, True, id="k-tile-512"
+            ),
             pytest.param(
                 1, 1, 1, 512, 3072, 384, 384, 128, noop_mask, None, True, id="partial-section"
             ),

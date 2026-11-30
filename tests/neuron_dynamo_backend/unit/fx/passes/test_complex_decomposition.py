@@ -56,6 +56,39 @@ def test_complex_abs_decomposes_hypot():
     not complex_decomposition._COMPLEX_DECOMP_AVAILABLE,
     reason="Complex decomposition requires PyTorch 2.13 or later.",
 )
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: torch.ones(2, 2, dtype=torch.complex64),
+        lambda: torch.zeros(2, 2, dtype=torch.complex64),
+        lambda: torch.full((2, 2), 1 - 2j, dtype=torch.complex64),
+        lambda: torch.scalar_tensor(3j, dtype=torch.complex64),
+    ],
+    ids=["ones", "zeros", "full", "scalar_tensor"],
+)
+def test_complex_factory_decomposes(factory):
+    """Split a factory op with a complex dtype into real ops."""
+
+    def fn():
+        a = factory()
+        return torch.view_as_real(a).clone(), a
+
+    gm = make_fx(fn)()
+
+    decomposed = complex_decomposition.eager_decompose_complex(gm, [])
+
+    # Only the complex output boundary keeps a complex value.
+    for node in decomposed.graph.nodes:
+        if node.op == "call_function" and node.target is not torch.ops.aten.complex.default:
+            assert not node.meta["val"].dtype.is_complex, node.format_node()
+    for got, ref in zip(decomposed(), fn(), strict=True):
+        torch.testing.assert_close(got, ref)
+
+
+@pytest.mark.skipif(
+    not complex_decomposition._COMPLEX_DECOMP_AVAILABLE,
+    reason="Complex decomposition requires PyTorch 2.13 or later.",
+)
 @pytest.mark.parametrize("mode_active", [False, True])
 def test_complex_retrace_with_fake_inputs_and_scalar_factory(monkeypatch, mode_active):
     """Keep scalar factories fake during the complex graph retrace."""
@@ -200,3 +233,69 @@ def test_complex_rope_with_flex_attention_forward_backward(monkeypatch, capture_
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
         torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=2e-5)
+
+
+def _decompose_one(fn, *inputs):
+    gm = make_fx(fn)(*inputs)
+    return complex_decomposition.eager_decompose_complex(gm, list(inputs))
+
+
+_COMPLEX_INPUT = torch.tensor([1 + 2j, -0.5 + 0.3j, 3 - 1j, 0.2 - 0.7j], dtype=torch.complex64)
+
+
+@pytest.mark.skipif(
+    not complex_decomposition._COMPLEX_DECOMP_AVAILABLE,
+    reason="Complex decomposition requires PyTorch 2.13 or later.",
+)
+@pytest.mark.parametrize(
+    "fn",
+    [
+        # A ComplexTensor rule in this package.
+        torch.sigmoid,
+        torch.log2,
+        torch.log10,
+        torch.exp2,
+        lambda x: torch.var_mean(x.reshape(2, 2), dim=1, keepdim=True, correction=0),
+        # A decomposition from the table that this package fills.
+        lambda x: torch.nn.functional.silu(x),
+        lambda x: torch.logaddexp(x, x * 0.5),
+        lambda x: torch.ldexp(x, torch.tensor([1, 2, 3, 0])),
+        torch.std,
+        lambda x: torch.trace(x.reshape(2, 2)),
+    ],
+)
+def test_complex_math_op_decomposes(fn):
+    """Retrace each complex math op into real arithmetic that matches the CPU result."""
+    decomposed = _decompose_one(fn, _COMPLEX_INPUT)
+    expected = fn(_COMPLEX_INPUT)
+    actual = decomposed(_COMPLEX_INPUT)
+    for e, a in zip(
+        expected if isinstance(expected, tuple) else (expected,),
+        actual if isinstance(actual, tuple) else (actual,),
+        strict=True,
+    ):
+        torch.testing.assert_close(a, e, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    not complex_decomposition._COMPLEX_DECOMP_AVAILABLE,
+    reason="Complex decomposition requires PyTorch 2.13 or later.",
+)
+def test_complex_decomposition_table_is_filled():
+    """PyTorch builds the fallback table from op names, so it is empty without the patch."""
+    from torch._subclasses.complex_tensor._ops import common as ct_common
+
+    assert torch.ops.aten.trace.default in ct_common.DECOMPOSITIONS
+    assert torch.ops.aten.ldexp.Tensor in ct_common.DECOMPOSITIONS
+
+
+def test_ormqr_decomposition_keeps_complex_op():
+    """The real-only ormqr decomposition must not decompose a complex call."""
+    from torch_neuronx.neuron_dynamo_backend import decompositions
+
+    a = torch.randn(4, 3, dtype=torch.complex64)
+    tau = torch.randn(3, dtype=torch.complex64)
+    other = torch.randn(4, 2, dtype=torch.complex64)
+    assert decompositions.ormqr_decomposition(a, tau, other) is NotImplemented
+    real = decompositions.ormqr_decomposition(a.real, tau.real, other.real)
+    torch.testing.assert_close(real, torch.ormqr(a.real, tau.real, other.real))

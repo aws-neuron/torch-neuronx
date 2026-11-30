@@ -14,9 +14,10 @@ user code touches directly.
 `torch_neuronx/__init__.py` is the anchor. On import, it:
 1. Prepares the bundled torch-mlir path, imports PyTorch, loads build defaults,
    and sets environment defaults.
-2. Imports `_C`, calls `_C._register_device()` and `_C._register_profiler()`,
-   initializes the C++ int64 policy, and wraps `_C` callables with
-   `torch._dynamo.disable`.
+2. Imports `_C`, calls `_C._register_device()`, `_C._register_profiler()` and
+   `_C._init_op_timeline()`, initializes the C++ int64 policy, and wraps `_C`
+   callables with `torch._dynamo.disable`. When `TORCH_NEURONX_OP_TIMELINE=1`,
+   it also wraps `ChromiumEventLogger.log_event_end` to record the Dynamo phases.
 3. Imports distributed, device, profiling, Python-op, memory, metrics, NKI,
    stream, and event APIs.
 4. Checks whether another backend owns `PrivateUse1`. If not, it renames the
@@ -49,13 +50,22 @@ subprocesses - use the `spawn` start method. `_lazy_init()`,
   check, so ordering of the prefix matters.
 - **`NeuronProfiler.export_trace`** writes the Chrome trace into the NRT
   instance output dir so PyTorch + NRT traces land together.
-- **`global_version_hash()`** in `torch_neuronx/utils.py` hashes top-level
-  package Python files; lowering sources under `python_ops`,
-  `neuron_dynamo_backend`, `distributed`, `kernels`, and `csrc`; vendored
-  torch-mlir sources; relevant package versions; and
-  `TORCH_NEURONX_INT64_MODE`. It salts the in-memory cache key and persistent
-  HLO cache key. The content-addressed persistent NEFF key does not use it; the
-  legacy base-key mode does.
+- **`global_version_hash()`** in `torch_neuronx/utils.py` has two parts. The
+  first part is cached for the process. It hashes top-level package Python
+  files; lowering sources under `python_ops`, `neuron_dynamo_backend`,
+  `distributed`, `kernels`, and `csrc`; vendored torch-mlir sources; and
+  relevant package versions. The second part is `lowering_environment_hash()`,
+  which it reads on each call. It hashes the variables in `kLoweringEnvironment`
+  (`csrc/core/dispatch/DispatchCacheRecord.cpp`). For a variable that is read
+  only once, for example `TORCH_NEURONX_ENABLE_PROLOGUE` in C++ or
+  `TORCH_NEURONX_USE_TILED_GROUPED_MM_KERNELS` at Python import, it also hashes
+  the value in use. Another reader can read a newer value from the environment.
+  Add each new variable that changes a lowering to `kLoweringEnvironment`;
+  the `lowering-environment` pre-commit hook fails if you do not. The hash salts the
+  in-memory cache key, the persistent HLO cache key, the torch.compile FX HLO
+  cache key, the NKI op key, and the eager dispatch record name. The
+  content-addressed persistent NEFF key does not use it; the legacy base-key
+  mode does.
 
 ## Authoritative human docs (cite, don't restate)
 

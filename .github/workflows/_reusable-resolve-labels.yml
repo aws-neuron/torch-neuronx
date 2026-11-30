@@ -16,10 +16,10 @@ on:
         description: "Comma-separated PR label names"
         value: ${{ jobs.resolve.outputs.labels }}
       skip_upstream:
-        description: "true if ``ciflow:skip-upstream`` is present"
+        description: "true if ``ciflow:skip-upstream`` is present without ``ciflow:full-suite``"
         value: ${{ jobs.resolve.outputs.skip_upstream }}
       run_full_suite:
-        description: "true if ``ciflow:run-full-suite`` is present"
+        description: "true if ``ciflow:full-suite`` is present"
         value: ${{ jobs.resolve.outputs.run_full_suite }}
       run_vertical:
         description: "true for ``ciflow:vertical`` or ``ciflow:full-suite``, or for ``module:aten-ops``/``module:dynamo``/``module:runtime-core`` when skip_upstream is false"
@@ -105,14 +105,16 @@ jobs:
             const csv = labels.join(',');
             core.info(`labels=${csv}`);
             core.setOutput('labels', csv);
-            const skipUpstream = labels.includes('ciflow:skip-upstream');
+            const fullSuite = labels.includes('ciflow:full-suite');
+            const skipUpstream =
+              labels.includes('ciflow:skip-upstream') && !fullSuite;
             core.setOutput(
               'skip_upstream',
               skipUpstream ? 'true' : 'false',
             );
             core.setOutput(
               'run_full_suite',
-              labels.includes('ciflow:run-full-suite') ? 'true' : 'false',
+              fullSuite ? 'true' : 'false',
             );
             // Run the vertical suite when the PR touches a vertical file
             // (labeler applies ciflow:vertical), or when ciflow:full-suite
@@ -123,7 +125,7 @@ jobs:
             core.setOutput(
               'run_vertical',
               (labels.includes('ciflow:vertical')
-                || labels.includes('ciflow:full-suite')
+                || fullSuite
                 || (!skipUpstream
                     && (labels.includes('module:aten-ops')
                         || labels.includes('module:dynamo')

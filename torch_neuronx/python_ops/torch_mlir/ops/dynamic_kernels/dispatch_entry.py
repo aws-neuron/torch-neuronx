@@ -19,6 +19,8 @@ import torch
 from torch_neuronx import _C
 from torch_neuronx.python_ops.shared.config import CompilationConfig
 
+from .adapters.row_split import is_cliff
+from .adapters.strided_lane import LANE_OPS, lane_view
 from .registry import get_dynamic_nki_entry
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,30 @@ def _is_transpose_view(t) -> bool:
     )
 
 
+_ROW_SPLIT_OPS = {
+    "mul": "mul_row_split",
+    "add": "add_row_split",
+    "sub": "sub_row_split",
+    "sum": "sum_row_split",
+    "add_": "add_inplace_row_split",
+}
+
+
+def _row_split_entry(short_name, args):
+    if short_name == "index":
+        return get_dynamic_nki_entry("index_select_cliff")
+    name = _ROW_SPLIT_OPS.get(short_name)
+    if name is not None and any(is_cliff(t) for t in args[:2]):
+        return get_dynamic_nki_entry(name)
+    return None
+
+
+def _lane_entry(short_name, args):
+    if short_name in LANE_OPS and args and lane_view(args[0], short_name) is not None:
+        return get_dynamic_nki_entry(f"{short_name}_lane")
+    return None
+
+
 def _resolve_entry(short_name, args):
     """Pick the dynamic-NKI entry, disambiguating aten::mm by operand layout.
 
@@ -62,18 +88,23 @@ def _deliver(result, dest):
     """out=/grad_input=: the result must land in the caller's buffer. The dest-reuse
     fast path (adapter_utils._dest_buffer) already writes into dest -> result aliases
     it (same data_ptr), so this copy is skipped. It only fires when the adapter
-    couldn't reuse dest — e.g. row-padding to a 128-multiple forces a fresh, larger
-    kernel buffer whose sliced result must be copied back."""
+    couldn't reuse dest — e.g. padding a sub-tile M up to one 128-row tile forces a
+    fresh, larger kernel buffer whose sliced result must be copied back."""
     if (
         isinstance(dest, torch.Tensor)
         and isinstance(result, torch.Tensor)
         and result.data_ptr() != dest.data_ptr()
     ):
+        if dest.shape != result.shape:
+            # out= semantics: ATen composites such as logsumexp pass an empty tensor.
+            dest.resize_(result.shape)
         dest.copy_(result)
         return dest
     return result
 
 
+# C++ dispatch calls this also inside a torch.compile region. Dynamo must not trace it.
+@torch._dynamo.disable
 def try_dynamic_nki_dispatch(op_name, args, kwargs=None):
     """Try to execute an operation through its registered dynamic NKI path.
 
@@ -99,7 +130,8 @@ def try_dynamic_nki_dispatch(op_name, args, kwargs=None):
     short_name = _short_name(op_name)
     args = tuple(args)
     entry = _resolve_entry(short_name, args)  # flag-gated: None unless feature on
-    if entry is None:
+    split_entry = _row_split_entry(short_name, args) or _lane_entry(short_name, args)
+    if entry is None and split_entry is None:
         return None
 
     # Split kwargs: out=/grad_input= are the destination buffer; framework params
@@ -121,7 +153,9 @@ def try_dynamic_nki_dispatch(op_name, args, kwargs=None):
     # decline one it can't write in place (that would fall to the copy-back below, a
     # stride-keyed op). compile_key_fn takes no dest — it must not enter the compile_key.
     gate_kwargs = op_kwargs if dest is None else {**op_kwargs, "out": dest}
-    if not entry.can_handle(*args, **gate_kwargs):
+    if split_entry is not None and split_entry.can_handle(*args, **gate_kwargs):
+        entry = split_entry
+    elif entry is None or not entry.can_handle(*args, **gate_kwargs):
         return None
 
     # Composite adapters run the op as a few existing dynamic kernels; None = not their
@@ -129,6 +163,9 @@ def try_dynamic_nki_dispatch(op_name, args, kwargs=None):
     run_fn = getattr(entry, "run_fn", None)
     if run_fn is not None:
         result = run_fn(*args, dest=dest, **op_kwargs)
+        if isinstance(result, tuple):
+            # An in-place op with no output. run_fn records its own executions.
+            return result
         if result is not None:
             entry.record_exec(result.shape[0] if result.dim() else 1)
             logger.debug("dynamic NKI composite op=%s out=%s", short_name, tuple(result.shape))

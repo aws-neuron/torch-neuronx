@@ -137,18 +137,18 @@ def _run_mul_loop(
 
 
 @nki.jit()
-def mul_kernel(input_a, input_b, num_m_tiles):
+def mul_kernel(input_a, input_b, num_rows):
     """Multiply two tensors over a runtime-dynamic row dimension.
 
     Args:
         input_a (tensor): First ``[m_static, hidden]`` HBM operand.
         input_b (tensor): Second ``[m_static, hidden]`` HBM operand.
-        num_m_tiles (tensor): Int32 ``[1, 1]`` tensor whose first value is the
-            count of 128-row tiles per program.
+        num_rows (tensor): Int32 ``[1, 1]`` tensor whose first value is the
+            count of rows to process.
 
     Returns:
         tensor: HBM result with the first operand shape and dtype. The first
-            ``128 * num_m_tiles[0]`` rows contain products; later rows are unspecified.
+            ``num_rows[0]`` rows contain products; later rows are unspecified.
     """
     m_static, hidden = input_a.shape
 
@@ -190,8 +190,16 @@ def mul_kernel(input_a, input_b, num_m_tiles):
 
     result = nl.ndarray((m_static, hidden), input_a.dtype, nl.shared_hbm)
 
-    num_m_tiles_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_m_tiles_sbuf, src=num_m_tiles[0])
+    num_rows_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=num_rows_sbuf, src=num_rows[0])
+    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_rows_sbuf, op0=nl.add, operand0=-1)
+    nisa.tensor_scalar(
+        dst=num_full_sbuf,
+        data=num_full_sbuf,
+        op0=nl.right_shift,
+        operand0=7,
+    )
 
     m_tile_start = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
     nisa.memset(m_tile_start, 0.0)
@@ -227,7 +235,7 @@ def mul_kernel(input_a, input_b, num_m_tiles):
         masks.append(3)
 
     for stage in range(len(widths)):
-        count_sbuf = num_m_tiles_sbuf
+        count_sbuf = num_full_sbuf
         if shifts[stage] > 0:
             shifted = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"n_shr{stage}")
             nisa.tensor_scalar(
@@ -255,6 +263,65 @@ def mul_kernel(input_a, input_b, num_m_tiles):
             h_widths,
             m_tile_start,
             row_start,
+        )
+
+    full_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=full_rows,
+        data=num_full_sbuf,
+        op0=nl.multiply,
+        operand0=tile_size_m,
+    )
+    tail_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=tail_rows,
+        data1=num_rows_sbuf,
+        data2=full_rows,
+        op=nl.subtract,
+    )
+    tail_rows_reg = nisa.register_alloc()
+    nisa.register_load(dst=tail_rows_reg, src=tail_rows)
+
+    for seg in range(len(h_starts)):
+        h_start = h_starts[seg]
+        h_width = h_widths[seg]
+        a_tile = nl.ndarray((tile_size_m, h_width), input_a.dtype, nl.sbuf)
+        b_tile = nl.ndarray((tile_size_m, h_width), input_b.dtype, nl.sbuf)
+        nisa.memset(dst=a_tile, value=0.0)
+        nisa.memset(dst=b_tile, value=0.0)
+        nisa.dma_copy(
+            dst=a_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_a.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        nisa.dma_copy(
+            dst=b_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_b.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        out_tile = nl.ndarray((tile_size_m, h_width), input_a.dtype, nl.sbuf)
+        nisa.tensor_tensor(
+            dst=out_tile,
+            data1=a_tile,
+            data2=b_tile,
+            op=nl.multiply,
+        )
+        nisa.dma_copy(
+            dst=result.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+            src=out_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
         )
 
     return result

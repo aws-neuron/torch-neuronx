@@ -13,7 +13,10 @@ from dataclasses import dataclass
 
 import torch
 import torch.fx as fx
+from torch._guards import detect_fake_mode
+from torch.func import functionalize
 from torch.fx import Node
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.passes.infra.pass_base import PassResult
 from torch.fx.passes.shape_prop import TensorMetadata
 
@@ -94,6 +97,8 @@ class FlexAttentionLegalization(NeuronFXPass):
         AOTAutograd does not legalize these higher-order operators through its
         standard decomposition table, so this pass handles them explicitly.
     """
+
+    runs_on_region_bodies = True
 
     @property
     def name(self) -> str:
@@ -663,6 +668,31 @@ class FlexAttentionLegalization(NeuronFXPass):
         method = getattr(graph, node.op)
         return method(node.target, args=new_args, kwargs=new_kwargs)
 
+    @staticmethod
+    def _functionalize_subgraph(submodule: fx.GraphModule) -> fx.GraphModule:
+        """Retrace a mod subgraph without mutations before it is inlined.
+
+        FlexAttention traces the mod subgraphs in pre-dispatch mode and does not
+        functionalize them. They can contain in-place ops, for example the detach_ that
+        follows a captured tensor constant, but the main graph is functional.
+        """
+        if not any(
+            isinstance(n.target, torch._ops.OpOverload) and n.target._schema.is_mutable
+            for n in submodule.graph.nodes
+        ):
+            return submodule
+        example_inputs = [n.meta["val"] for n in submodule.graph.nodes if n.op == "placeholder"]
+        fake_mode = detect_fake_mode(example_inputs)
+        # The captured constants of the subgraph are real tensors.
+        allow_non_fake_inputs = fake_mode.allow_non_fake_inputs
+        fake_mode.allow_non_fake_inputs = True
+        try:
+            return make_fx(functionalize(submodule, remove="mutations"), tracing_mode="fake")(
+                *example_inputs
+            )
+        finally:
+            fake_mode.allow_non_fake_inputs = allow_non_fake_inputs
+
     def _inline_submodule(
         self,
         graph: fx.Graph,
@@ -676,6 +706,7 @@ class FlexAttentionLegalization(NeuronFXPass):
         Maps placeholders to the provided values, copies all interior nodes,
         and returns the output node (or None if the submodule has no output).
         """
+        submodule = self._functionalize_subgraph(submodule)
         value_map = {}
         placeholders = [n for n in submodule.graph.nodes if n.op == "placeholder"]
 

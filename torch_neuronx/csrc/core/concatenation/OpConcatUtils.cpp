@@ -33,6 +33,11 @@
 
 namespace torch_neuronx {
 
+bool hasSingleTensorResult(mlir::func::FuncOp function) {
+  return function && function.getNumResults() == 1 &&
+         mlir::isa<mlir::TensorType>(function.getResultTypes().front());
+}
+
 /**
  * @brief Analyzes tensor address relationships between two modules
  *
@@ -962,8 +967,11 @@ static void addAliasingForConcatenatedModule(mlir::ModuleOp& mergedModule,
                                        builder.getNamedAttr("parameter_number", paramNumAttr),
                                        builder.getNamedAttr("parameter_index", paramIdxAttr)});
 
+        // A single tensor result is the root XLA shape, not a tuple element.
         auto outputIdxAttr =
-            builder.getDenseI64ArrayAttr({static_cast<int64_t>(merged_output_idx)});
+            hasSingleTensorResult(mainFunc)
+                ? builder.getDenseI64ArrayAttr({})
+                : builder.getDenseI64ArrayAttr({static_cast<int64_t>(merged_output_idx)});
         auto aliasOuter =
             builder.getDictionaryAttr({builder.getNamedAttr("alias", aliasInner),
                                        builder.getNamedAttr("output_index", outputIdxAttr)});

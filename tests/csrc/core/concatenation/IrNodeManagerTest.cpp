@@ -633,3 +633,91 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+TEST_F(IrNodeManagerTest, PrunedSingleOutputAliasUsesRootIndexOnCacheHit) {
+  setenv("TORCH_NEURONX_ENABLE_CONCATENATION_ALIASING", "1", 1);
+  const std::string three_input_ir = R"(
+module {
+  func.func public @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<f32>) -> tensor<f32> {
+    %0 = stablehlo.add %arg0, %arg1 : tensor<f32>
+    %1 = stablehlo.add %0, %arg2 : tensor<f32>
+    return %1 : tensor<f32>
+  }
+}
+)";
+  for (size_t input_count : {1u, 3u}) {
+    SCOPED_TRACE(input_count);
+    manager = std::make_unique<IrNodeManager>();
+    std::string previous_key;
+    for (int generation = 0; generation < 2; ++generation) {
+      SCOPED_TRACE(generation);
+      std::vector<void*> inputs;
+      for (size_t i = 0; i < input_count; ++i) inputs.push_back(createPtr());
+      auto ir = input_count == 1
+                    ? createDummyIr()
+                    : std::vector<uint8_t>(three_input_ir.begin(), three_input_ir.end());
+      auto first = std::make_unique<StableHloNode>(
+          "root_alias_first", "root_alias_first_key", std::move(ir), std::vector<void*>(inputs),
+          std::vector<void*>{createPtr()}, false, manager->GetContext());
+      auto second = createStableHloNode("root_alias_second", "root_alias_second_key");
+      second->inputs.front() = first->outputs.front();
+      second->outputs.front() = inputs.back();
+      DeallocHintNode free_intermediate(first->outputs.front());
+      auto result = manager->ConcatAll({first.get(), second.get(), &free_intermediate});
+      ASSERT_EQ(result.compilable_irs.size(), 1u);
+      auto* accepted = static_cast<StableHloNode*>(result.compilable_irs.front());
+      ASSERT_EQ(accepted->inputs, inputs);
+      ASSERT_EQ(accepted->outputs, std::vector<void*>({inputs.back()}));
+      const std::string text(accepted->ir_serialized.begin(), accepted->ir_serialized.end());
+      auto parsed = mlir::parseSourceString<mlir::ModuleOp>(text, manager->GetContext());
+      ASSERT_TRUE(parsed);
+      auto main = parsed->lookupSymbol<mlir::func::FuncOp>("main");
+      ASSERT_TRUE(main);
+      ASSERT_EQ(main.getNumArguments(), input_count);
+      ASSERT_EQ(main.getNumResults(), 1u);
+      EXPECT_TRUE(mlir::isa<mlir::TensorType>(main.getResultTypes().front()));
+      auto aliases = (*parsed)->getAttrOfType<mlir::ArrayAttr>("mhlo.input_output_alias");
+      ASSERT_TRUE(aliases);
+      ASSERT_EQ(aliases.size(), 1u);
+      auto alias = mlir::cast<mlir::DictionaryAttr>(aliases[0]);
+      auto output_index = alias.getAs<mlir::DenseI64ArrayAttr>("output_index");
+      ASSERT_TRUE(output_index);
+      EXPECT_TRUE(output_index.empty());
+      auto input_alias = alias.getAs<mlir::DictionaryAttr>("alias");
+      ASSERT_TRUE(input_alias);
+      EXPECT_EQ(input_alias.getAs<mlir::IntegerAttr>("parameter_number").getInt(), input_count - 1);
+      if (!previous_key.empty()) {
+        EXPECT_EQ(accepted->cache_key, previous_key);
+      }
+      previous_key = accepted->cache_key;
+    }
+  }
+}
+
+TEST_F(IrNodeManagerTest, InputOutputAliasesDoNotChangeCachedModules) {
+  setenv("TORCH_NEURONX_ENABLE_CONCATENATION_ALIASING", "1", 1);
+  manager = std::make_unique<IrNodeManager>();
+  auto first = createStableHloNode("alias_first", "alias_first_key");
+  auto second = createStableHloNode("alias_second", "alias_second_key");
+  second->outputs.front() = first->inputs.front();
+  auto candidate = manager->CreateConcatNode(first.get(), second.get());
+  ASSERT_NE(candidate, nullptr);
+  const auto cached_module = candidate->module;
+  const auto cached_ir = candidate->ir_serialized;
+  auto result = manager->ConcatAll({first.get(), second.get()});
+  ASSERT_EQ(result.compilable_irs.size(), 1);
+  auto* accepted = static_cast<StableHloNode*>(result.compilable_irs.front());
+  EXPECT_NE(accepted->module.get(), cached_module.get());
+  auto cached = manager->GetByKey(candidate->cache_key);
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(cached->module.get(), cached_module.get());
+  EXPECT_EQ(cached->ir_serialized, cached_ir);
+  const std::string accepted_text(accepted->ir_serialized.begin(), accepted->ir_serialized.end());
+  auto parsed = mlir::parseSourceString<mlir::ModuleOp>(accepted_text, manager->GetContext());
+  ASSERT_TRUE(parsed);
+  EXPECT_EQ((*parsed)->getAttr("mhlo.input_output_alias"),
+            (*accepted->module)->getOperation()->getAttr("mhlo.input_output_alias"));
+  EXPECT_GT(manager->GetCacheSize(), 0);
+  manager->ClearCache();
+  EXPECT_EQ(manager->GetCacheSize(), 0);
+}

@@ -1412,15 +1412,17 @@ def _compile_isolated_callable(
     except Exception:
         compile_target = callable_
 
-    from torch_neuronx import synchronize as runtime_synchronize
+    from torch_neuronx import _synchronize_streams
     from torch_neuronx.neuron_dynamo_backend.backend import (
         _AutoCompileBackendAttempt,
         _create_autocompile_backend,
     )
 
+    # The validator runs in the forward pass. Do not wait for P2P Works: an early irecv
+    # completes only when its peer sends, so the wait fails the segment at the timeout.
     attempt = _AutoCompileBackendAttempt(
         minimum_forward_graph_node_count=_MIN_PROFITABLE_FORWARD_GRAPH_NODES,
-        runtime_validator=runtime_synchronize,
+        runtime_validator=_synchronize_streams,
     )
     backend_options = {
         "fallback_execution": False,

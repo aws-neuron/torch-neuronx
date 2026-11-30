@@ -923,7 +923,10 @@ LogicalResult ConvertAtenOp<AtenSliceScatterOp>::matchAndRewrite(
       /*scatterDimsToOperandDim=*/{dim},
       /*indexVectorDim=*/1);
 
-  Value src = adaptor.getSrc();
+  // PyTorch casts src to the dtype of self. The scatter region needs the same
+  // element type for both.
+  Value src = hlo::promoteType(rewriter, loc, adaptor.getSrc(),
+                               inputType.getElementType());
   auto scatterOp = stablehlo::ScatterOp::create(rewriter, loc, resultType,
                                                 input, scatterIndices, src,
                                                 scatterArgs, false, false);
@@ -1005,8 +1008,19 @@ generateScatterIndicesAndDimNumbers(ConversionPatternRewriter &rewriter,
   RankedTensorType toConcatIndexType =
       RankedTensorType::get(toConcatIndexShapeVec, indexElemType);
 
+  SmallVector<int64_t> batchingDims;
+  SmallVector<int64_t> scatterDimOperandDimMap;
+  SmallVector<int64_t> insertedWindowDims;
   SmallVector<Value> toConcat;
   for (int64_t i = 0; i < inputType.getRank(); ++i) {
+    if (i != dim && !inputType.isDynamicDim(i) &&
+        !indexType.isDynamicDim(i) &&
+        inputType.getDimSize(i) == indexType.getDimSize(i)) {
+      batchingDims.push_back(i);
+      continue;
+    }
+    scatterDimOperandDimMap.push_back(i);
+    insertedWindowDims.push_back(i);
     if (i == dim) {
       toConcat.push_back(stablehlo::DynamicReshapeOp::create(
           rewriter, loc, toConcatIndexType, index, toConcatIndexShape));
@@ -1021,18 +1035,12 @@ generateScatterIndicesAndDimNumbers(ConversionPatternRewriter &rewriter,
       rewriter, loc, toConcat, static_cast<uint64_t>(inputType.getRank()));
 
   int64_t indexVecDim = inputType.getRank();
-  SmallVector<int64_t> scatterDimOperandDimMap;
-  SmallVector<int64_t> insertedWindowDims;
-  for (int64_t i = 0; i < inputType.getRank(); ++i) {
-    scatterDimOperandDimMap.push_back(i);
-    insertedWindowDims.push_back(i);
-  }
   auto scatterDimensionNumbers = stablehlo::ScatterDimensionNumbersAttr::get(
       rewriter.getContext(),
       /*updateWindowDims=*/{},
       /*insertedWindowDims=*/insertedWindowDims,
-      /*inputBatchingDims=*/{},
-      /*scatterIndicesBatchingDims=*/{},
+      /*inputBatchingDims=*/batchingDims,
+      /*scatterIndicesBatchingDims=*/batchingDims,
       /*scatterDimsToOperandDim=*/scatterDimOperandDimMap,
       /*indexVectorDim=*/indexVecDim);
 

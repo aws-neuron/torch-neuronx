@@ -7,6 +7,8 @@ mirror gather ``aten.gather(grad, 0, expand(idx_1d))``. Both are rewritten to
 the windowed single-1-D-index forms (``index_put(t, [idx_1d], ..., accumulate)``
 and ``index(t, [idx_1d])``). See the scatter_add motivation below; the gather
 case is identical with "gather"/"index" in place of "scatter_add"/"index_put".
+A 2-D scatter_add that fits the ``Form.ROWS`` one-hot sum of
+``torch_neuronx.python_ops.one_hot_reduce`` becomes that sum instead.
 
 Motivation:
     ``t[idx] += src`` on a 2-D or higher tensor (for example the MoE
@@ -63,9 +65,14 @@ from __future__ import annotations
 import logging
 
 import torch
+from torch._dynamo.utils import counters
 from torch.fx import Node
 from torch.fx.passes.infra.pass_base import PassResult
 
+from torch_neuronx.neuron_dynamo_backend.fx.passes.index_put_one_hot import (
+    emit_rows_sum,
+    rows_form,
+)
 from torch_neuronx.neuron_dynamo_backend.fx.passes.neuron_fx_pass import NeuronFXPass
 from torch_neuronx.neuron_dynamo_backend.utils.fx_utils import _add_metadata_to_node
 
@@ -155,6 +162,8 @@ class RewriteRowScatterAdd(NeuronFXPass):
         preserves repeated-row updates used by top-k MoE combine.
     """
 
+    runs_on_region_bodies = True
+
     def call(self, gm: torch.fx.GraphModule) -> PassResult:
         """Rewrite supported row-broadcast operations in an FX graph.
 
@@ -227,6 +236,13 @@ class RewriteRowScatterAdd(NeuronFXPass):
         idx_1d = self._row_broadcast_1d_index(graph, node, index_node, tuple(src_meta.shape))
         if idx_1d is None:
             return False
+        if rows_form(self_node, idx_1d, src_node):
+            new_node = emit_rows_sum(graph, node, self_node, idx_1d, src_node, wrap=False)
+            node.replace_all_uses_with(new_node)
+            graph.erase_node(node)
+            counters["neuron"]["index_put_one_hot"] += 1
+            logger.debug(f"RewriteRowScatterAdd: {node.name} scatter_add -> one-hot sum")
+            return True
         with graph.inserting_before(node):
             # A single 1-D index over dim 0; trailing dims unindexed so
             # torch-mlir windows them. Never pad with None (each list entry

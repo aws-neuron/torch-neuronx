@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "torch_neuronx/csrc/core/cache/CompilationCacheKey.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 
 constexpr const char* kPreserveArtifactsEnvVar = "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS";
 constexpr const char* kDebugDir = "TORCH_NEURONX_DEBUG_DIR";
@@ -40,13 +41,13 @@ std::string HashHloCacheKey(const std::string& key) {
   return HashCacheKeyString(key + "|" + cache_key.BuildCompilerExtension());
 }
 
-std::string GetDebugDir() {
-  const char* env = std::getenv(kDebugDir);
-  if (!env) {
-    return "/tmp/neuron_backend";
-  }
-  return std::string(env);
+PersistentCacheBackend HloCacheStore(const std::string& extension) {
+  std::filesystem::path cache_dir =
+      utils::GetEnv("TORCH_NEURONX_HLO_CACHE_DIR").value_or("/tmp/hlo_cache");
+  return PersistentCacheBackend(cache_dir, extension);
 }
+
+std::string GetDebugDir() { return utils::GetEnv(kDebugDir).value_or("/tmp/neuron_backend"); }
 
 std::string GetCompilationWorkdir() {
   std::random_device rd;
@@ -58,11 +59,11 @@ std::string GetCompilationWorkdir() {
 }
 
 bool ShouldPreserveCompilationArtifacts() {
-  const char* env = std::getenv(kPreserveArtifactsEnvVar);
+  auto env = utils::GetEnv(kPreserveArtifactsEnvVar);
   if (!env) {
     return false;
   }
-  std::string env_str(env);
+  std::string env_str = *env;
   std::transform(env_str.begin(), env_str.end(), env_str.begin(),
                  [](unsigned char c) { return std::tolower(c); });
   return (env_str == "1" || env_str == "true" || env_str == "yes");

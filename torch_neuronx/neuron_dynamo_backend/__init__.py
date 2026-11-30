@@ -19,7 +19,9 @@ neuron_dynamo_backend environment variables:
     TORCH_NEURONX_NEURONX_CC_TIMEOUT: int (default=None)
         timeout in seconds when invoking neuronx-cc
     TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS: bool (default=False)
-        whether to preserve directory with compilation artifacts after execution is complete
+        whether to write the debug dumps of each compilation (fx_graphs/, stablehlo/,
+        transformed_fx/, etc.) and keep them after execution is complete. When unset,
+        no debug dumps are written
     TORCH_NEURONX_DEBUG_DIR: str (default="/tmp/neuron_backend")
         base directory for compilation artifacts. Artifacts are saved under:
             {TORCH_NEURONX_DEBUG_DIR}/torch_neuronx/rank{rank}/{job_id}/
@@ -29,9 +31,19 @@ neuron_dynamo_backend environment variables:
     TORCH_NEURONX_ENABLE_NKI_SDPA: bool (default=True)
         enables decomposing scaled_dot_product_attention to the NKI kernel if possible.
         currently, the decomposition happens only when seqlen % 2048 == 0 for queries.
-    TORCH_NEURONX_ENABLE_NKI_FREE_VAR: bool (default=False)
-        enables free-variable (score_mod_other_buffers / mask_mod_other_buffers)
-        plumbing through the NKI flex_attention lowering and kernel templates.
+    TORCH_NEURONX_INLINE_INVOKE_SUBGRAPH: bool (default=False)
+        imports the body of each torch.compiler.nested_compile_region at each call site, and
+        its ops get the module hierarchy of that call site. this gives the same graph as
+        without the region. by default, the body is one private function and each call site
+        is a func.call. then only the FX passes that change single nodes run on the body:
+        flex attention, bool scalars, row scatter_add, index indices, DTensor redistribute
+        and collectives. the others, including the vocab sharding SPMD passes, do not apply
+        to the body. a region that mutates an input (in inference) is always inlined.
+        neuronx-cc inlines the calls before it partitions the graph, and every inlined copy
+        of a body keeps the module hierarchy of the first call site. so the default loses
+        the per-layer hierarchy partitions: more live memory across partitions (Llama3-8B
+        with 32 layers fails to compile) and about 7-10% slower steps. for large models,
+        set this variable to 1.
     NEURON_CC_FLAGS: str (default="")
         flags passed to neuronx-cc call
     TORCH_NEURONX_DYNAMO_TENSOR_DUMPS: str (default="")

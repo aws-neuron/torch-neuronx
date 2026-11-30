@@ -53,6 +53,24 @@ def _register_common_ops():
     aten_lib.impl("_chunk_cat", _chunk_cat_neuron, "PrivateUse1")
     aten_lib.impl("_chunk_cat.out", _chunk_cat_out_neuron, "PrivateUse1")
 
+    # Varlen attention (torch.nn.attention.varlen_attn) is a Python impl, not one MLIR lowering.
+    # cum_seq_q has N + 1 entries, so one traced NEFF would recompile the attention kernel for
+    # each new sequence count. Small device ops convert cum_seq_q to kernel bounds, and only
+    # those ops recompile.
+    from .flash_attention import (
+        flash_attention_backward_neuron,
+        flash_attention_forward_neuron,
+        flash_attention_forward_no_dropout_inplace_neuron,
+    )
+
+    aten_lib.impl("_flash_attention_forward", flash_attention_forward_neuron, "PrivateUse1")
+    aten_lib.impl(
+        "_flash_attention_forward_no_dropout_inplace",
+        flash_attention_forward_no_dropout_inplace_neuron,
+        "PrivateUse1",
+    )
+    aten_lib.impl("_flash_attention_backward", flash_attention_backward_neuron, "PrivateUse1")
+
     # Register the fused attention operations - with qkv and out projection for inference
     aten_lib.impl("_native_multi_head_attention", native_multi_head_attention_neuron, "PrivateUse1")
     aten_lib.impl(
@@ -206,3 +224,6 @@ def register_mlir_ops():
 def register_python_operations():
     """Register all Python operations for the Neuron backend."""
     register_mlir_ops()
+    from .flex_attention_eager import register as register_flex_attention_eager
+
+    register_flex_attention_eager()

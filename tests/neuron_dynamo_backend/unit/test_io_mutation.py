@@ -315,6 +315,34 @@ def test_duplicate_alias_within_same_pass_first_wins():
     assert result == {0: 1}, f"First alias should win, got {result}"
 
 
+def test_duplicate_passthrough_input_first_wins():
+    """Only the first of two passthrough outputs of one input gets the alias.
+
+    XLA lets an input alias one output only.
+    """
+    passes = [pm("Pass", out_muts=[alias([0, 6], [8, 8])])]
+    result = get_alias_output_buffer_map(passes)
+    assert result == {0: 8}, f"The map must keep the first alias. The map is {result}."
+
+
+@pytest.mark.parametrize(
+    "passes",
+    [
+        # FunctionalizeCopyInplacePass records the passthrough alias before the mutation alias.
+        [pm("P", out_muts=[alias([1], [2]), alias([0], [2], is_mutation=True)])],
+        [
+            pm("PassA", out_muts=[alias([1], [2])]),
+            pm("PassB", out_muts=[alias([0], [2], is_mutation=True)]),
+        ],
+    ],
+)
+def test_mutation_alias_keeps_input_over_passthrough(passes):
+    """The mutation alias keeps its input also when the passthrough alias of that input is first."""
+    result = get_alias_output_buffer_map(passes)
+    assert result == {0: 2}, f"The map must keep the mutation alias. The map is {result}."
+    assert get_mutation_copy_back_inputs(passes) == {0: 2}
+
+
 # ===========================================================================
 # 6. get_mutation_copy_back_inputs
 # ===========================================================================

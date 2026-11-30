@@ -14,6 +14,7 @@ across all TP ranks:
    - Forward triad: lt/ge/bitwise_or/sub from RowwiseParallel embedding
    - Backward flat-offset: add.Tensor feeding scatter_add
    - Backward slice: slice.Tensor(grad, 0, start, end) for vocab gradient
+   - Range mask: ge/lt/bitwise_and/sub from a vocab-parallel embedding that masks in-range ids
 
 Disable with TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE=1.
 """
@@ -343,6 +344,88 @@ def _find_sub_from_input(
     return None
 
 
+@dataclass
+class VocabRangeMask:
+    """Store an in-range vocabulary mask and its offset subtraction.
+
+    Args:
+        ge_node (Node): ``ge.Scalar(ids, lower)`` node.
+        lt_node (Node): ``lt.Scalar(ids, upper)`` node.
+        and_node (Node): ``bitwise_and`` of the two comparisons.
+        sub_node (Node): ``sub.Tensor(ids, lower)`` node.
+        lower_bound (int): Inclusive lower vocabulary bound.
+        upper_bound (int): Exclusive upper vocabulary bound.
+    """
+
+    ge_node: Node
+    lt_node: Node
+    and_node: Node
+    sub_node: Node
+    lower_bound: int
+    upper_bound: int
+
+    @property
+    def shard_size(self) -> int:
+        """Compute the vocabulary shard size.
+
+        Returns:
+            int: Difference between the upper and lower bounds.
+        """
+        return self.upper_bound - self.lower_bound
+
+
+def find_vocab_range_masks(graph: Graph) -> list[VocabRangeMask]:
+    """Find ``(ids >= lower) & (ids < upper)`` masks paired with ``ids - lower``.
+
+    Args:
+        graph (Graph): FX graph to search.
+
+    Returns:
+        list[VocabRangeMask]: Matches in graph order.
+
+    Note:
+        A match needs integer bounds with a shard size of at least two, an aligned lower bound,
+        and a ``sub.Tensor`` of the same ids by the lower bound. The subtraction keeps index
+        range checks, which compare against the same bounds on every rank, out of the match.
+    """
+    masks = []
+    claimed_sub_nodes: set[Node] = set()
+    for node in graph.nodes:
+        if not (node.op == "call_function" and node.target == torch.ops.aten.bitwise_and.Tensor):
+            continue
+        a, b = node.args[0], node.args[1]
+        if not (isinstance(a, Node) and isinstance(b, Node)):
+            continue
+        if a.target == torch.ops.aten.lt.Scalar and b.target == torch.ops.aten.ge.Scalar:
+            a, b = b, a
+        if not (a.target == torch.ops.aten.ge.Scalar and b.target == torch.ops.aten.lt.Scalar):
+            continue
+        if a.args[0] is not b.args[0]:
+            continue
+        lower, upper = a.args[1], b.args[1]
+        if not (isinstance(lower, int | float) and isinstance(upper, int | float)):
+            continue
+        lower, upper = int(lower), int(upper)
+        shard_size = upper - lower
+        if shard_size < 2 or lower < 0 or lower % shard_size != 0:
+            continue
+        sub_node = _find_sub_from_input(a.args[0], lower, claimed_sub_nodes)
+        if sub_node is None:
+            continue
+        claimed_sub_nodes.add(sub_node)
+        masks.append(
+            VocabRangeMask(
+                ge_node=a,
+                lt_node=b,
+                and_node=node,
+                sub_node=sub_node,
+                lower_bound=lower,
+                upper_bound=upper,
+            )
+        )
+    return masks
+
+
 def _infer_shard_index(graph: fx.Graph) -> int | None:
     """Infer the TP shard index from vocab sharding pattern constants.
 
@@ -360,6 +443,9 @@ def _infer_shard_index(graph: fx.Graph) -> int | None:
 
     for bs in find_backward_slices(graph):
         indices.add(bs.start // bs.shard_size)
+
+    for rm in find_vocab_range_masks(graph):
+        indices.add(rm.lower_bound // rm.shard_size)
 
     if len(indices) == 1:
         return indices.pop()
@@ -385,6 +471,8 @@ class ShardIndexInjection(NeuronFXPass):
         ``TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE=1`` or the graph is empty,
         unmatched, already injected, or has conflicting inferred shard indices.
     """
+
+    runs_on_region_bodies = False  # Adds a graph input.
 
     def __init__(self, state: NeuronFXPassState | None = None):
         super().__init__(state)
@@ -463,6 +551,8 @@ class VocabShardingSPMD(NeuronFXPass):
         injected by ``ShardIndexInjection``.
     """
 
+    runs_on_region_bodies = False  # Needs the shard index input of the graph.
+
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
         """Rewrite vocabulary-sharding patterns in an FX graph.
 
@@ -504,12 +594,18 @@ class VocabShardingSPMD(NeuronFXPass):
             self._rewrite_backward_slice(graph, bs, shard_node)
             changed = True
 
+        range_masks = find_vocab_range_masks(graph)
+        for rm in range_masks:
+            self._rewrite_range_mask(graph, rm, shard_node)
+            changed = True
+
         if changed:
             graph.lint()
             graph_module.recompile()
             logger.debug(
                 f"VocabShardingSPMD: rewrote {len(triads)} triads, "
-                f"{len(flat_adds)} flat-offset adds, {len(bslices)} backward slices"
+                f"{len(flat_adds)} flat-offset adds, {len(bslices)} backward slices, "
+                f"{len(range_masks)} range masks"
             )
         return PassResult(graph_module, changed)
 
@@ -520,20 +616,33 @@ class VocabShardingSPMD(NeuronFXPass):
             offset.meta["val"] = _fake_i64_scalar()
         return offset
 
+    def _insert_bounds(
+        self, graph: Graph, lower_user: Node, upper_user: Node, shard_node: Node, shard_size: int
+    ) -> tuple[Node, Node]:
+        """Insert ``index * shard_size`` and that plus ``shard_size`` for a bounds comparison pair.
+
+        The trace can put the two comparisons in either order, so the offset goes before both.
+        """
+        first = next(n for n in graph.nodes if n in (lower_user, upper_user))
+        offset = self._insert_offset(graph, first, shard_node, shard_size)
+        with graph.inserting_before(upper_user):
+            upper_expr = graph.call_function(torch.ops.aten.add.Tensor, (offset, shard_size))
+            upper_expr.meta["val"] = _fake_i64_scalar()
+        return offset, upper_expr
+
     def _rewrite_triad(self, graph: Graph, triad: VocabTriad, shard_node: Node):
         """Rewrite a single triad's constants to vocab-shard-index expressions."""
         shard_size = triad.shard_size
 
-        offset = self._insert_offset(graph, triad.lt_node, shard_node, shard_size)
+        offset, upper_expr = self._insert_bounds(
+            graph, triad.lt_node, triad.ge_node, shard_node, shard_size
+        )
 
         # Rewrite lt: lt.Scalar(tokens, lower) -> lt.Tensor(tokens, offset)
         triad.lt_node.args = (triad.lt_node.args[0], offset)
         triad.lt_node.target = torch.ops.aten.lt.Tensor
 
         # Rewrite ge: ge.Scalar(tokens, upper) -> ge.Tensor(tokens, upper_expr)
-        with graph.inserting_before(triad.ge_node):
-            upper_expr = graph.call_function(torch.ops.aten.add.Tensor, (offset, shard_size))
-            upper_expr.meta["val"] = _fake_i64_scalar()
         triad.ge_node.args = (triad.ge_node.args[0], upper_expr)
         triad.ge_node.target = torch.ops.aten.ge.Tensor
 
@@ -567,14 +676,28 @@ class VocabShardingSPMD(NeuronFXPass):
             end_expr.meta["val"] = i64_meta
         bs.node.args = (bs.node.args[0], 0, offset, end_expr)
 
+    def _rewrite_range_mask(self, graph: Graph, rm: VocabRangeMask, shard_node: Node):
+        """Rewrite ge/lt/sub bounds of an in-range mask to vocab-shard-index expressions."""
+        offset, upper_expr = self._insert_bounds(
+            graph, rm.ge_node, rm.lt_node, shard_node, rm.shard_size
+        )
+        rm.ge_node.args = (rm.ge_node.args[0], offset)
+        rm.ge_node.target = torch.ops.aten.ge.Tensor
+        rm.lt_node.args = (rm.lt_node.args[0], upper_expr)
+        rm.lt_node.target = torch.ops.aten.lt.Tensor
+        sub_offset = self._insert_offset(graph, rm.sub_node, shard_node, rm.shard_size)
+        rm.sub_node.args = (rm.sub_node.args[0], sub_offset)
+
 
 __all__ = [
     "BackwardSlice",
     "FlatOffsetAdd",
     "ShardIndexInjection",
+    "VocabRangeMask",
     "VocabShardingSPMD",
     "VocabTriad",
     "find_backward_slices",
     "find_flat_offset_adds",
+    "find_vocab_range_masks",
     "find_vocab_triads",
 ]

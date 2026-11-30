@@ -62,8 +62,13 @@ bash -c "$TEST_COMMAND" || TEST_EXIT=$?
 # Copy to output directory. A cp failure means we lose test artifacts (logs,
 # JSON reports, coverage) — surface that as a CI failure rather than letting
 # a green run hide a broken artifact path.
+# Only MPI rank 0 copies the outputs. For a multi-node job, the dispatcher still collects the
+# outputs/ of each rank into node-<rank>/. A single-node job keeps test-results/outputs/. An unset
+# or empty rank counts as rank 0.
 CP_EXIT=0
-cp -r outputs/ /ustore/workload_output_rw/test-results 2>&1 || CP_EXIT=$?
+if [ "${OMPI_COMM_WORLD_RANK:-0}" = "0" ]; then
+    cp -r outputs/ /ustore/workload_output_rw/test-results 2>&1 || CP_EXIT=$?
+fi
 if [ "$CP_EXIT" -ne 0 ]; then
     echo "ERROR: Failed to copy outputs to workload storage (exit $CP_EXIT)" >&2
     if [ "$TEST_EXIT" -eq 0 ]; then

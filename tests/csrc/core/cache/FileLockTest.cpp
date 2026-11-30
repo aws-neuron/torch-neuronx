@@ -1,22 +1,134 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/cache/FileLock.h"
 #include "torch_neuronx/csrc/core/utils/TempDirectory.h"
 
 namespace at::neuron {
 namespace {
+
+constexpr auto kIpcTimeout = std::chrono::seconds(5);
+constexpr auto kChildExitTimeout = std::chrono::seconds(10);
+
+bool WriteByte(int fd, char value) {
+  ssize_t result;
+  do {
+    result = write(fd, &value, 1);
+  } while (result < 0 && errno == EINTR);
+  return result == 1;
+}
+
+bool ReadByteWithTimeout(int fd, char* value, std::chrono::milliseconds timeout) {
+  struct pollfd descriptor{fd, POLLIN, 0};
+  int poll_result;
+  do {
+    poll_result = poll(&descriptor, 1, static_cast<int>(timeout.count()));
+  } while (poll_result < 0 && errno == EINTR);
+  if (poll_result <= 0) {
+    return false;
+  }
+
+  ssize_t read_result;
+  do {
+    read_result = read(fd, value, 1);
+  } while (read_result < 0 && errno == EINTR);
+  return read_result == 1;
+}
+
+bool WaitForExecutable(pid_t pid, const std::string& suffix, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const std::string proc_path = "/proc/" + std::to_string(pid) + "/exe";
+  do {
+    char target[4096];
+    const ssize_t length = readlink(proc_path.c_str(), target, sizeof(target));
+    if (length > 0) {
+      const std::string executable(target, static_cast<size_t>(length));
+      if (executable.size() >= suffix.size() &&
+          executable.compare(executable.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        return true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
+bool WaitForFileContents(const std::filesystem::path& path, const std::string& expected,
+                         std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  do {
+    std::ifstream input(path);
+    if (input) {
+      const std::string contents{std::istreambuf_iterator<char>(input),
+                                 std::istreambuf_iterator<char>()};
+      if (contents.find(expected) != std::string::npos) {
+        return true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
+class ChildProcess {
+ public:
+  explicit ChildProcess(pid_t pid) : pid_(pid) {}
+  ~ChildProcess() { TerminateAndReap(); }
+
+  ChildProcess(const ChildProcess&) = delete;
+  ChildProcess& operator=(const ChildProcess&) = delete;
+
+  bool WaitForExit(std::chrono::milliseconds timeout, int* status) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+      const pid_t result = waitpid(pid_, status, WNOHANG);
+      if (result == pid_) {
+        pid_ = -1;
+        return true;
+      }
+      if (result < 0 && errno != EINTR) {
+        pid_ = -1;
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+  }
+
+ private:
+  void TerminateAndReap() {
+    if (pid_ <= 0) {
+      return;
+    }
+    kill(pid_, SIGKILL);
+    int status = 0;
+    while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+    }
+    pid_ = -1;
+  }
+
+  pid_t pid_;
+};
 
 class FileLockTest : public ::testing::Test {
  protected:
@@ -124,6 +236,26 @@ TEST_F(FileLockTest, DestructorReleasesLock) {
   EXPECT_TRUE(acquired);
 }
 
+TEST_F(FileLockTest, ReadyPredicateStopsWaitWithoutLock) {
+  FileLock holder(lock_path_);
+  ASSERT_TRUE(holder.Acquire());
+
+  std::atomic<bool> done{false};
+  std::thread setter([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    done = true;
+  });
+  FileLockGuard waiter(lock_path_, std::chrono::seconds(30), [&]() { return done.load(); });
+  setter.join();
+  EXPECT_FALSE(waiter.IsHeld());
+  EXPECT_TRUE(holder.IsHeld());
+}
+
+TEST_F(FileLockTest, ReadyPredicateIgnoredWhenLockIsFree) {
+  FileLockGuard guard(lock_path_, std::chrono::seconds(30), []() { return true; });
+  EXPECT_TRUE(guard.IsHeld());
+}
+
 // =============================================================================
 // FileLockGuard (RAII) Tests
 // =============================================================================
@@ -144,79 +276,60 @@ TEST_F(FileLockTest, FileLockGuardReleasesOnDestruction) {
   EXPECT_TRUE(new_guard.IsHeld());
 }
 
-TEST_F(FileLockTest, FileLockGuardThrowsAfterMaxRetries) {
-  // Test that FileLockGuard throws after max_retries when there's a race condition
-  // where another process keeps beating us to the lock after we break it.
-  //
-  // This test simulates the race by having multiple threads compete for the lock
-  // with very short timeouts, ensuring that sometimes a thread will fail to acquire
-  // after breaking the stale lock because another thread beat it.
+TEST_F(FileLockTest, FileLockGuardThrowsWhenTheTimeoutExpires) {
+  FileLock owner(lock_path_);
+  ASSERT_TRUE(owner.Acquire());
 
-  constexpr int kNumCompetitors = 5;
-  constexpr int max_retries = 2;
-  auto short_timeout = std::chrono::milliseconds(100);  // Very short timeout to trigger racing
-
-  std::atomic<int> exceptions_thrown{0};
-  std::atomic<int> successful_acquisitions{0};
-
-  auto competitor = [&]() {
-    try {
-      FileLockGuard guard(
-          lock_path_, std::chrono::duration_cast<std::chrono::seconds>(short_timeout), max_retries);
-      // Hold the lock briefly to create contention
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      successful_acquisitions++;
-    } catch (const std::runtime_error& e) {
-      // Expected when max_retries exceeded due to race conditions
-      exceptions_thrown++;
-    }
-  };
-
-  std::vector<std::thread> threads;
-  threads.reserve(kNumCompetitors);
-  for (int i = 0; i < kNumCompetitors; ++i) {
-    threads.emplace_back(competitor);
+  try {
+    FileLockGuard waiter(lock_path_, std::chrono::seconds(1));
+    FAIL() << "Expected lock acquisition to fail";
+  } catch (const LockTimeoutError& error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("in 1s"), std::string::npos) << message;
+    EXPECT_NE(message.find(lock_path_.string()), std::string::npos) << message;
   }
+  EXPECT_TRUE(owner.IsHeld());
+}
 
-  for (auto& thread : threads) {
-    thread.join();
-  }
+TEST_F(FileLockTest, FileLockGuardTimeoutIsDistinctFromAnIoError) {
+  // A timeout means the holder can still finish. A caller must tell it apart from
+  // an I/O error, which a later request cannot clear.
+  FileLock owner(lock_path_);
+  ASSERT_TRUE(owner.Acquire());
 
-  // With racing and short timeouts, we expect some threads to succeed and possibly
-  // some to fail after max_retries. The key assertion is that we don't hang forever.
-  // At least some should succeed since the lock is eventually available.
-  EXPECT_GT(successful_acquisitions.load(), 0);
-  // All threads should have completed
-  EXPECT_EQ(successful_acquisitions.load() + exceptions_thrown.load(), kNumCompetitors);
+  EXPECT_THROW({ FileLockGuard waiter(lock_path_, std::chrono::seconds(1)); }, LockTimeoutError);
+}
+
+TEST_F(FileLockTest, FileLockGuardTimeoutIsTheWholeWait) {
+  // The timeout is the time until the error. It is not a per-attempt slice that the guard
+  // multiplies. Before this contract, the guard made 10 attempts of the full timeout each.
+  FileLock owner(lock_path_);
+  ASSERT_TRUE(owner.Acquire());
+
+  const auto timeout = std::chrono::seconds(2);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_THROW({ FileLockGuard waiter(lock_path_, timeout); }, LockTimeoutError);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  EXPECT_GE(elapsed, timeout);
+  EXPECT_LT(elapsed, timeout * 3) << "The guard must not multiply the timeout";
 }
 
 // =============================================================================
 // Timeout Tests
 // =============================================================================
 
-TEST_F(FileLockTest, TimeoutBreaksStaleLockAndAcquires) {
-  // First lock holds the lock
+TEST_F(FileLockTest, TimeoutDoesNotBreakLiveOwner) {
   FileLock first_lock(lock_path_);
-  bool first_acquired = first_lock.Acquire();
-  EXPECT_TRUE(first_acquired);
+  ASSERT_TRUE(first_lock.Acquire());
 
-  // Second lock should timeout, break the stale lock, and acquire
-  auto timeout = std::chrono::seconds(1);
-  FileLock second_lock(lock_path_, timeout);
-
-  // After timeout, lock breaking behavior kicks in:
-  // - Deletes the lock file and creates a new one
-  // - First lock is now holding an orphaned inode
-  // - Second lock acquires the new file
-  bool second_acquired = second_lock.Acquire();
-  EXPECT_TRUE(second_acquired);
-  EXPECT_TRUE(second_lock.IsHeld());
-
-  // First lock still thinks it's held (on orphaned inode)
+  FileLock second_lock(lock_path_, std::chrono::seconds(1));
+  EXPECT_FALSE(second_lock.Acquire());
+  EXPECT_FALSE(second_lock.IsHeld());
   EXPECT_TRUE(first_lock.IsHeld());
 
-  second_lock.Release();
   first_lock.Release();
+  EXPECT_TRUE(second_lock.Acquire());
 }
 
 TEST_F(FileLockTest, GetLockTimeoutFromEnvReturnsCachedDefaultTimeout) {
@@ -349,84 +462,295 @@ TEST_F(FileLockTest, OnlyOneThreadHoldsLockAtATime) {
   EXPECT_EQ(successful_results.load(), kNumThreads);
 }
 
-TEST_F(FileLockTest, WaiterBreaksStaleLockAndAcquires) {
-  // This test verifies that when a lock holder is taking too long (or crashed),
-  // a waiting thread can break the stale lock and acquire it.
+TEST_F(FileLockTest, ProcessExitReleasesLockWithoutUnlinking) {
+  int ready_pipe[2];
+  int exit_pipe[2];
+  ASSERT_EQ(pipe(ready_pipe), 0);
+  ASSERT_EQ(pipe(exit_pipe), 0);
 
-  std::atomic<bool> thread_a_acquired{false};
-  std::atomic<bool> thread_b_acquired{false};
-  std::atomic<bool> thread_a_should_exit{false};
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    close(ready_pipe[0]);
+    close(exit_pipe[1]);
+    FileLock lock(lock_path_);
+    if (!lock.Acquire()) _exit(2);
+    if (!WriteByte(ready_pipe[1], '1')) _exit(3);
+    close(ready_pipe[1]);
 
-  const auto kThreadBTimeout = std::chrono::seconds(1);
-
-  // Thread A: Acquires the lock and holds indefinitely (simulating crash/hang)
-  std::thread thread_a([&]() {
-    FileLock lock_a(lock_path_);
-    bool acquired = lock_a.Acquire();
-    thread_a_acquired = acquired;
-    EXPECT_TRUE(acquired);
-
-    // Hold the lock until told to exit (simulating a hung process)
-    while (!thread_a_should_exit.load()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    char exit_signal = '\0';
+    if (!ReadByteWithTimeout(
+            exit_pipe[0], &exit_signal,
+            std::chrono::duration_cast<std::chrono::milliseconds>(kChildExitTimeout)) ||
+        exit_signal != 'X') {
+      _exit(4);
     }
-    // Note: Thread A does NOT release the lock - simulating crash behavior
-    // The lock will be released when lock_a goes out of scope
-  });
-
-  // Wait for thread A to acquire
-  while (!thread_a_acquired.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    _exit(0);
   }
 
-  // Thread B: Waits with short timeout, should break stale lock and acquire
-  std::thread thread_b([&]() {
-    FileLock lock_b(lock_path_, kThreadBTimeout);
-    // This should: 1) wait for timeout, 2) break stale lock, 3) acquire
-    bool acquired = lock_b.Acquire();
-    thread_b_acquired = acquired;
-    EXPECT_TRUE(acquired);  // Thread B should successfully acquire after breaking
-    if (acquired) {
-      lock_b.Release();
-    }
-  });
+  close(ready_pipe[1]);
+  close(exit_pipe[0]);
+  ChildProcess child_process(child);
+  char ready = '\0';
+  const bool child_ready = ReadByteWithTimeout(
+      ready_pipe[0], &ready, std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout));
+  close(ready_pipe[0]);
+  ASSERT_TRUE(child_ready);
+  ASSERT_EQ(ready, '1');
 
-  // Wait for thread B to complete (should take ~1s for timeout + acquire)
-  thread_b.join();
+  struct stat original_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &original_stat), 0);
 
-  // Signal thread A to exit
-  thread_a_should_exit = true;
-  thread_a.join();
+  const int contender_fd = open(lock_path_.c_str(), O_RDWR);
+  ASSERT_GE(contender_fd, 0);
+  const int flock_result = flock(contender_fd, LOCK_EX | LOCK_NB);
+  const int flock_errno = errno;
+  EXPECT_EQ(flock_result, -1);
+  EXPECT_TRUE(flock_errno == EWOULDBLOCK || flock_errno == EAGAIN);
+  close(contender_fd);
 
-  // Verify both threads acquired their locks (A acquired, B broke A's lock and acquired)
-  EXPECT_TRUE(thread_a_acquired.load());
-  EXPECT_TRUE(thread_b_acquired.load());
+  ASSERT_TRUE(WriteByte(exit_pipe[1], 'X'));
+  close(exit_pipe[1]);
+
+  int status = 0;
+  ASSERT_TRUE(child_process.WaitForExit(
+      std::chrono::duration_cast<std::chrono::milliseconds>(kChildExitTimeout), &status));
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+
+  struct stat exited_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &exited_stat), 0);
+  EXPECT_EQ(original_stat.st_dev, exited_stat.st_dev);
+  EXPECT_EQ(original_stat.st_ino, exited_stat.st_ino);
+
+  FileLock successor(lock_path_, std::chrono::seconds(1));
+  EXPECT_TRUE(successor.Acquire());
+  EXPECT_TRUE(successor.IsHeld());
 }
 
-// =============================================================================
-// Multi-process Tests (Simulated via multiple FileLock instances)
-// =============================================================================
+TEST_F(FileLockTest, ExecDoesNotInheritLock) {
+  int ready_pipe[2];
+  ASSERT_EQ(pipe(ready_pipe), 0);
 
-TEST_F(FileLockTest, SecondProcessBreaksFirstProcessLock) {
-  // Simulate two processes with separate FileLock instances
-  // Process 2 times out and breaks process 1's lock
-  FileLock process1_lock(lock_path_);
-  FileLock process2_lock(lock_path_, std::chrono::seconds(1));
+  const pid_t child_pid = fork();
+  ASSERT_GE(child_pid, 0);
+  if (child_pid == 0) {
+    close(ready_pipe[0]);
+    FileLock owner(lock_path_);
+    if (!owner.Acquire()) {
+      _exit(2);
+    }
+    if (!WriteByte(ready_pipe[1], 'R')) {
+      _exit(3);
+    }
+    close(ready_pipe[1]);
+    execl("/bin/sleep", "sleep", "30", nullptr);
+    _exit(4);
+  }
 
-  // Process 1 acquires
-  bool p1_acquired = process1_lock.Acquire();
-  EXPECT_TRUE(p1_acquired);
+  close(ready_pipe[1]);
+  ChildProcess child_process(child_pid);
+  char ready = '\0';
+  ASSERT_TRUE(ReadByteWithTimeout(
+      ready_pipe[0], &ready, std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout)));
+  close(ready_pipe[0]);
+  ASSERT_EQ(ready, 'R');
+  ASSERT_TRUE(WaitForExecutable(
+      child_pid, "/sleep", std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout)));
 
-  // Process 2 should timeout, break the stale lock, and acquire
-  bool p2_acquired = process2_lock.Acquire();
-  EXPECT_TRUE(p2_acquired);
+  FileLock successor(lock_path_, std::chrono::seconds(1));
+  EXPECT_TRUE(successor.Acquire());
+}
 
-  // Both processes think they hold their locks (different inodes)
-  EXPECT_TRUE(process1_lock.IsHeld());
-  EXPECT_TRUE(process2_lock.IsHeld());
+TEST_F(FileLockTest, LiveOwnerKeepsSoleWriterAndAllWaitersReuseArtifact) {
+  constexpr int kNumWaiters = 3;
+  const auto artifact_path = temp_dir_->fs_path() / "compiled.neff";
+  const auto artifact_temp_path = temp_dir_->fs_path() / "compiled.neff.tmp";
+  const auto writer_log_path = temp_dir_->fs_path() / "writers.log";
+  constexpr char kArtifactContents[] = "compiled-by-owner";
 
-  process1_lock.Release();
-  process2_lock.Release();
+  int sync_pipes[kNumWaiters][2];
+  int ready_pipe[2];
+  for (int i = 0; i < kNumWaiters; i++) {
+    ASSERT_EQ(pipe(sync_pipes[i]), 0);
+  }
+  ASSERT_EQ(pipe(ready_pipe), 0);
+
+  std::vector<std::unique_ptr<ChildProcess>> waiters;
+  waiters.reserve(kNumWaiters);
+  for (int waiter_id = 0; waiter_id < kNumWaiters; ++waiter_id) {
+    const auto waiter_suffix = std::to_string(waiter_id);
+    const auto wait_log_path = temp_dir_->fs_path() / ("wait-" + waiter_suffix + ".log");
+    const auto reuse_marker_path = temp_dir_->fs_path() / ("waiter-" + waiter_suffix + ".reused");
+    auto& logger = torch_neuronx::NeuronLogger::getInstance();
+    // WARNING is the default level. The wait must stay visible there.
+    logger.setLogLevel(torch_neuronx::LogLevel::WARNING);
+    logger.setLogFile(wait_log_path.string());
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+      for (int i = 0; i < kNumWaiters; i++) {
+        close(sync_pipes[i][1]);
+      }
+      close(ready_pipe[0]);
+      for (int i = 0; i < kNumWaiters; i++) {
+        if (i != waiter_id) {
+          close(sync_pipes[i][0]);
+        }
+      }
+
+      char start = '\0';
+      if (!ReadByteWithTimeout(
+              sync_pipes[waiter_id][0], &start,
+              std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout)) ||
+          start != 'S') {
+        _exit(2);
+      }
+      close(sync_pipes[waiter_id][0]);
+
+      if (!WriteByte(ready_pipe[1], static_cast<char>('0' + waiter_id))) {
+        _exit(3);
+      }
+      close(ready_pipe[1]);
+
+      try {
+        // The timeout must exceed the time the owner holds the lock. The owner releases
+        // as soon as every waiter reports the wait, so this test does not take 10s.
+        FileLockGuard waiter(lock_path_, std::chrono::seconds(10));
+        if (!waiter.IsHeld()) {
+          _exit(4);
+        }
+
+        std::ifstream wait_log(wait_log_path);
+        const std::string wait_contents{std::istreambuf_iterator<char>(wait_log),
+                                        std::istreambuf_iterator<char>()};
+        if (wait_contents.find("Waiting for the lock") == std::string::npos) {
+          _exit(5);
+        }
+
+        std::ifstream artifact(artifact_path);
+        if (!artifact) {
+          {
+            std::ofstream writers(writer_log_path, std::ios::app);
+            writers << "waiter-" << waiter_id << '\n';
+          }
+          {
+            std::ofstream duplicate_artifact(artifact_path);
+            duplicate_artifact << "compiled-by-waiter-" << waiter_id << '\n';
+          }
+          _exit(6);
+        }
+
+        std::string contents;
+        std::getline(artifact, contents);
+        if (contents != kArtifactContents) {
+          _exit(7);
+        }
+
+        std::ofstream reuse_marker(reuse_marker_path);
+        reuse_marker << contents << '\n';
+        if (!reuse_marker.good()) {
+          _exit(8);
+        }
+      } catch (...) {
+        _exit(9);
+      }
+      _exit(0);
+    }
+    logger.setLogFile("");
+    waiters.push_back(std::make_unique<ChildProcess>(child));
+  }
+
+  for (int i = 0; i < kNumWaiters; i++) {
+    close(sync_pipes[i][0]);
+  }
+  close(ready_pipe[1]);
+
+  FileLock owner(lock_path_);
+  ASSERT_TRUE(owner.Acquire());
+  struct stat original_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &original_stat), 0);
+
+  for (int waiter_id = 0; waiter_id < kNumWaiters; ++waiter_id) {
+    ASSERT_TRUE(WriteByte(sync_pipes[waiter_id][1], 'S'));
+  }
+  for (int i = 0; i < kNumWaiters; i++) {
+    close(sync_pipes[i][1]);
+  }
+
+  std::array<bool, kNumWaiters> waiter_ready{};
+  for (int i = 0; i < kNumWaiters; ++i) {
+    char ready = '\0';
+    ASSERT_TRUE(ReadByteWithTimeout(
+        ready_pipe[0], &ready, std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout)));
+    const int waiter_id = ready - '0';
+    ASSERT_GE(waiter_id, 0);
+    ASSERT_LT(waiter_id, kNumWaiters);
+    ASSERT_FALSE(waiter_ready[waiter_id]);
+    waiter_ready[waiter_id] = true;
+  }
+  close(ready_pipe[0]);
+
+  for (int waiter_id = 0; waiter_id < kNumWaiters; ++waiter_id) {
+    const auto wait_log_path =
+        temp_dir_->fs_path() / ("wait-" + std::to_string(waiter_id) + ".log");
+    ASSERT_TRUE(
+        WaitForFileContents(wait_log_path, "Waiting for the lock",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout)));
+  }
+
+  struct stat contended_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &contended_stat), 0);
+  EXPECT_EQ(original_stat.st_dev, contended_stat.st_dev);
+  EXPECT_EQ(original_stat.st_ino, contended_stat.st_ino);
+
+  {
+    std::ofstream artifact(artifact_temp_path);
+    ASSERT_TRUE(artifact.is_open());
+    artifact << kArtifactContents << '\n';
+    ASSERT_TRUE(artifact.good());
+  }
+  std::error_code rename_error;
+  std::filesystem::rename(artifact_temp_path, artifact_path, rename_error);
+  ASSERT_FALSE(rename_error) << rename_error.message();
+  {
+    std::ofstream writers(writer_log_path, std::ios::app);
+    ASSERT_TRUE(writers.is_open());
+    writers << "owner\n";
+    ASSERT_TRUE(writers.good());
+  }
+  owner.Release();
+
+  for (int waiter_id = 0; waiter_id < kNumWaiters; ++waiter_id) {
+    int status = 0;
+    ASSERT_TRUE(waiters[waiter_id]->WaitForExit(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kChildExitTimeout), &status));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "waiter " << waiter_id;
+
+    const auto reuse_marker_path =
+        temp_dir_->fs_path() / ("waiter-" + std::to_string(waiter_id) + ".reused");
+    std::ifstream reuse_marker(reuse_marker_path);
+    std::string reused_contents;
+    std::getline(reuse_marker, reused_contents);
+    EXPECT_EQ(reused_contents, kArtifactContents) << "waiter " << waiter_id;
+  }
+
+  std::ifstream artifact(artifact_path);
+  std::string artifact_contents;
+  std::getline(artifact, artifact_contents);
+  EXPECT_EQ(artifact_contents, kArtifactContents);
+
+  std::ifstream writers(writer_log_path);
+  const std::string writer_contents{std::istreambuf_iterator<char>(writers),
+                                    std::istreambuf_iterator<char>()};
+  EXPECT_EQ(writer_contents, "owner\n");
+
+  struct stat final_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &final_stat), 0);
+  EXPECT_EQ(original_stat.st_dev, final_stat.st_dev);
+  EXPECT_EQ(original_stat.st_ino, final_stat.st_ino);
 }
 
 TEST_F(FileLockTest, StaleLockFileDoesNotBlockNewLock) {
@@ -519,84 +843,139 @@ TEST_F(FileLockTest, InodeValidationRecoveryOnMismatch) {
   lock.Release();
 }
 
-TEST_F(FileLockTest, TimeoutRaceOnlyOneCanonicalHolder) {
-  // This test verifies the behavior when multiple processes race to break a stale lock.
-  // Due to inherent TOCTOU race in inode validation, multiple processes may report
-  // IsHeld() = true (some holding orphaned inodes). This is acceptable because:
+TEST_F(FileLockTest, WaitMovesToAReplacementLockFile) {
+  // Another process can replace the lock file while this process waits on a busy inode.
+  // One Acquire() call must move to the new file. This recovery is what the removed retry
+  // loop gave, and it must not need a second acquisition.
   //
-  // 1. Only one process holds the flock on the canonical file at any instant
-  // 2. The double-check pattern (check cache before/after lock) prevents duplicate work
-  // 3. FileLockGuard retries handle Acquire() returning false
-  //
-  // This test verifies that exactly one FileLock holds the canonical file's lock.
+  // The test gates on the log instead of on a sleep, because the waiter must already hold a
+  // descriptor on the original inode before the replacement. The gate reports the first
+  // backoff, so it does not depend on the timeout. The timeout only caps the cost of a
+  // regression, and the whole target must stay inside its Bazel "short" limit.
+  const auto kTimeout = std::chrono::seconds(10);
+  const auto log_path = temp_dir_->fs_path() / "replacement.log";
+  const auto kLogTimeout = std::chrono::duration_cast<std::chrono::milliseconds>(kIpcTimeout);
 
-  constexpr int kNumProcesses = 5;
+  // This holder keeps the original inode. Its lock does not guard a replacement file.
+  // Acquire before the log redirect, so a failure here cannot leave the redirect in place.
+  FileLock orphaned_holder(lock_path_);
+  ASSERT_TRUE(orphaned_holder.Acquire());
+
+  auto& logger = torch_neuronx::NeuronLogger::getInstance();
+  logger.setLogLevel(torch_neuronx::LogLevel::DEBUG);
+  logger.setLogFile(log_path.string());
+
+  FileLock waiter(lock_path_, kTimeout);
+  std::atomic<bool> acquired{false};
+  // Acquire() throws on an I/O error. Catch it here, because an exception that leaves this
+  // thread would end the whole test binary.
+  std::atomic<bool> threw{false};
+  std::thread waiter_thread([&]() {
+    try {
+      acquired = waiter.Acquire();
+    } catch (...) {
+      threw = true;
+    }
+  });
+
+  // The first contention report proves that the waiter opened the original file and that
+  // flock() failed on it. Only then can the replacement exercise the recovery path.
+  const bool waiter_blocked =
+      WaitForFileContents(log_path, "Lock contention, retrying", kLogTimeout);
+
+  // Replace the lock file. The replacement carries no lock, so the canonical lock is free.
+  std::filesystem::remove(lock_path_);
+  {
+    std::ofstream replacement(lock_path_);
+    replacement << "replacement";
+  }
+
+  waiter_thread.join();
+  logger.setLogFile("");
+  logger.setLogLevel(torch_neuronx::LogLevel::WARNING);
+
+  ASSERT_FALSE(threw.load()) << "Acquire() raised an I/O error";
+  ASSERT_TRUE(waiter_blocked) << "The waiter never blocked on the original inode";
+  EXPECT_TRUE(acquired.load()) << "The waiter stayed on the orphaned inode";
+  EXPECT_TRUE(waiter.IsHeld());
+  EXPECT_TRUE(orphaned_holder.IsHeld());
+
+  // The recovery path must be the reason the waiter acquired. Without this check the test
+  // passes when the waiter opens the replacement directly and never recovers.
+  std::ifstream log(log_path);
+  const std::string log_contents{std::istreambuf_iterator<char>(log),
+                                 std::istreambuf_iterator<char>()};
+  EXPECT_NE(log_contents.find("Lock file replaced during the wait"), std::string::npos)
+      << "Acquire() did not move to the replacement file";
+
+  waiter.Release();
+}
+
+TEST_F(FileLockTest, ContendedTimeoutsPreserveCanonicalOwner) {
+  constexpr int kNumWaiters = 5;
   const auto kShortTimeout = std::chrono::seconds(1);
 
-  // Create a lock that will be held to force all "processes" into the timeout path
   FileLock initial_holder(lock_path_);
   ASSERT_TRUE(initial_holder.Acquire());
+  struct stat original_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &original_stat), 0);
 
-  // Create all FileLock instances (simulating separate processes)
   std::vector<std::unique_ptr<FileLock>> locks;
-  locks.reserve(kNumProcesses);
-  for (int i = 0; i < kNumProcesses; ++i) {
+  locks.reserve(kNumWaiters);
+  for (int i = 0; i < kNumWaiters; ++i) {
     locks.push_back(std::make_unique<FileLock>(lock_path_, kShortTimeout));
   }
 
   std::atomic<bool> start_race{false};
-  std::vector<std::atomic<bool>> acquired(kNumProcesses);
-  for (int i = 0; i < kNumProcesses; ++i) {
+  std::atomic<int> acquisition_errors{0};
+  std::vector<std::atomic<bool>> acquired(kNumWaiters);
+  for (int i = 0; i < kNumWaiters; ++i) {
     acquired[i] = false;
   }
 
-  // Start all threads simultaneously to maximize race conditions
   std::vector<std::thread> threads;
-  threads.reserve(kNumProcesses);
-  for (int i = 0; i < kNumProcesses; ++i) {
+  threads.reserve(kNumWaiters);
+  for (int i = 0; i < kNumWaiters; ++i) {
     threads.emplace_back([&, i]() {
-      // Wait for start signal
       while (!start_race.load()) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
       }
-      // Try to acquire - will timeout and race to break the stale lock
-      acquired[i] = locks[i]->Acquire();
+      try {
+        acquired[i] = locks[i]->Acquire();
+      } catch (...) {
+        acquisition_errors++;
+      }
     });
   }
 
-  // Start the race (initial_holder still held - threads will timeout)
   start_race = true;
-
-  // Wait for all threads to complete (they will timeout after 1s each)
   for (auto& thread : threads) {
     thread.join();
   }
 
-  // Exactly one FileLock should hold the canonical file's lock.
-  // We verify this by trying to get an exclusive lock on the canonical file.
+  EXPECT_EQ(acquisition_errors.load(), 0);
+  int success_count = 0;
+  for (int i = 0; i < kNumWaiters; ++i) {
+    success_count += acquired[i].load() ? 1 : 0;
+  }
+  EXPECT_EQ(success_count, 0);
+
+  struct stat contended_stat;
+  ASSERT_EQ(stat(lock_path_.c_str(), &contended_stat), 0);
+  EXPECT_EQ(original_stat.st_dev, contended_stat.st_dev);
+  EXPECT_EQ(original_stat.st_ino, contended_stat.st_ino);
+
   int test_fd = open(lock_path_.c_str(), O_RDWR);
   ASSERT_GE(test_fd, 0) << "Failed to open lock file for verification";
-
-  int flock_result = flock(test_fd, LOCK_EX | LOCK_NB);
-  // flock returns -1 and sets errno to EWOULDBLOCK/EAGAIN when lock is held
+  const int flock_result = flock(test_fd, LOCK_EX | LOCK_NB);
+  const int flock_errno = errno;
   EXPECT_EQ(flock_result, -1);
-  EXPECT_TRUE(errno == EWOULDBLOCK || errno == EAGAIN);
-
+  EXPECT_TRUE(flock_errno == EWOULDBLOCK || flock_errno == EAGAIN);
   close(test_fd);
 
-  // At least one should have succeeded (may be more due to TOCTOU race)
-  int success_count = 0;
-  for (int i = 0; i < kNumProcesses; ++i) {
-    if (acquired[i].load()) {
-      success_count++;
-    }
-  }
-  EXPECT_GE(success_count, 1);
-
-  // Clean up
-  for (auto& lock : locks) {
-    lock->Release();
-  }
+  initial_holder.Release();
+  EXPECT_TRUE(locks.front()->Acquire());
+  locks.front()->Release();
 }
 
 // =============================================================================

@@ -398,8 +398,11 @@ getBroadcastResultShape(PatternRewriter &rewriter, Operation *op,
   }
   std::reverse(bcastSizes.begin(), bcastSizes.end());
   std::reverse(bcastSizeTensors.begin(), bcastSizeTensors.end());
+  auto bcastShapeType = RankedTensorType::get(
+      {maxRank}, rewriter.getIntegerType(dimSizeIndexBits));
   return std::pair<Value, SmallVector<int64_t>>(
-      tensor::FromElementsOp::create(rewriter, op->getLoc(), bcastSizeTensors)
+      tensor::FromElementsOp::create(rewriter, op->getLoc(), bcastShapeType,
+                                     bcastSizeTensors)
           .getResult(),
       bcastSizes);
 }

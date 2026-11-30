@@ -56,13 +56,12 @@ func.func @forward(%arg0: !torch.vtensor<[?,?],si64>, %arg1: !torch.vtensor<[?,?
 // CHECK:           %[[VAL_19:.*]] = arith.constant 1 : index
 // CHECK:           %[[VAL_20:.*]] = tensor.from_elements %[[VAL_10]], %[[VAL_12]], %[[VAL_19]] : tensor<3xindex>
 // CHECK:           %[[VAL_21:.*]] = stablehlo.dynamic_reshape %[[VAL_4]], %[[VAL_20]] : (tensor<3x6xi64>, tensor<3xindex>) -> tensor<3x6x1xi64>
-// CHECK:           %[[VAL_22:.*]] = stablehlo.dynamic_iota %[[VAL_20]], dim = 1 : (tensor<3xindex>) -> tensor<3x6x1xi64>
-// CHECK:           %[[VAL_23:.*]] = stablehlo.concatenate %[[VAL_21]], %[[VAL_22]], dim = 2 : (tensor<3x6x1xi64>, tensor<3x6x1xi64>) -> tensor<3x6x2xi64>
-// CHECK:           %[[VAL_24:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_23]], %[[VAL_18]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 2>, unique_indices = false}> ({
+// CHECK:           %[[VAL_23:.*]] = stablehlo.concatenate %[[VAL_21]], dim = 2 : (tensor<3x6x1xi64>) -> tensor<3x6x1xi64>
+// CHECK:           %[[VAL_24:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_23]], %[[VAL_18]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], input_batching_dims = [1], scatter_indices_batching_dims = [1], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_25:.*]]: tensor<f32>, %[[VAL_26:.*]]: tensor<f32>):
 // CHECK:             %[[VAL_27:.*]] = stablehlo.add %[[VAL_25]], %[[VAL_26]] : tensor<f32>
 // CHECK:             stablehlo.return %[[VAL_27]] : tensor<f32>
-// CHECK:           }) : (tensor<5x6xf32>, tensor<3x6x2xi64>, tensor<3x6xf32>) -> tensor<5x6xf32>
+// CHECK:           }) : (tensor<5x6xf32>, tensor<3x6x1xi64>, tensor<3x6xf32>) -> tensor<5x6xf32>
 // CHECK:           %[[VAL_28:.*]] = torch_c.from_builtin_tensor %[[VAL_29:.*]] : tensor<5x6xf32> -> !torch.vtensor<[5,6],f32>
 // CHECK:           return %[[VAL_28]] : !torch.vtensor<[5,6],f32>
 // CHECK:         }
@@ -98,20 +97,18 @@ func.func @test_scatter_reduce_sum(%arg0: !torch.vtensor<[5,6],f32>, %arg1: !tor
 // CHECK:           %[[VAL_20:.*]] = stablehlo.real_dynamic_slice %[[VAL_3]], %[[VAL_17]], %[[VAL_19]], %[[VAL_18]] : (tensor<3x6x5xf32>, tensor<3xindex>, tensor<3xindex>, tensor<3xindex>) -> tensor<3x6x5xf32>
 // CHECK:           %[[VAL_21:.*]] = arith.constant 1 : index
 // CHECK:           %[[VAL_22:.*]] = tensor.from_elements %[[VAL_10]], %[[VAL_12]], %[[VAL_14]], %[[VAL_21]] : tensor<4xindex>
-// CHECK:           %[[VAL_23:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 0 : (tensor<4xindex>) -> tensor<3x6x5x1xi64>
 // CHECK:           %[[VAL_24:.*]] = stablehlo.dynamic_reshape %[[VAL_4]], %[[VAL_22]] : (tensor<3x6x5xi64>, tensor<4xindex>) -> tensor<3x6x5x1xi64>
-// CHECK:           %[[VAL_25:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 2 : (tensor<4xindex>) -> tensor<3x6x5x1xi64>
-// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_23]], %[[VAL_24]], %[[VAL_25]], dim = 3 : (tensor<3x6x5x1xi64>, tensor<3x6x5x1xi64>, tensor<3x6x5x1xi64>) -> tensor<3x6x5x3xi64>
+// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_24]], dim = 3 : (tensor<3x6x5x1xi64>) -> tensor<3x6x5x1xi64>
 // CHECK:           %[[VAL_27:.*]] = "chlo.constant_like"(%[[VAL_20]]) <{value = 1.000000e+00 : f32}> : (tensor<3x6x5xf32>) -> tensor<3x6x5xf32>
-// CHECK:           %[[VAL_28:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_27]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 3>, unique_indices = false}> ({
+// CHECK:           %[[VAL_28:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_27]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [1], input_batching_dims = [0, 2], scatter_indices_batching_dims = [0, 2], scatter_dims_to_operand_dims = [1], index_vector_dim = 3>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_29:.*]]: tensor<f32>, %[[VAL_30:.*]]: tensor<f32>):
 // CHECK:             stablehlo.return %[[VAL_30]] : tensor<f32>
-// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x6x5x3xi64>, tensor<3x6x5xf32>) -> tensor<3x4x5xf32>
-// CHECK:           %[[VAL_31:.*]] = "stablehlo.scatter"(%[[VAL_32:.*]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 3>, unique_indices = false}> ({
+// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x6x5x1xi64>, tensor<3x6x5xf32>) -> tensor<3x4x5xf32>
+// CHECK:           %[[VAL_31:.*]] = "stablehlo.scatter"(%[[VAL_32:.*]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [1], input_batching_dims = [0, 2], scatter_indices_batching_dims = [0, 2], scatter_dims_to_operand_dims = [1], index_vector_dim = 3>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_33:.*]]: tensor<f32>, %[[VAL_34:.*]]: tensor<f32>):
 // CHECK:             %[[VAL_35:.*]] = stablehlo.multiply %[[VAL_33]], %[[VAL_34]] : tensor<f32>
 // CHECK:             stablehlo.return %[[VAL_35]] : tensor<f32>
-// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x6x5x3xi64>, tensor<3x6x5xf32>) -> tensor<3x4x5xf32>
+// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x6x5x1xi64>, tensor<3x6x5xf32>) -> tensor<3x4x5xf32>
 // CHECK:           %[[VAL_36:.*]] = torch_c.from_builtin_tensor %[[VAL_37:.*]] : tensor<3x4x5xf32> -> !torch.vtensor<[3,4,5],f32>
 // CHECK:           return %[[VAL_36]] : !torch.vtensor<[3,4,5],f32>
 // CHECK:         }
@@ -200,20 +197,18 @@ func.func @test_scatter_reduce_mean(%arg0: !torch.vtensor<[8],f32>, %arg1: !torc
 // CHECK:           %[[VAL_20:.*]] = stablehlo.real_dynamic_slice %[[VAL_3]], %[[VAL_17]], %[[VAL_19]], %[[VAL_18]] : (tensor<3x4x10xf32>, tensor<3xindex>, tensor<3xindex>, tensor<3xindex>) -> tensor<3x4x10xf32>
 // CHECK:           %[[VAL_21:.*]] = arith.constant 1 : index
 // CHECK:           %[[VAL_22:.*]] = tensor.from_elements %[[VAL_10]], %[[VAL_12]], %[[VAL_14]], %[[VAL_21]] : tensor<4xindex>
-// CHECK:           %[[VAL_23:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 0 : (tensor<4xindex>) -> tensor<3x4x10x1xi64>
-// CHECK:           %[[VAL_24:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 1 : (tensor<4xindex>) -> tensor<3x4x10x1xi64>
 // CHECK:           %[[VAL_25:.*]] = stablehlo.dynamic_reshape %[[VAL_4]], %[[VAL_22]] : (tensor<3x4x10xi64>, tensor<4xindex>) -> tensor<3x4x10x1xi64>
-// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_23]], %[[VAL_24]], %[[VAL_25]], dim = 3 : (tensor<3x4x10x1xi64>, tensor<3x4x10x1xi64>, tensor<3x4x10x1xi64>) -> tensor<3x4x10x3xi64>
+// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_25]], dim = 3 : (tensor<3x4x10x1xi64>) -> tensor<3x4x10x1xi64>
 // CHECK:           %[[VAL_27:.*]] = "chlo.constant_like"(%[[VAL_20]]) <{value = 0xFF800000 : f32}> : (tensor<3x4x10xf32>) -> tensor<3x4x10xf32>
-// CHECK:           %[[VAL_28:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_27]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 3>, unique_indices = false}> ({
+// CHECK:           %[[VAL_28:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_27]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [2], input_batching_dims = [0, 1], scatter_indices_batching_dims = [0, 1], scatter_dims_to_operand_dims = [2], index_vector_dim = 3>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_29:.*]]: tensor<f32>, %[[VAL_30:.*]]: tensor<f32>):
 // CHECK:             stablehlo.return %[[VAL_30]] : tensor<f32>
-// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x4x10x3xi64>, tensor<3x4x10xf32>) -> tensor<3x4x5xf32>
-// CHECK:           %[[VAL_31:.*]] = "stablehlo.scatter"(%[[VAL_32:.*]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 3>, unique_indices = false}> ({
+// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x4x10x1xi64>, tensor<3x4x10xf32>) -> tensor<3x4x5xf32>
+// CHECK:           %[[VAL_31:.*]] = "stablehlo.scatter"(%[[VAL_32:.*]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [2], input_batching_dims = [0, 1], scatter_indices_batching_dims = [0, 1], scatter_dims_to_operand_dims = [2], index_vector_dim = 3>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_33:.*]]: tensor<f32>, %[[VAL_34:.*]]: tensor<f32>):
 // CHECK:             %[[VAL_35:.*]] = stablehlo.maximum %[[VAL_33]], %[[VAL_34]] : tensor<f32>
 // CHECK:             stablehlo.return %[[VAL_35]] : tensor<f32>
-// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x4x10x3xi64>, tensor<3x4x10xf32>) -> tensor<3x4x5xf32>
+// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x4x10x1xi64>, tensor<3x4x10xf32>) -> tensor<3x4x5xf32>
 // CHECK:           %[[VAL_36:.*]] = torch_c.from_builtin_tensor %[[VAL_37:.*]] : tensor<3x4x5xf32> -> !torch.vtensor<[3,4,5],f32>
 // CHECK:           return %[[VAL_36]] : !torch.vtensor<[3,4,5],f32>
 // CHECK:         }
@@ -249,15 +244,13 @@ func.func @test_scatter_reduce_amax(%arg0: !torch.vtensor<[3,4,5],f32>, %arg1: !
 // CHECK:           %[[VAL_20:.*]] = stablehlo.real_dynamic_slice %[[VAL_3]], %[[VAL_17]], %[[VAL_19]], %[[VAL_18]] : (tensor<3x10x5xf32>, tensor<3xindex>, tensor<3xindex>, tensor<3xindex>) -> tensor<3x10x5xf32>
 // CHECK:           %[[VAL_21:.*]] = arith.constant 1 : index
 // CHECK:           %[[VAL_22:.*]] = tensor.from_elements %[[VAL_10]], %[[VAL_12]], %[[VAL_14]], %[[VAL_21]] : tensor<4xindex>
-// CHECK:           %[[VAL_23:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 0 : (tensor<4xindex>) -> tensor<3x10x5x1xi64>
 // CHECK:           %[[VAL_24:.*]] = stablehlo.dynamic_reshape %[[VAL_4]], %[[VAL_22]] : (tensor<3x10x5xi64>, tensor<4xindex>) -> tensor<3x10x5x1xi64>
-// CHECK:           %[[VAL_25:.*]] = stablehlo.dynamic_iota %[[VAL_22]], dim = 2 : (tensor<4xindex>) -> tensor<3x10x5x1xi64>
-// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_23]], %[[VAL_24]], %[[VAL_25]], dim = 3 : (tensor<3x10x5x1xi64>, tensor<3x10x5x1xi64>, tensor<3x10x5x1xi64>) -> tensor<3x10x5x3xi64>
-// CHECK:           %[[VAL_27:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 3>, unique_indices = false}> ({
+// CHECK:           %[[VAL_26:.*]] = stablehlo.concatenate %[[VAL_24]], dim = 3 : (tensor<3x10x5x1xi64>) -> tensor<3x10x5x1xi64>
+// CHECK:           %[[VAL_27:.*]] = "stablehlo.scatter"(%[[VAL_5]], %[[VAL_26]], %[[VAL_20]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [1], input_batching_dims = [0, 2], scatter_indices_batching_dims = [0, 2], scatter_dims_to_operand_dims = [1], index_vector_dim = 3>, unique_indices = false}> ({
 // CHECK:           ^bb0(%[[VAL_28:.*]]: tensor<f32>, %[[VAL_29:.*]]: tensor<f32>):
 // CHECK:             %[[VAL_30:.*]] = stablehlo.minimum %[[VAL_28]], %[[VAL_29]] : tensor<f32>
 // CHECK:             stablehlo.return %[[VAL_30]] : tensor<f32>
-// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x10x5x3xi64>, tensor<3x10x5xf32>) -> tensor<3x4x5xf32>
+// CHECK:           }) : (tensor<3x4x5xf32>, tensor<3x10x5x1xi64>, tensor<3x10x5xf32>) -> tensor<3x4x5xf32>
 // CHECK:           %[[VAL_31:.*]] = torch_c.from_builtin_tensor %[[VAL_32:.*]] : tensor<3x4x5xf32> -> !torch.vtensor<[3,4,5],f32>
 // CHECK:           return %[[VAL_31]] : !torch.vtensor<[3,4,5],f32>
 // CHECK:         }
@@ -293,6 +286,42 @@ func.func @test_scatter_src_rank0(%arg0: !torch.vtensor<[],f32>, %arg1: !torch.v
   %int0 = torch.constant.int 0
   %0 = torch.aten.scatter.src %arg0, %int0, %arg1, %arg2 : !torch.vtensor<[],f32>, !torch.int, !torch.vtensor<[],si64>, !torch.vtensor<[],f32> -> !torch.vtensor<[],f32>
   return %0 : !torch.vtensor<[],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.scatter$batched(
+// CHECK-NOT:     stablehlo.dynamic_iota
+// CHECK:         stablehlo.concatenate
+// CHECK:         "stablehlo.scatter"{{.*}}inserted_window_dims = [1], input_batching_dims = [0, 2, 3], scatter_indices_batching_dims = [0, 2, 3], scatter_dims_to_operand_dims = [1], index_vector_dim = 4
+func.func @torch.aten.scatter$batched(%arg0: !torch.vtensor<[2,8,1,4],f32>, %arg1: !torch.vtensor<[2,3,1,4],si64>, %arg2: !torch.vtensor<[2,3,1,4],f32>) -> !torch.vtensor<[2,8,1,4],f32> {
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.scatter.src %arg0, %int1, %arg1, %arg2 : !torch.vtensor<[2,8,1,4],f32>, !torch.int, !torch.vtensor<[2,3,1,4],si64>, !torch.vtensor<[2,3,1,4],f32> -> !torch.vtensor<[2,8,1,4],f32>
+  return %0 : !torch.vtensor<[2,8,1,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.scatter$mismatched_batch(
+// CHECK:         stablehlo.dynamic_iota
+// CHECK:         stablehlo.concatenate
+// CHECK:         "stablehlo.scatter"{{.*}}inserted_window_dims = [0, 1], input_batching_dims = [2], scatter_indices_batching_dims = [2], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 3
+func.func @torch.aten.scatter$mismatched_batch(%arg0: !torch.vtensor<[3,8,4],f32>, %arg1: !torch.vtensor<[2,5,4],si64>, %arg2: !torch.vtensor<[2,5,4],f32>) -> !torch.vtensor<[3,8,4],f32> {
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.scatter.src %arg0, %int1, %arg1, %arg2 : !torch.vtensor<[3,8,4],f32>, !torch.int, !torch.vtensor<[2,5,4],si64>, !torch.vtensor<[2,5,4],f32> -> !torch.vtensor<[3,8,4],f32>
+  return %0 : !torch.vtensor<[3,8,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.scatter$dynamic_batch(
+// CHECK:         stablehlo.dynamic_iota
+// CHECK:         stablehlo.concatenate
+// CHECK:         "stablehlo.scatter"{{.*}}inserted_window_dims = [0, 1], input_batching_dims = [2], scatter_indices_batching_dims = [2], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 3
+func.func @torch.aten.scatter$dynamic_batch(%arg0: !torch.vtensor<[?,8,4],f32>, %arg1: !torch.vtensor<[?,3,4],si64>, %arg2: !torch.vtensor<[?,3,4],f32>) -> !torch.vtensor<[?,8,4],f32> {
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.scatter.src %arg0, %int1, %arg1, %arg2 : !torch.vtensor<[?,8,4],f32>, !torch.int, !torch.vtensor<[?,3,4],si64>, !torch.vtensor<[?,3,4],f32> -> !torch.vtensor<[?,8,4],f32>
+  return %0 : !torch.vtensor<[?,8,4],f32>
 }
 
 // -----
@@ -339,6 +368,22 @@ func.func @torch.aten.slice_scatter$all_static(%arg0: !torch.vtensor<[8,4],f32>,
   %int1 = torch.constant.int 1
   %0 = torch.aten.slice_scatter %arg0, %arg1, %int0, %int2, %int4, %int1 : !torch.vtensor<[8,4],f32>, !torch.vtensor<[2,4],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[8,4],f32>
   return %0 : !torch.vtensor<[8,4],f32>
+}
+
+// -----
+
+// The src dtype differs from the self dtype. Convert src to the self dtype.
+// CHECK-LABEL: func.func @torch.aten.slice_scatter$mixed_dtype(
+// CHECK:         %[[SRC:.*]] = torch_c.to_builtin_tensor %{{.*}} : !torch.vtensor<[1,1],si64> -> tensor<1x1xi64>
+// CHECK:         %[[CONV:.*]] = stablehlo.convert %[[SRC]] : (tensor<1x1xi64>) -> tensor<1x1xf32>
+// CHECK:         "stablehlo.scatter"(%{{.*}}, %{{.*}}, %[[CONV]])
+// CHECK:         ^bb0(%{{.*}}: tensor<f32>, %[[RHS:.*]]: tensor<f32>):
+// CHECK:           stablehlo.return %[[RHS]] : tensor<f32>
+func.func @torch.aten.slice_scatter$mixed_dtype(%arg0: !torch.vtensor<[1,10],f32>, %arg1: !torch.vtensor<[1,1],si64>) -> !torch.vtensor<[1,10],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.slice_scatter %arg0, %arg1, %int1, %int0, %int1, %int1 : !torch.vtensor<[1,10],f32>, !torch.vtensor<[1,1],si64>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,10],f32>
+  return %0 : !torch.vtensor<[1,10],f32>
 }
 
 // -----

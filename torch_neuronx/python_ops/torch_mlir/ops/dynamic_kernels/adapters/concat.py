@@ -19,7 +19,7 @@ from ..adapter_utils import (
     _compile_or_load_neff,
     _dest_buffer,
     _dest_reusable,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
@@ -175,9 +175,7 @@ def _can_handle_cat(tensors, dim=0, out=None) -> bool:
         return False
     # prepare_io aliases an out= only when no row padding is needed; one it can't alias
     # would cost a stride-keyed copy_ back, so decline that to the static lowering.
-    return out is None or (
-        _ceil_to_tile(M) == M and _dest_reusable(out, M, H1 + H2, a.dtype, a.device)
-    )
+    return out is None or (M >= _TILE_M and _dest_reusable(out, M, H1 + H2, a.dtype, a.device))
 
 
 def _cat_compile_key(tensors, dim=0, out=None, **_):
@@ -216,8 +214,8 @@ def _compile_cat(compile_key) -> tuple[bytes, str]:
 
 def _prepare_cat_io(tensors, dim=0, out=None, dest=None, **_):
     """Fused rows: the K [1, H] source views and one [K, H] result. Free dim: flatten each
-    operand's leading dims to [M, H], pad M to a 128-multiple; kernel writes the
-    concatenated [M_ceil, H1+H2]."""
+    operand's leading dims to [M, H] and use exact rows when at least one tile is present
+    (pad M < 128 up to one tile); kernel writes the concatenated [rows, H1+H2]."""
     plan = _cat_rows_fused_plan(tensors, dim)
     if plan is not None:
         k, H = plan  # noqa: N806
@@ -231,11 +229,19 @@ def _prepare_cat_io(tensors, dim=0, out=None, dest=None, **_):
     M_ceil = _ceil_to_tile(M)  # noqa: N806
     device = a.device
 
-    a2 = _pad_or_contig(a.reshape(M, H1), M_ceil)
-    b2 = _pad_or_contig(b.reshape(M, H2), M_ceil)
-    nm = _num_tiles_tensor(M_ceil // _TILE_M, device)
-    dest_buf = dest if M_ceil == M else None
-    outbuf = _dest_buffer(dest_buf, M_ceil, H1 + H2, a.dtype, device)
+    exact_rows = M >= _TILE_M
+    if exact_rows:
+        a2 = a.reshape(M, H1).contiguous()
+        b2 = b.reshape(M, H2).contiguous()
+        nm = _num_rows_tensor(M, device)
+        output_rows = M
+    else:
+        a2 = _pad_or_contig(a.reshape(M, H1), M_ceil)
+        b2 = _pad_or_contig(b.reshape(M, H2), M_ceil)
+        nm = _num_rows_tensor(M_ceil, device)
+        output_rows = M_ceil
+    dest_buf = dest if exact_rows else None
+    outbuf = _dest_buffer(dest_buf, output_rows, H1 + H2, a.dtype, device)
     return (a2, b2, nm), (outbuf,), M
 
 
@@ -244,7 +250,7 @@ def _reshape_cat_output(outputs, original_args):
 
     ``original_args`` carries no kwargs, so ``dim`` may be absent. The output SHAPE tells
     the two paths apart instead: only the fused path makes a [K, H] buffer, and the free
-    dim path's row count is always a 128-multiple, which K <= 2 operands cannot be.
+    dim path's row count is always at least 128, which K <= 2 operands cannot be.
     """
     tensors = original_args[0]
     plan = _cat_rows_fused_plan(tensors, 0)

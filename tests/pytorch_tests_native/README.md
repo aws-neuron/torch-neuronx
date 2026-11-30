@@ -50,6 +50,18 @@ pytest tests/pytorch_tests_native/test/distributed/algorithms/ddp_comm_hooks/tes
 
 Use `-rs` to show skip reasons in the summary. Use `-rx` to show xfail reasons.
 
+## Internal FSDPv2 HostCC coverage
+
+Internal test runs include one `dist-fsdp2-collective-overlap` node alongside normal coverage. This applies to PR checks, nightly, release, dependency guard, and manual unit tests. The node follows the existing merge-queue no-op setting. Normal coverage keeps its existing matrix and package default (streams=1/HostCC=0). Redundant legacy 0/0 passes are removed; tests that explicitly exercise the streams-disabled contract keep their own mode setup.
+
+The node uses the shared Python runner with `--node dist-fsdp2-collective-overlap`. Its entries in `internal_test_distribution_config.json` set `execution_config` to `hostcc`. The runner uses the same mode implementation as upstream tests: streams=1/HostCC=1 with separate temporary compilation caches. The first pass selects the copy, packing, and optimizer primitives used by local FSDPv2 tests. This pass uses eight workers with the existing per-worker core isolation. Retries follow the shared runner's worker limit. Each pytest pass has its own report and retry cache. Persistent NEFF caching is disabled for this node.
+
+The same node then runs four process-group stream tests. Each test launches two ranks with `torchrun` and reports one result through pytest. A failure on either rank fails that result. Child pytest processes do not write shared reports or retry caches. This pass has its own report and retry cache, and uses no additional nodes.
+
+The final pass runs the three local FSDPv2 auto-compile tests at LNC=1 with one worker. Their eight-rank HostCC topology is supported at LNC=1; Trn2 LNC=2 keeps its unsupported-topology skip. All three passes run sequentially on the same node. The separate 64-rank multistream test keeps its existing placement.
+
+The HostCC node uses the normal failure policy. Test, setup, and report failures fail the job and workflow.
+
 ## Persistent NEFF cache (CI)
 
 NEFF compilation dominates the upstream suite wall-clock (a cold `test_ops`
@@ -85,6 +97,8 @@ and each shard owns its own prefix:
 ```
 <storage-prefix>/version=<compiler>/<job_name>/neff_cache/
 ```
+
+Standalone NKL adds `nki-library=<version>/nki-library-private=<version>/` before `<job_name>`. Both installed versions participate in the key. An NKL upgrade therefore cannot reuse a bundled or older standalone library's NEFFs.
 
 `<job_name>` is derived internally from the run's items + shard (the same stem
 used for report artifacts), so it is unique per matrix node across the full
@@ -177,3 +191,16 @@ SkipGroup(
 2. **Root-cause grouping** — every skip/xfail is tied to a reason; fix the cause, delete the group
 3. **Generic PrivateUse1** — solutions work for any PrivateUse1 backend, not Neuron-hardcoded
 4. **100% categorized** — every test is passing, skipped-with-reason, or xfailed-with-root-cause
+
+
+## HostCC FSDPv2 coverage
+
+Every caller of the reusable upstream workflow includes HostCC coverage through the normal distribution config. This includes nightly, release, dependency guard, manual runs, and PR workflows that select the relevant upstream suites. Label selection still applies. For a manual nightly run, clear `upstream_smoke_only` to include the FSDPv2 node. The smoke configuration does not contain it. HostCC failures fail the job and count toward the existing aggregate gate. Their `soft_fail` value stays false, so aggregation retains their results. Existing soft-fail suites retain their policy.
+
+The HostCC entry lists native FSDPv2, checkpoint, DTensor, and composability selectors in `upstream_pytorch_test_distribution_config.json`. It adds one node, `distributed-fsdp-v2-collective-overlap`. Existing nodes keep their selectors and run at streams=1/HostCC=0. The workflow selects this mode explicitly for every non-HostCC node. This change does not change the package default. Pass `--execution-config hostcc` to `runner/run_upstream_tests.py` for flags `1/1`. Both upstream item runs and internal `--node` runs use this option. The optional `--execution-config streams` sets `1/0`. Omit the option to inherit the environment.
+
+HostCC report and artifact names contain `-collective-overlap`. Canonical pytest IDs stay unchanged for selection, skips, and retries. Each HostCC invocation uses temporary HLO, NEFF, local NEFF, NKI trace, NKI compile, compiler, and Inductor caches. Both upstream and internal runs use these paths from the shared runner. Pytest retry state is separate for each report. These caches last through retries and persistent NEFF upload, then are removed. Persistent NEFF keys use the report name or internal node ID. Default cache paths stay unchanged.
+
+The summary shows each suite by its artifact label, including suites with only skipped tests. CSV and Parquet exports include `artifact_label`. Aggregation keeps retries within their suite and removes duplicate artifact copies. Parquet uses `distributed-collective-overlap` for upstream HostCC results and keeps `distributed` for default results. Legacy labels ending in `-hostcc` use the same overlap component. The `overall` component counts each result once.
+
+Existing native CPU-collective skips still apply to unshard-before-lazy-init and one-dimensional and two-dimensional process-group initialization tests. Selection does not establish executed coverage for these cases. No deprecated wrapper adaptation is added. Trn2 HostCC skips at LNC=2 retain the known eight-core routing exclusions. The HostCC-only state-dict xfail retains the known aliased-buffer plan issue on Trn2 and Trn3 at LNC=2.

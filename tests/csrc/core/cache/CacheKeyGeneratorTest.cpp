@@ -8,6 +8,7 @@
  * Python interpreter initialization (provided by :neuron_bindings dep).
  */
 
+#include <c10/core/DefaultDtype.h>
 #include <gtest/gtest.h>
 
 #include <string>
@@ -71,6 +72,25 @@ TEST_F(CacheKeyGeneratorTest, DifferentDtypesDifferentKeys) {
   auto a = gen({torch::zeros({2}, torch::kFloat32), torch::zeros({2}, torch::kFloat32), 1});
   auto b = gen({torch::zeros({2}, torch::kFloat64), torch::zeros({2}, torch::kFloat64), 1});
   EXPECT_NE(a, b);
+}
+
+TEST_F(CacheKeyGeneratorTest, DefaultDtypeInKey) {
+  // int / int true division gives the default dtype, so a new default needs a new entry.
+  const auto saved = c10::get_default_dtype();
+  auto key_for = [&](caffe2::TypeMeta dtype) {
+    c10::set_default_dtype(dtype);
+    return gen({torch::zeros({2}, torch::kInt32), torch::zeros({2}, torch::kInt32), 1});
+  };
+  const auto as_float = key_for(caffe2::TypeMeta::Make<float>());
+  const auto as_half = key_for(caffe2::TypeMeta::Make<c10::Half>());
+  const auto as_bfloat16 = key_for(caffe2::TypeMeta::Make<c10::BFloat16>());
+  c10::set_default_dtype(saved);
+  EXPECT_NE(as_float, as_half);
+  EXPECT_NE(as_float, as_bfloat16);
+  EXPECT_NE(as_half, as_bfloat16);
+  EXPECT_NE(as_half.find("--ddHalf--"), std::string::npos);
+  // The usual default adds nothing to the key.
+  EXPECT_EQ(as_float.find("--dd"), std::string::npos);
 }
 
 TEST_F(CacheKeyGeneratorTest, DifferentStridesDifferentKeys) {

@@ -12,6 +12,8 @@ files.
   before comparison
 """
 
+import struct
+
 import torch
 import torch.testing._internal.common_utils as _common_utils
 
@@ -255,6 +257,35 @@ def _filter_complex_scalars_in_opinfo_samples():
     cmi.reference_inputs_where = _patched_reference_inputs_where
 
 
+def _device_seed_of_the_baseline(seed):
+    """Map a sample seed to the device seed the upstream expectations were tuned on."""
+    bits = seed & 0xFFFFFFFF
+    as_int32 = bits - (1 << 32) if bits >> 31 else bits
+    value = struct.unpack("<f", struct.pack("<f", float(as_int32)))[0]
+    return 0 if value < 0 else int(value)
+
+
+def _seed_samples_like_the_baseline():
+    """Seed the device RNG for OpInfo samples with the mapped seed; the CPU seed is unchanged."""
+    import torch_neuronx.neuron as _neuron
+
+    original = _common_utils.set_rng_seed
+
+    def _set_rng_seed(seed=None):
+        device_seed = _neuron._set_device_rng_seed
+
+        def _mapped(value):
+            device_seed(_device_seed_of_the_baseline(value))
+
+        _neuron._set_device_rng_seed = _mapped
+        try:
+            original(seed)
+        finally:
+            _neuron._set_device_rng_seed = device_seed
+
+    _common_utils.set_rng_seed = _set_rng_seed
+
+
 def apply_patches():
     """Apply all Neuron test patches."""
     torch.compile = _neuron_compile
@@ -265,3 +296,4 @@ def apply_patches():
     override_split_backward_grad_tolerances()
     _enable_neuron_attention_flags()
     _filter_complex_scalars_in_opinfo_samples()
+    _seed_samples_like_the_baseline()

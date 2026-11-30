@@ -120,6 +120,120 @@ class TestUnaryElementwiseOp:
         """Get the neuron device."""
         return torch.device("neuron")
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("approximate", ["none", "tanh"])
+    @pytest.mark.parametrize("variant", ["default", "out", "inplace"])
+    def test_gelu_low_precision_opmath(self, dtype, approximate, variant, device):
+        # CPU GELU uses float32 math before it rounds the low precision output.
+        x = torch.arange(-2, 2.125, 0.125, dtype=torch.float32).to(dtype)
+        expected = f.gelu(x, approximate=approximate)
+        x_neuron = x.to(device)
+        with track_neuron_ops():
+            if variant == "out":
+                out = torch.empty_like(x_neuron)
+                result = torch.ops.aten.gelu.out(x_neuron, approximate=approximate, out=out)
+                assert result is out
+            elif variant == "inplace":
+                result = torch.ops.aten.gelu_.default(x_neuron, approximate=approximate)
+                assert result is x_neuron
+            else:
+                result = f.gelu(x_neuron, approximate=approximate)
+            assert_op_runs_on_neuron("aten::gelu")
+            assert not torch_neuronx.get_fallback_ops()
+        assert result.dtype == dtype
+        assert result.device.type == "neuron"
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+    @staticmethod
+    def _run_gelu_backward(grad, x, approximate, variant):
+        if variant == "grad_input":
+            out = torch.empty_like(x)
+            result = torch.ops.aten.gelu_backward.grad_input(
+                grad, x, approximate=approximate, grad_input=out
+            )
+            assert result is out
+            return result
+        if variant == "autograd":
+            x = x.detach().requires_grad_()
+            f.gelu(x, approximate=approximate).backward(grad)
+            return x.grad
+        return torch.ops.aten.gelu_backward(grad, x, approximate=approximate)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("approximate", ["none", "tanh"])
+    @pytest.mark.parametrize("variant", ["default", "grad_input", "autograd"])
+    def test_gelu_backward_opmath(self, dtype, approximate, variant, device):
+        x = torch.cat([torch.linspace(-10, 10, 1601), torch.tensor([0.0, -0.0, 1e4, -1e4])])
+        x = x.to(dtype)
+        grad = torch.linspace(-2, 2, x.numel()).to(dtype)
+        expected = torch.ops.aten.gelu_backward(grad, x, approximate=approximate)
+        with track_neuron_ops():
+            result = self._run_gelu_backward(grad.to(device), x.to(device), approximate, variant)
+            assert_op_runs_on_neuron("aten::gelu_backward")
+            assert not torch_neuronx.get_fallback_ops()
+        assert result.dtype == dtype
+        assert result.device.type == "neuron"
+        torch.testing.assert_close(result.cpu(), expected)
+
+    @pytest.mark.parametrize(
+        "dtype,low,rtol,atol",
+        [
+            (torch.float32, -6.0, 1e-4, 0.0),
+            (torch.bfloat16, -6.0, 1.6e-2, 0.0),
+            # float16 holds these gradients as subnormals with a 6e-8 step.
+            (torch.float16, -5.0, 2e-3, 6e-8),
+        ],
+    )
+    @pytest.mark.parametrize("variant", ["default", "autograd"])
+    def test_gelu_backward_tanh_negative_tail(self, dtype, low, rtol, atol, variant, device):
+        # tanh(u) rounds to -1 here, so 1 + tanh(u) cancels without the sigmoid form.
+        x = torch.linspace(low, -3, 769).to(dtype)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.gelu_backward(grad.double(), x.double(), approximate="tanh")
+        with track_neuron_ops():
+            result = self._run_gelu_backward(grad.to(device), x.to(device), "tanh", variant)
+            assert_op_runs_on_neuron("aten::gelu_backward")
+        assert bool((result.cpu() != 0).all())
+        torch.testing.assert_close(result.cpu(), expected.to(dtype), rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize(
+        "shape,transpose",
+        [
+            ((), False),
+            ((0,), False),
+            ((1,), False),
+            ((7, 19), False),
+            ((7, 19), True),
+            ((2, 3, 4, 5), False),
+            ((2, 3, 4, 5), True),
+        ],
+    )
+    def test_gelu_backward_tanh_shapes(self, shape, transpose, device):
+        x = torch.randn(shape) * 4
+        grad = torch.randn(shape)
+        if transpose:
+            x, grad = x.transpose(0, 1), grad.transpose(0, 1)
+        expected = torch.ops.aten.gelu_backward(grad, x, approximate="tanh")
+        with track_neuron_ops():
+            result = torch.ops.aten.gelu_backward(grad.to(device), x.to(device), approximate="tanh")
+            if x.numel():
+                assert_op_runs_on_neuron("aten::gelu_backward")
+        assert result.shape == expected.shape
+        torch.testing.assert_close(result.cpu(), expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_gelu_backward_tanh_edge_values(self, dtype, device):
+        big = 6e4 if dtype == torch.float16 else 1e30
+        x = torch.tensor(
+            [float("inf"), float("-inf"), float("nan"), 0.0, -0.0, big, -big], dtype=dtype
+        )
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.gelu_backward(grad, x, approximate="tanh")
+        with track_neuron_ops():
+            result = torch.ops.aten.gelu_backward(grad.to(device), x.to(device), approximate="tanh")
+            assert_op_runs_on_neuron("aten::gelu_backward")
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
     @pytest.mark.parametrize("op", UNARY_OPS_LIST)
     def test_unary_runs_on_neuron(self, op, device):
         """Test unary operator runs on Neuron"""
@@ -431,6 +545,17 @@ class TestUnaryElementwiseOp:
             expected = torch.tensor([5.0, 3.0, 0.0, 3.0, 5.0])
             torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-3)
             assert_op_runs_on_neuron("aten::abs")
+
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_abs_fp8_every_value(self, dtype, device):
+        """Test that fp8 abs matches CPU for every finite fp8 value."""
+        x = torch.arange(256, dtype=torch.int16).to(torch.uint8).view(dtype)
+        x = x[torch.isfinite(x.float())]
+        with track_neuron_ops():
+            result = torch.abs(x.to(device))
+            assert_op_runs_on_neuron("aten::abs")
+        assert result.dtype == dtype
+        assert torch.equal(result.cpu().float(), torch.abs(x).float())
 
     def test_silu_inplace_module(self, device):
         """Test torch.nn.functional.silu module with inplace=True."""

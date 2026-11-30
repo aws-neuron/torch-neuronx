@@ -5,7 +5,11 @@ import torch
 import torch.nn as nn
 
 import torch_neuronx
-from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
+    assert_op_runs_on_neuron,
+    track_neuron_ops,
+)
 
 
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
@@ -182,3 +186,62 @@ class TestNativeGroupNorm:
         )
         torch.testing.assert_close(result[0].cpu(), expected[0])
         torch.testing.assert_close(out0.cpu(), expected[0])
+
+    @pytest.mark.parametrize(
+        "compiled,fp32_affine",
+        [(False, False), (True, False), (True, True)],
+    )
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_group_norm_low_precision_computes_in_fp32(self, compiled, dtype, fp32_affine):
+        """Group norm forward and backward stay near same-dtype CPU error."""
+
+        def make(shape, seed, scale=1.0, output_dtype=dtype):
+            return (torch.randn(shape, generator=torch.Generator().manual_seed(seed)) * scale).to(
+                output_dtype
+            )
+
+        affine_dtype = torch.float32 if fp32_affine else dtype
+        x = make((1, 8, 8192), 400)
+        weight = make((8,), 401, 0.05, affine_dtype) + 1.0
+        bias = make((8,), 402, 0.05, affine_dtype)
+        grad_out = make((1, 8, 8192), 403)
+
+        def fn(input_, scale, offset, grad):
+            output, mean, rstd = torch.ops.aten.native_group_norm.default(
+                input_, scale, offset, 1, 8, 8192, 8, 1e-5
+            )
+            grad_input, grad_weight, grad_bias = torch.ops.aten.native_group_norm_backward.default(
+                grad,
+                input_,
+                mean,
+                rstd,
+                scale,
+                1,
+                8,
+                8192,
+                8,
+                [True, True, True],
+            )
+            return output, mean, rstd, grad_input, grad_weight, grad_bias
+
+        call = torch.compile(fn, backend="neuron") if compiled else fn
+        actuals = call(
+            x.to("neuron"), weight.to("neuron"), bias.to("neuron"), grad_out.to("neuron")
+        )
+        cpus = fn(x, weight, bias, grad_out)
+        truths = fn(x.double(), weight.double(), bias.double(), grad_out.double())
+
+        max_ratios = [
+            1.15,
+            1.1,
+            1.1,
+            1.03 if dtype == torch.bfloat16 else 1.05,
+            1.2 if dtype == torch.float16 else 1.1,
+            1.1,
+        ]
+        for actual, cpu, truth, max_ratio in zip(actuals, cpus, truths, max_ratios, strict=True):
+            assert actual.dtype == cpu.dtype
+            if cpu.dtype == torch.float32:
+                torch.testing.assert_close(actual.cpu(), cpu, rtol=1e-5, atol=1e-6)
+                continue
+            assert_frobenius_ratio(actual, cpu, truth, max_ratio)

@@ -2,12 +2,16 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -21,9 +25,13 @@
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
 #include "torch_neuronx/csrc/core/KernelExecution.h"
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
+#include "torch_neuronx/csrc/core/NeuronOpTracking.h"
 #include "torch_neuronx/csrc/core/OperationExecutionEngine.h"
+#include "torch_neuronx/csrc/core/allocator/NeuronHostAllocator.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/concatenation/ConcatenationEngine.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/runtime/ModelHandleCache.h"
 #include "torch_neuronx/csrc/core/streams/StreamConfig.h"
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
@@ -107,6 +115,9 @@ class OperationExecutionEngineTest : public ::testing::Test {
   void TearDown() override {
     c10_neuron::set_compile_only(false);
 
+    // A stall or a detached worker marks the process flag. Clear it so engine_ tears down.
+    torch_neuronx::reset_teardown_unsafe_for_testing();
+
     if (engine_) {
       engine_->Shutdown();
     }
@@ -174,6 +185,126 @@ TEST_F(OperationExecutionEngineTest, PublishedSameStreamWaitRequiresExecutionRea
   engine.ClearRuntimeQueue(stream.get());
   engine.pending_async_ops_count_.store(0);
   queue_fence_memory_available.store(false);
+}
+
+class ConcatenationExecutionMetricsTest : public OperationExecutionEngineTest {
+ protected:
+  void SetUp() override {
+    if (const char* value = getenv("TORCH_NEURONX_ENABLE_CONCATENATION")) concat_env_ = value;
+    setenv("TORCH_NEURONX_ENABLE_CONCATENATION", "1", 1);
+    OperationExecutionEngineTest::SetUp();
+    engine_->Shutdown();
+    NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+    test_engine_ =
+        std::make_unique<ScopedTestEngine>(compilation_cache_.get(), model_handle_cache_.get());
+    test_engine_->engine().Shutdown();
+    stream_ = std::make_shared<StreamImpl>(0, 1);
+    metrics_enabled_ = metrics::IsMetricsEnabled();
+    metrics::SetMetricsEnabled(false);
+    auto& concat_metrics = torch_neuronx::ConcatenationMetrics::getInstance();
+    concat_metrics.configure(true);
+    concat_metrics.clear();
+    tracker_.clear();
+    tracker_.configure(true);
+  }
+
+  void TearDown() override {
+    auto& engine = test_engine_->engine();
+    engine.ClearRuntimeQueue(stream_.get());
+    engine.pending_async_ops_count_.store(0);
+    engine.execution_queue_depth_.store(0);
+    stream_.reset();
+    test_engine_.reset();
+    torch_neuronx::ConcatenationMetrics::getInstance().configure(false);
+    tracker_.configure(false);
+    tracker_.clear();
+    metrics::SetMetricsEnabled(metrics_enabled_);
+    OperationExecutionEngineTest::TearDown();
+    if (concat_env_) {
+      setenv("TORCH_NEURONX_ENABLE_CONCATENATION", concat_env_->c_str(), 1);
+    } else {
+      unsetenv("TORCH_NEURONX_ENABLE_CONCATENATION");
+    }
+  }
+
+  int64_t Count(const std::string& name) {
+    return torch_neuronx::ConcatenationMetrics::getInstance().counters().at(name);
+  }
+
+  void RunGroup(bool device_work, NRT_STATUS status = NRT_SUCCESS) {
+    auto& engine = test_engine_->engine();
+    auto stream = stream_;
+    std::vector<std::shared_ptr<OperationContext>> members;
+    std::vector<OperationContext*> raw_members;
+    for (int i = 0; i < 3; ++i) {
+      auto member = std::make_shared<OperationContext>(
+          std::make_unique<::testing::NiceMock<MockCompilableKernelExecution>>());
+      member->stream = stream.get();
+      member->stream_id = stream->stream_id;
+      raw_members.push_back(member.get());
+      members.push_back(std::move(member));
+    }
+    auto kernel = std::make_unique<::testing::NiceMock<MockCompilableKernelExecution>>();
+    EXPECT_CALL(*kernel, Schedule(_, _, _))
+        .Times(1)
+        .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(1), Return(device_work)));
+    auto merged = std::make_unique<OperationContext>(std::move(kernel));
+    auto* merged_ptr = merged.get();
+    merged->stream = stream.get();
+    merged->stream_id = stream->stream_id;
+    auto state = std::make_shared<ConcatenationState>(
+        std::move(merged), raw_members, [](OperationContext*) {}, tracker_.record_group(3, 0, 1));
+    merged_ptr->concatenation_state_raw_ = state.get();
+    for (auto& member : members) {
+      member->concatenation_state_ = state;
+      engine.InjectIntoRuntimeQueue(stream.get(), member);
+    }
+    engine.execution_queue_depth_.store(members.size());
+    for (auto& member : members) {
+      member->MarkExecutionQueueDepthCounted();
+    }
+    for (auto& member : members) {
+      ASSERT_TRUE(engine.ScheduleOperation(member.get(), stream.get()));
+    }
+    EXPECT_EQ(Count("Concatenation.GroupsSubmitted"), device_work ? 1 : 0);
+    EXPECT_EQ(Count("Concatenation.GroupsCompleted"), 0);
+    merged_ptr->nrt_status_ = status;
+    XUCompletionState completed;
+    auto xu = static_cast<nrta_xu_t>(GetXUIndex(KernelTypeEnum::kHLO));
+    completed.Set(xu, nrt::GetHardwareQueue(xu, stream->stream_id), 1);
+    engine.ProcessCompletions(stream.get(), completed);
+    engine.ProcessCompletions(stream.get(), completed);
+    EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0);
+    bool succeeded = device_work && status == NRT_SUCCESS;
+    EXPECT_EQ(engine.GetExecutionQueueDepth(), 0);
+    EXPECT_EQ(Count("Concatenation.GroupsCompleted"), succeeded ? 1 : 0);
+    EXPECT_EQ(Count("Concatenation.OriginalOpsInCompletedGroups"), succeeded ? 3 : 0);
+    EXPECT_EQ(Count("Concatenation.GroupExecutionFailures"), status == NRT_SUCCESS ? 0 : 1);
+    EXPECT_EQ(Count("Concatenation.GroupsSkipped"), device_work ? 0 : 1);
+    auto group = tracker_.snapshot().groups.at(0);
+    auto expected = !device_work ? torch_neuronx::ConcatGroupEvent::Skipped
+                    : succeeded  ? torch_neuronx::ConcatGroupEvent::Completed
+                                 : torch_neuronx::ConcatGroupEvent::ExecutionFailed;
+    EXPECT_EQ(group.state, expected);
+    EXPECT_EQ(group.device_submitted, device_work);
+  }
+
+  torch_neuronx::ConcatenationGroupTracker& tracker_ =
+      torch_neuronx::ConcatenationGroupTracker::getInstance();
+  bool metrics_enabled_ = false;
+  std::optional<std::string> concat_env_;
+  std::unique_ptr<ScopedTestEngine> test_engine_;
+  std::shared_ptr<StreamImpl> stream_;
+};
+
+TEST_F(ConcatenationExecutionMetricsTest, CountsOneSubmissionAndCompletionForThreeMembers) {
+  RunGroup(true);
+}
+
+TEST_F(ConcatenationExecutionMetricsTest, NoWorkDoesNotCountAsDeviceExecution) { RunGroup(false); }
+
+TEST_F(ConcatenationExecutionMetricsTest, NrtFailureDoesNotCountAsSuccessfulCompletion) {
+  RunGroup(true, NRT_FAILURE);
 }
 
 // Test engine with null caches
@@ -659,7 +790,8 @@ class ConcatenationCompilationRecoveryTest : public OperationExecutionEngineTest
         dynamic_cast<MockCompilableKernelExecution&>(merged_->GetCompilableKernel());
     EXPECT_CALL(merged_kernel, Schedule(_, _, _)).Times(0);
     auto state = std::make_shared<ConcatenationState>(
-        std::move(merged), cascading, [this](OperationContext* failed) {
+        std::move(merged), cascading,
+        [this](OperationContext* failed) {
           ++recovery_count_;
           recovery_thread_ = std::this_thread::get_id();
           auto* state = failed->GetConcatenationState();
@@ -667,7 +799,8 @@ class ConcatenationCompilationRecoveryTest : public OperationExecutionEngineTest
             op->concatenation_state_.reset();
           }
           EXPECT_FALSE(group_.expired());
-        });
+        },
+        torch_neuronx::ConcatenationMetrics::getInstance().record_group(2, 0, 1));
     group_ = state;
     merged_->concatenation_state_raw_ = state.get();
     for (auto& op : constituents_) {
@@ -778,6 +911,42 @@ class ConcatenationCompilationRecoveryTest : public OperationExecutionEngineTest
 
 TEST_F(ConcatenationCompilationRecoveryTest, FailedConstituentFinishesBeforeOtherCompilation) {
   CheckConstituentFailure(0);
+}
+
+class ConcatenationCompilationMetricsTest : public ConcatenationCompilationRecoveryTest {
+ protected:
+  void SetUp() override {
+    auto& metrics = torch_neuronx::ConcatenationMetrics::getInstance();
+    old_enabled_ = metrics.is_enabled();
+    metrics.configure(true);
+    metrics.clear();
+    torch_neuronx::ConcatenationGroupTracker::getInstance().clear();
+    ConcatenationCompilationRecoveryTest::SetUp();
+  }
+  void TearDown() override {
+    ConcatenationCompilationRecoveryTest::TearDown();
+    torch_neuronx::ConcatenationMetrics::getInstance().configure(old_enabled_);
+    torch_neuronx::ConcatenationMetrics::getInstance().clear();
+    torch_neuronx::ConcatenationGroupTracker::getInstance().clear();
+  }
+  bool old_enabled_ = false;
+};
+
+TEST_F(ConcatenationCompilationMetricsTest, FailedCompilationHasNoExecutionMetrics) {
+  auto& tracker = torch_neuronx::ConcatenationGroupTracker::getInstance();
+  auto& metrics = torch_neuronx::ConcatenationMetrics::getInstance();
+  CheckConstituentFailure(0);
+  auto records = tracker.snapshot();
+  EXPECT_EQ(records.groups.size(), 1);
+  if (records.groups.size() == 1) {
+    EXPECT_EQ(records.groups[0].state, torch_neuronx::ConcatGroupEvent::CompilationFailed);
+    EXPECT_FALSE(records.groups[0].device_submitted);
+  }
+  auto counters = metrics.counters();
+  EXPECT_EQ(counters.at("Concatenation.GroupCompilationFailures"), 1);
+  EXPECT_EQ(counters.at("Concatenation.GroupsCompleted"), 0);
+  tracker.configure(false);
+  tracker.clear();
 }
 
 TEST_F(ConcatenationCompilationRecoveryTest, FailedConstituentFinishesAfterOtherCompilation) {
@@ -1002,6 +1171,7 @@ TEST_F(OperationExecutionEngineTest, DecrementQueueDepthSkipsNonDeviceOps) {
     ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
     auto op = std::make_shared<OperationContext>(std::move(kernel));
     op->stream = stream.get();
+    op->MarkExecutionQueueDepthCounted();
     engine.DecrementExecutionQueueDepth(op.get());
     EXPECT_EQ(engine.GetExecutionQueueDepth(), 2) << "kHLO should decrement";
   }
@@ -1022,6 +1192,7 @@ TEST_F(OperationExecutionEngineTest, DecrementQueueDepthSkipsNonDeviceOps) {
     ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kCollective));
     auto op = std::make_shared<OperationContext>(std::move(kernel));
     op->stream = stream.get();
+    op->MarkExecutionQueueDepthCounted();
     engine.DecrementExecutionQueueDepth(op.get());
     EXPECT_EQ(engine.GetExecutionQueueDepth(), 1) << "kCollective should decrement";
   }
@@ -1032,6 +1203,7 @@ TEST_F(OperationExecutionEngineTest, DecrementQueueDepthSkipsNonDeviceOps) {
     ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kCopy));
     auto op = std::make_shared<OperationContext>(std::move(kernel));
     op->stream = stream.get();
+    op->MarkExecutionQueueDepthCounted();
     engine.DecrementExecutionQueueDepth(op.get());
     EXPECT_EQ(engine.GetExecutionQueueDepth(), 0) << "kCopy should decrement";
   }
@@ -1077,11 +1249,13 @@ TEST_F(OperationExecutionEngineTest, DecrementQueueDepthSkipsConcatenatedOps) {
   EXPECT_TRUE(concat_op_ptr->IsConcatenatedOperation());
 
   // Decrementing for the concatenated op itself should be a no-op
+  concat_op_ptr->MarkExecutionQueueDepthCounted();
   engine.DecrementExecutionQueueDepth(concat_op_ptr);
   EXPECT_EQ(engine.GetExecutionQueueDepth(), 3)
       << "Concatenated op should NOT decrement queue depth";
 
   // Decrementing for a cascading op should work normally
+  cascading_op->MarkExecutionQueueDepthCounted();
   engine.DecrementExecutionQueueDepth(cascading_op.get());
   EXPECT_EQ(engine.GetExecutionQueueDepth(), 2) << "Cascading op should decrement queue depth";
 
@@ -1218,6 +1392,76 @@ TEST_F(OperationExecutionEngineTest, ProcessCompletionsPendingSignalOps) {
   // Pending signal op should be completed regardless of watermark
   EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0);
   EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+}
+
+// A failed stream reports a pending Event after an earlier device stall.
+TEST_F(OperationExecutionEngineTest, FailedStreamCompletesPendingEventWithError) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  auto device_kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*device_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  auto device_operation = std::make_shared<OperationContext>(std::move(device_kernel));
+  device_operation->stream = stream.get();
+  device_operation->stream_id = stream->stream_id;
+  device_operation->MarkExecutionReady();
+  device_operation->nrt_async_state_.is_scheduled = true;
+  device_operation->nrt_async_state_.sequence_id = 1;
+  engine.InjectIntoRuntimeQueue(stream.get(), device_operation);
+  stream->AdvanceToNextOperation(device_operation.get());
+  engine.pending_async_ops_count_.store(1);
+
+  NeuronEvent event;
+  event.get_impl()->is_recorded.store(true, std::memory_order_release);
+  auto event_kernel = std::make_unique<EventDirectKernelExecution>(
+      "event_signal", event, EventDirectKernelExecution::EventAction::kSignal, 0);
+  auto event_operation = std::make_shared<OperationContext>(std::move(event_kernel));
+  event_operation->stream = stream.get();
+  event_operation->stream_id = stream->stream_id;
+  event_operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), event_operation);
+  ASSERT_TRUE(engine.DispatchAsyncExecutionTask(event_operation.get()));
+  ASSERT_TRUE(event_operation->nrt_async_state_.is_pending_signal);
+  ASSERT_EQ(engine.pending_async_ops_count_.load(), 2);
+
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream stalled."));
+  ASSERT_TRUE(stream->Fail(failure));
+  XUCompletionState completed_seqs;
+  engine.ProcessCompletions(stream.get(), completed_seqs);
+
+  EXPECT_THROW(event.query(), std::runtime_error);
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 1);
+  EXPECT_EQ(engine.RuntimeQueueFront(stream.get()), device_operation.get());
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 1);
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.pending_async_ops_count_.store(0);
+}
+
+// Teardown safety must not discard a host completion from another stream.
+TEST_F(OperationExecutionEngineTest, UnsafeTeardownStillProcessesHostCompletion) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+  stream->AdvanceToNextOperation(operation.get());
+  engine.pending_async_ops_count_.store(1);
+  torch_neuronx::mark_teardown_unsafe();
+
+  engine.OnHostJobComplete(operation.get(), nullptr);
+  engine.DrainHostCompletions();
+  torch_neuronx::reset_teardown_unsafe_for_testing();
+
+  ASSERT_EQ(operation->result_future.wait_for(1s), std::future_status::ready);
+  EXPECT_TRUE(operation->result_future.get().IsSuccess());
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0);
 }
 
 // Test that when watermark is 0 (no completions yet), no ops are completed.
@@ -1485,6 +1729,39 @@ class OperationExecutionEngineQueueFenceTest : public OperationExecutionEngineTe
   std::shared_ptr<StreamImpl> relay_;
   std::vector<StreamImpl*> worker_streams_;
 };
+
+// A failed stream keeps work that still runs on the device. The runtime worker must register
+// its completion, or the credit it releases waits for an unrelated wake-up.
+TEST_F(OperationExecutionEngineQueueFenceTest, FailedStreamRegistersRunningWorkCompletion) {
+  scoped_->engine().Shutdown();
+  auto* stream = GetPoolStreamImpl(0, 0);
+  ASSERT_NE(stream, nullptr);
+  worker_streams_ = {stream};
+  auto registered = std::make_shared<std::atomic<nrta_seq_t>>(0);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(),
+              nrta_event_register_seq_id_completion(_, _))
+      .WillRepeatedly(::testing::Invoke([registered](nrta_seq_t sequence, int) {
+        registered->store(sequence);
+        return NRT_SUCCESS;
+      }));
+
+  auto running = DeviceOp(stream, 7);
+  ASSERT_TRUE(Admit(running));
+  ASSERT_TRUE(stream->Fail(std::make_exception_ptr(std::runtime_error("The stream failed."))));
+
+  ScopedTestEngine worker(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = worker.engine();
+  // The worker registers completions only while the engine counts pending work.
+  engine.pending_async_ops_count_.store(1);
+  engine.NotifyExecutionReady();
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (registered->load() != 7 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(registered->load(), 7u);
+  engine.Shutdown();
+  engine.pending_async_ops_count_.store(0);
+}
 
 TEST_F(OperationExecutionEngineQueueFenceTest, SignalRetirementWakesWorkerForTerminalWait) {
   scoped_->engine().Shutdown();
@@ -2243,6 +2520,81 @@ TEST_F(OperationExecutionEngineTest, AllocScheduleAloneOnStreamEscalates) {
   engine.ClearRuntimeQueue(stream.get());
 }
 
+TEST_F(OperationExecutionEngineTest, AllocSchedulePredictedFailureDefersWithoutNrtCall) {
+  at::neuron::testing::ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  auto kernel = std::make_unique<at::neuron::testing::MockAllocDirectKernelExecution>();
+  // The retry after the drain does not ask for a prediction. It always calls NRT.
+  EXPECT_CALL(*kernel, PredictAllocFailure()).Times(1).WillOnce(Return(true));
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .Times(1)
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), Return(false)));
+
+  auto op = std::make_shared<OperationContext>(std::move(kernel));
+  op->stream = stream.get();
+  op->stream_id = stream->stream_id;
+  auto prior_kernel = std::make_unique<at::neuron::testing::MockNeuronKernelExecution>();
+  ON_CALL(*prior_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  auto prior_op = std::make_shared<OperationContext>(std::move(prior_kernel));
+  prior_op->stream = stream.get();
+  prior_op->stream_id = stream->stream_id;
+  prior_op->nrt_async_state_.is_scheduled = true;
+  prior_op->nrt_async_state_.sequence_id = 1;
+  engine.InjectIntoRuntimeQueue(stream.get(), prior_op);
+  engine.InjectIntoRuntimeQueue(stream.get(), op);
+
+  auto& stats = metrics::DeviceMemoryStatsRegistry::Instance().GetDeviceStats(0);
+  const int64_t deferred_before = stats.num_alloc_deferred.load();
+  const int64_t predicted_before = stats.num_alloc_deferred_predicted.load();
+  EXPECT_FALSE(engine.ScheduleOperation(op.get(), stream.get()));
+  EXPECT_EQ(op->GetKernel<KernelTypeEnum::kAlloc>().GetAllocState(),
+            AllocDirectKernelExecution::AllocState::Deferred);
+  EXPECT_FALSE(op->nrt_async_state_.is_pending_signal);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+  EXPECT_EQ(stats.num_alloc_deferred.load(), deferred_before + 1);
+  EXPECT_EQ(stats.num_alloc_deferred_predicted.load(), predicted_before + 1);
+
+  op->GetKernel<KernelTypeEnum::kAlloc>().SetAllocState(
+      AllocDirectKernelExecution::AllocState::RetryReady);
+  EXPECT_TRUE(engine.ScheduleOperation(op.get(), stream.get()));
+  EXPECT_TRUE(op->nrt_async_state_.is_pending_signal);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 1);
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.pending_async_ops_count_.store(0);
+}
+
+TEST_F(OperationExecutionEngineTest, AllocSchedulePredictedFailureAloneOnStreamCallsNrt) {
+  at::neuron::testing::ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  auto kernel = std::make_unique<at::neuron::testing::MockAllocDirectKernelExecution>();
+  // There is no work to wait for, so the engine tries NRT. The prediction can be wrong.
+  EXPECT_CALL(*kernel, PredictAllocFailure()).WillOnce(Return(true));
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .Times(1)
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), Return(false)));
+
+  auto op = std::make_shared<OperationContext>(std::move(kernel));
+  op->stream = stream.get();
+  op->stream_id = stream->stream_id;
+  engine.InjectIntoRuntimeQueue(stream.get(), op);
+
+  EXPECT_TRUE(engine.ScheduleOperation(op.get(), stream.get()));
+  EXPECT_EQ(op->GetKernel<KernelTypeEnum::kAlloc>().GetAllocState(),
+            AllocDirectKernelExecution::AllocState::Fresh);
+  EXPECT_TRUE(op->nrt_async_state_.is_pending_signal);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 1);
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.pending_async_ops_count_.store(0);
+}
+
 TEST_F(OperationExecutionEngineTest, RemoveActiveOperationClearsAllocRetryPendingOnDrain) {
   at::neuron::testing::ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
   auto& engine = scoped.engine();
@@ -2657,7 +3009,1905 @@ TEST_F(OperationExecutionEngineTest, QueueDepthSnapshotKeepsDecisionsConsistent)
   unsetenv("TORCH_NEURONX_ENABLE_CONCATENATION");
 }
 
+// TORCH_NEURONX_STALL_TIMEOUT parsing and the derived poll interval.
+TEST_F(OperationExecutionEngineTest, StallTimeoutConfiguration) {
+  const char* previous_value = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      previous_value == nullptr ? std::nullopt : std::optional<std::string>(previous_value);
+
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "5", 1);
+  EXPECT_EQ(MockOperationExecutionEngine::ReadStallTimeoutFromEnv(), 5s);
+  EXPECT_EQ(MockOperationExecutionEngine::GetStallPollInterval(5s), 1s);
+
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "0", 1);
+  EXPECT_EQ(MockOperationExecutionEngine::ReadStallTimeoutFromEnv(), 0ms);
+  EXPECT_EQ(MockOperationExecutionEngine::GetStallPollInterval(0ms), 0ms);
+
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "invalid", 1);
+  EXPECT_EQ(MockOperationExecutionEngine::ReadStallTimeoutFromEnv(),
+            OperationExecutionEngine::kDefaultStallTimeout);
+  EXPECT_EQ(MockOperationExecutionEngine::GetStallPollInterval(10min), 2min);
+  EXPECT_EQ(MockOperationExecutionEngine::GetStallPollInterval(20min), 2min);
+
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+}
+
+// The clock confirms only the unchanged owner; a new identity restarts it.
+TEST_F(OperationExecutionEngineTest, StallObservationTimesOnlyTheCurrentOwner) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+
+  // The token is the owner identity. The recheck always confirms this owner, so
+  // the test controls only the clock and the identity.
+  StallOwner owner{
+      operation.get(), stream.get(), StallPhase::kHostRunning, NRTA_XU_TYPE_NUM, -1, 0, 41};
+  const auto start = std::chrono::steady_clock::now();
+  auto recheck = [&owner](const StallOwner&) { return std::optional<StallOwner>(owner); };
+
+  // The first call only starts the clock. The second call is 1ms short of the
+  // timeout, so the detector must still wait.
+  EXPECT_TRUE(engine.ObserveStallOwners({owner}, start, 100ms, recheck).empty());
+  EXPECT_TRUE(engine.ObserveStallOwners({owner}, start + 99ms, 100ms, recheck).empty());
+  auto confirmed = engine.ObserveStallOwners({owner}, start + 100ms, 100ms, recheck);
+  ASSERT_EQ(confirmed.size(), 1);
+  EXPECT_EQ(confirmed.front().operation, operation.get());
+
+  // Same queue, new token: the device made progress. The clock must not carry
+  // over to a different identity, or slow but healthy work would fail.
+  StallOwner replacement = owner;
+  replacement.token = 42;
+  EXPECT_TRUE(engine.ObserveStallOwners({replacement}, start + 200ms, 100ms, recheck).empty());
+
+  engine.Shutdown();
+}
+
+// A device request can remain active after a confirmed stall.
+TEST_F(OperationExecutionEngineTest, DeviceIncompleteStallMarksTeardownUnsafe) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+
+  StallOwner owner{
+      operation.get(), stream.get(), StallPhase::kDeviceIncomplete, NRTA_XU_COMPUTE, 0, 17, 0};
+  engine.HandleConfirmedStall(owner);
+
+  EXPECT_TRUE(stream->IsFailed());
+  EXPECT_NE(stream->GetFailure(), nullptr);
+  EXPECT_TRUE(torch_neuronx::is_teardown_unsafe());
+  engine.Shutdown();
+}
+
+// NEURON_LAUNCH_BLOCKING=1 waits on the result of the stalled operation. A
+// confirmed stall must complete that result, also for each part of a merged owner.
+TEST_F(OperationExecutionEngineTest, ConfirmedStallCompletesOwnerResult) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto make_device_operation = [](StreamImpl* stream) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+    ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+    auto operation = std::make_unique<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    return operation;
+  };
+
+  // Case 1: one scheduled operation owns the queue.
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  std::shared_ptr<OperationContext> operation = make_device_operation(stream.get());
+  operation->MarkScheduled(17);
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+  stream->AdvanceToNextOperation(operation.get());
+  auto result = operation->result_future;
+  engine.HandleConfirmedStall(
+      {operation.get(), stream.get(), StallPhase::kDeviceIncomplete, NRTA_XU_COMPUTE, 0, 17, 0});
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(result.get().GetError().find("timed out"), std::string::npos);
+  // A late device completion cannot set the result again.
+  EXPECT_FALSE(operation->TryFinalize());
+
+  // Case 2: a merged operation owns the queue. Callers wait on its cascading operations.
+  auto merged_stream = std::make_shared<StreamImpl>(0, 2);
+  auto merged = make_device_operation(merged_stream.get());
+  merged->MarkScheduled(18);
+  OperationContext* merged_ptr = merged.get();
+  std::vector<std::shared_ptr<OperationContext>> cascading;
+  std::vector<OperationContext*> cascading_raw;
+  for (int i = 0; i < 2; ++i) {
+    cascading.push_back(make_device_operation(merged_stream.get()));
+    cascading_raw.push_back(cascading.back().get());
+  }
+  auto state = std::make_shared<ConcatenationState>(std::move(merged), cascading_raw,
+                                                    [](OperationContext*) {});
+  merged_ptr->concatenation_state_raw_ = state.get();
+  for (auto& cascading_operation : cascading) {
+    cascading_operation->concatenation_state_ = state;
+    engine.InjectIntoRuntimeQueue(merged_stream.get(), cascading_operation);
+    merged_stream->AdvanceToNextOperation(cascading_operation.get());
+  }
+  engine.HandleConfirmedStall(
+      {merged_ptr, merged_stream.get(), StallPhase::kDeviceIncomplete, NRTA_XU_COMPUTE, 0, 18, 0});
+  for (auto& cascading_operation : cascading) {
+    auto cascading_result = cascading_operation->result_future;
+    ASSERT_EQ(cascading_result.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(cascading_result.get().IsSuccess());
+  }
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.ClearRuntimeQueue(merged_stream.get());
+  cascading.clear();
+  state.reset();
+  engine.Shutdown();
+}
+
+// A confirmed stall fails its owner stream. A stream with no work behind the owner
+// stays healthy.
+TEST_F(OperationExecutionEngineTest, ConfirmedStallDoesNotFailUnrelatedStream) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto owner_stream = std::make_shared<StreamImpl>(0, 1);
+  auto other_stream = std::make_shared<StreamImpl>(0, 2);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHost));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = owner_stream.get();
+
+  StallOwner owner{
+      operation.get(), owner_stream.get(), StallPhase::kHostRunning, NRTA_XU_TYPE_NUM, -1, 0, 1};
+  engine.HandleConfirmedStall(owner);
+
+  EXPECT_TRUE(owner_stream->IsFailed());
+  EXPECT_NE(owner_stream->GetFailure(), nullptr);
+  EXPECT_FALSE(other_stream->IsFailed());
+  EXPECT_EQ(other_stream->GetFailure(), nullptr);
+  EXPECT_TRUE(torch_neuronx::is_teardown_unsafe());
+  engine.Shutdown();
+}
+
+// One host worker serves all streams. Stream B's job waits behind the stuck job of
+// stream A. A confirmed stall of A also fails B with the same error. A stays blocked.
+TEST_F(OperationExecutionEngineTest, HostJobBehindStalledJobFailsWithOwnerError) {
+  ASSERT_EQ(kHostWorkerThreads, 1u);
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto owner_stream = std::make_shared<StreamImpl>(0, 1);
+  auto waiting_stream = std::make_shared<StreamImpl>(0, 2);
+  auto idle_stream = std::make_shared<StreamImpl>(0, 3);
+
+  std::promise<void> owner_started;
+  auto owner_started_future = owner_started.get_future();
+  std::promise<void> release_owner;
+  auto release_owner_future = release_owner.get_future().share();
+  std::atomic<bool> owner_returned{false};
+  std::atomic<bool> waiting_ran{false};
+  auto make_host_operation = [&engine](StreamImpl* stream, std::function<void()> body) {
+    auto kernel = std::make_unique<HostKernelExecution>(
+        "host_job", std::vector<TensorDataRef>{}, std::vector<TensorDataRef>{},
+        [body = std::move(body)](const auto&, const auto&) { body(); }, 0);
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    engine.InjectIntoRuntimeQueue(stream, operation);
+    return operation;
+  };
+  auto owner = make_host_operation(owner_stream.get(), [&] {
+    owner_started.set_value();
+    release_owner_future.wait();
+    owner_returned = true;
+  });
+  auto waiting = make_host_operation(waiting_stream.get(), [&] { waiting_ran = true; });
+
+  ASSERT_TRUE(engine.ScheduleOperation(owner.get(), owner_stream.get()));
+  ASSERT_EQ(owner_started_future.wait_for(2s), std::future_status::ready);
+  ASSERT_TRUE(engine.ScheduleOperation(waiting.get(), waiting_stream.get()));
+
+  // Only the running job is an owner. The queued job has no clock.
+  auto owners = engine.CollectStallOwners({});
+  ASSERT_EQ(owners.size(), 1);
+  EXPECT_EQ(owners.front().operation, owner.get());
+  engine.HandleConfirmedStall(owners.front());
+  ASSERT_TRUE(owner_stream->IsFailed());
+
+  // B reports the error of A. A stays blocked, and a stream with no queued job is not failed.
+  EXPECT_TRUE(waiting_stream->IsFailed());
+  EXPECT_EQ(waiting_stream->GetFailure(), owner_stream->GetFailure());
+  std::string waiting_error;
+  try {
+    // Synchronize() of a stream that did not fail waits for the stuck work.
+    if (waiting_stream->IsFailed()) waiting_stream->Synchronize();
+  } catch (const std::exception& error) {
+    waiting_error = error.what();
+  }
+  EXPECT_EQ(waiting_error, torch_neuronx::ExceptionMessage(owner_stream->GetFailure()));
+  EXPECT_NE(waiting_error.find("timed out"), std::string::npos);
+  EXPECT_FALSE(owner_returned.load());
+  EXPECT_FALSE(idle_stream->IsFailed());
+  EXPECT_TRUE(engine.CollectStallOwners({}).empty());
+  // A job submitted after the confirmation can never start, so its stream fails at
+  // schedule time with the owner error.
+  std::atomic<bool> late_ran{false};
+  auto late = make_host_operation(idle_stream.get(), [&] { late_ran = true; });
+  EXPECT_FALSE(engine.ScheduleOperation(late.get(), idle_stream.get()));
+  ASSERT_TRUE(idle_stream->IsFailed());
+  EXPECT_EQ(idle_stream->GetFailure(), owner_stream->GetFailure());
+  EXPECT_TRUE(engine.DispatchAsyncExecutionTask(late.get()));
+  ASSERT_EQ(late->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(late->result_future.get().GetError().find("timed out"), std::string::npos);
+  // NEURON_LAUNCH_BLOCKING=1 waits on the result of the queued job.
+  ASSERT_EQ(waiting->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(waiting->result_future.get().GetError().find("timed out"), std::string::npos);
+
+  // Release the stuck job. The queued job then retires and does not run. Drain both
+  // completions before the operations are freed.
+  release_owner.set_value();
+  // The runtime worker can also drain. It removes an operation after it decrements the count.
+  auto drained = [&] {
+    return engine.pending_async_ops_count_.load() == 0 &&
+           engine.RuntimeQueueSize(owner_stream.get()) == 0 &&
+           engine.RuntimeQueueSize(waiting_stream.get()) == 0;
+  };
+  for (int poll = 0; poll < 2000 && !drained(); ++poll) {
+    engine.DrainHostCompletions();
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+  EXPECT_EQ(engine.RuntimeQueueSize(waiting_stream.get()), 0u);
+  EXPECT_FALSE(waiting_ran.load());
+  EXPECT_FALSE(late_ran.load());
+  engine.ClearRuntimeQueue(owner_stream.get());
+  engine.ClearRuntimeQueue(waiting_stream.get());
+  engine.ClearRuntimeQueue(idle_stream.get());
+}
+
+// A stalled DMA request fails the later work on its tensor op queue. A copy on
+// another tensor op queue does not wait for it, so its stream keeps running.
+TEST_F(OperationExecutionEngineTest, TensorOpStallFailsOnlyItsQueue) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  engine.Shutdown();
+
+  std::vector<std::shared_ptr<OperationContext>> operations;
+  auto add_scheduled_copy = [&](StreamImpl* stream, nrt::SequenceId sequence) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kCopy));
+    ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    operation->MarkScheduled(sequence);
+    engine.InjectIntoRuntimeQueue(stream, operation);
+    stream->AdvanceToNextOperation(operation.get());
+    operations.push_back(operation);
+    return operation;
+  };
+  auto* owner_stream = GetDefaultStreamImpl(0);
+  auto* other_stream = GetPoolStreamImpl(0, 0);
+  ASSERT_NE(owner_stream, nullptr);
+  ASSERT_NE(other_stream, nullptr);
+  const int owner_queue = nrt::GetHardwareQueue(NRTA_XU_TENSOR_OP, owner_stream->stream_id);
+  ASSERT_NE(owner_queue, nrt::GetHardwareQueue(NRTA_XU_TENSOR_OP, other_stream->stream_id));
+
+  auto owner = add_scheduled_copy(owner_stream, 5);
+  auto owner_later = add_scheduled_copy(owner_stream, 6);
+  auto other = add_scheduled_copy(other_stream, 6);
+  XUCompletionState completed;
+  completed.Set(NRTA_XU_TENSOR_OP, owner_queue, 4);
+  auto owners = engine.SelectDeviceOwners(0, {owner_stream}, completed);
+  ASSERT_EQ(owners.size(), 1);
+  ASSERT_EQ(owners.front().operation, owner.get());
+  engine.HandleConfirmedStall(owners.front());
+
+  ASSERT_TRUE(owner_stream->IsFailed());
+  EXPECT_NE(
+      torch_neuronx::ExceptionMessage(owner_stream->GetFailure()).find("phase=device_incomplete"),
+      std::string::npos);
+  ASSERT_EQ(owner_later->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(owner_later->result_future.get().GetError().find("timed out"), std::string::npos);
+  EXPECT_FALSE(other_stream->IsFailed());
+  EXPECT_NE(other->result_future.wait_for(0s), std::future_status::ready);
+
+  // A copy scheduled later to the stalled queue fails its stream with the owner
+  // error. A later copy on the other queue still schedules.
+  auto make_copy = [&](StreamImpl* stream) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kCopy));
+    ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+    auto* raw_kernel = kernel.get();
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    engine.InjectIntoRuntimeQueue(stream, operation);
+    operations.push_back(operation);
+    return std::make_pair(operation, raw_kernel);
+  };
+  auto late_stream = std::make_shared<StreamImpl>(0, owner_stream->stream_id);
+  ASSERT_EQ(nrt::GetHardwareQueue(NRTA_XU_TENSOR_OP, late_stream->stream_id), owner_queue);
+  auto late = make_copy(late_stream.get()).first;
+  EXPECT_FALSE(engine.ScheduleOperation(late.get(), late_stream.get()));
+  ASSERT_TRUE(late_stream->IsFailed());
+  EXPECT_EQ(late_stream->GetFailure(), owner_stream->GetFailure());
+  auto [next, next_kernel] = make_copy(other_stream);
+  EXPECT_CALL(*next_kernel, Schedule(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(7), Return(true)));
+  EXPECT_TRUE(engine.ScheduleOperation(next.get(), other_stream));
+  EXPECT_FALSE(other_stream->IsFailed());
+  late.reset();
+  next.reset();
+  engine.ClearRuntimeQueue(late_stream.get());
+  engine.pending_async_ops_count_.store(0);
+  engine.xu_inflight_counts_[0][GetXUIndex(KernelTypeEnum::kCopy)] = 0;
+
+  owner.reset();
+  owner_later.reset();
+  other.reset();
+  engine.ClearRuntimeQueue(owner_stream);
+  engine.ClearRuntimeQueue(other_stream);
+  operations.clear();
+  CleanupStreamPools();
+  InitializeStreamPools();
+}
+
+// A healthy stream that schedules compute after a confirmed device stall can never
+// run it on the stalled queue. Its stream fails at schedule time with the owner
+// error. A copy on another XU is not affected.
+TEST_F(OperationExecutionEngineTest, ComputeScheduledAfterDeviceStallFailsWithOwnerError) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  engine.Shutdown();
+
+  auto make_operation = [&](StreamImpl* stream, KernelTypeEnum type) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(type));
+    ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+    auto* raw_kernel = kernel.get();
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    engine.InjectIntoRuntimeQueue(stream, operation);
+    return std::make_pair(operation, raw_kernel);
+  };
+  auto* owner_stream = GetDefaultStreamImpl(0);
+  auto* late_stream = GetPoolStreamImpl(0, 0);
+  ASSERT_NE(owner_stream, nullptr);
+  ASSERT_NE(late_stream, nullptr);
+  auto copy_stream = std::make_shared<StreamImpl>(0, 5);
+
+  auto owner = make_operation(owner_stream, KernelTypeEnum::kHLO).first;
+  owner->MarkScheduled(5);
+  owner_stream->AdvanceToNextOperation(owner.get());
+  XUCompletionState completed;
+  completed.Set(NRTA_XU_COMPUTE, 0, 4);
+  auto owners = engine.SelectDeviceOwners(0, {owner_stream}, completed);
+  ASSERT_EQ(owners.size(), 1);
+  engine.HandleConfirmedStall(owners.front());
+  ASSERT_TRUE(owner_stream->IsFailed());
+  EXPECT_FALSE(late_stream->IsFailed());
+
+  auto late = make_operation(late_stream, KernelTypeEnum::kHLO).first;
+  EXPECT_FALSE(engine.ScheduleOperation(late.get(), late_stream));
+  ASSERT_TRUE(late_stream->IsFailed());
+  EXPECT_EQ(late_stream->GetFailure(), owner_stream->GetFailure());
+  EXPECT_TRUE(engine.DispatchAsyncExecutionTask(late.get()));
+  ASSERT_EQ(late->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(late->result_future.get().GetError().find("timed out"), std::string::npos);
+
+  auto [copy, copy_kernel] = make_operation(copy_stream.get(), KernelTypeEnum::kCopy);
+  EXPECT_CALL(*copy_kernel, Schedule(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(9), Return(true)));
+  EXPECT_TRUE(engine.ScheduleOperation(copy.get(), copy_stream.get()));
+  EXPECT_FALSE(copy_stream->IsFailed());
+
+  owner.reset();
+  late.reset();
+  engine.ClearRuntimeQueue(owner_stream);
+  engine.ClearRuntimeQueue(late_stream);
+  engine.ClearRuntimeQueue(copy_stream.get());
+  copy.reset();
+  engine.pending_async_ops_count_.store(0);
+  engine.xu_inflight_counts_[0][GetXUIndex(KernelTypeEnum::kCopy)] = 0;
+  CleanupStreamPools();
+  InitializeStreamPools();
+}
+
+// Streams on one device share a compute queue. Stream B's sequence waits behind the
+// stalled sequence of stream A. A confirmed stall of A also fails B with the same
+// error, and completes each blocked result. A stream with work only on another XU,
+// or only completed work, does not fail.
+TEST_F(OperationExecutionEngineTest, ComputeBehindStalledOwnerFailsWithOwnerError) {
+  // ForEachStreamImpl() walks the pool streams. Stop every worker that can walk them.
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  engine.Shutdown();
+
+  std::vector<std::shared_ptr<OperationContext>> operations;
+  auto add_scheduled_operation = [&](StreamImpl* stream, KernelTypeEnum type,
+                                     nrt::SequenceId sequence) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(type));
+    ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    operation->MarkScheduled(sequence);
+    engine.InjectIntoRuntimeQueue(stream, operation);
+    stream->AdvanceToNextOperation(operation.get());
+    operations.push_back(operation);
+    return operation;
+  };
+  XUCompletionState completed;
+  completed.Set(NRTA_XU_COMPUTE, 0, 4);
+  // Stall the compute owner of the default stream. Return the owner operation.
+  auto stall_default_stream_owner = [&] {
+    auto* owner_stream = GetDefaultStreamImpl(0);
+    auto owner = add_scheduled_operation(owner_stream, KernelTypeEnum::kHLO, 5);
+    auto owners = engine.SelectDeviceOwners(0, {owner_stream}, completed);
+    EXPECT_EQ(owners.size(), 1);
+    if (owners.size() == 1) engine.HandleConfirmedStall(owners.front());
+    EXPECT_TRUE(owner_stream->IsFailed());
+    return owner;
+  };
+  auto clear_streams = [&] {
+    engine.ClearRuntimeQueue(GetDefaultStreamImpl(0));
+    engine.ClearRuntimeQueue(GetPoolStreamImpl(0, 0));
+    operations.clear();
+  };
+  ASSERT_NE(GetDefaultStreamImpl(0), nullptr);
+  ASSERT_NE(GetPoolStreamImpl(0, 0), nullptr);
+  ASSERT_EQ(nrt::GetHardwareQueue(NRTA_XU_COMPUTE, GetDefaultStreamImpl(0)->stream_id), 0);
+  ASSERT_EQ(nrt::GetHardwareQueue(NRTA_XU_COMPUTE, GetPoolStreamImpl(0, 0)->stream_id), 0);
+
+  // Case 1: the other stream has a later collective and a completed compute request.
+  add_scheduled_operation(GetPoolStreamImpl(0, 0), KernelTypeEnum::kHLO, 4);
+  add_scheduled_operation(GetPoolStreamImpl(0, 0), KernelTypeEnum::kCollective, 7);
+  stall_default_stream_owner();
+  EXPECT_FALSE(GetPoolStreamImpl(0, 0)->IsFailed());
+  clear_streams();
+  // Get new streams. A failed stream stays failed.
+  CleanupStreamPools();
+  InitializeStreamPools();
+
+  // Case 2: the other stream has a later compute request on the same queue.
+  // The owner stream also has a later request on the same queue.
+  auto* owner_stream = GetDefaultStreamImpl(0);
+  auto* waiting_stream = GetPoolStreamImpl(0, 0);
+  auto waiting = add_scheduled_operation(waiting_stream, KernelTypeEnum::kHLO, 6);
+  auto owner = add_scheduled_operation(owner_stream, KernelTypeEnum::kHLO, 5);
+  auto owner_later = add_scheduled_operation(owner_stream, KernelTypeEnum::kHLO, 7);
+  auto owners = engine.SelectDeviceOwners(0, {owner_stream}, completed);
+  ASSERT_EQ(owners.size(), 1);
+  ASSERT_EQ(owners.front().operation, owner.get());
+  engine.HandleConfirmedStall(owners.front());
+  ASSERT_TRUE(owner_stream->IsFailed());
+
+  // B reports the error of A. A stays incomplete on the device.
+  EXPECT_TRUE(waiting_stream->IsFailed());
+  EXPECT_EQ(waiting_stream->GetFailure(), owner_stream->GetFailure());
+  std::string waiting_error;
+  try {
+    // Synchronize() of a stream that did not fail waits for the stuck work.
+    if (waiting_stream->IsFailed()) waiting_stream->Synchronize();
+  } catch (const std::exception& error) {
+    waiting_error = error.what();
+  }
+  EXPECT_EQ(waiting_error, torch_neuronx::ExceptionMessage(owner_stream->GetFailure()));
+  EXPECT_NE(waiting_error.find("timed out"), std::string::npos);
+  EXPECT_TRUE(owner->nrt_async_state_.is_scheduled);
+  // NEURON_LAUNCH_BLOCKING=1 waits on each blocked result.
+  for (auto* blocked : {waiting.get(), owner_later.get()}) {
+    ASSERT_EQ(blocked->result_future.wait_for(0s), std::future_status::ready);
+    EXPECT_NE(blocked->result_future.get().GetError().find("timed out"), std::string::npos);
+  }
+  waiting.reset();
+  owner.reset();
+  owner_later.reset();
+  clear_streams();
+  CleanupStreamPools();
+  InitializeStreamPools();
+
+  // Case 3: one poll confirms two owners. The first owner fails the stream of the
+  // second owner. The second owner still gets its result.
+  auto* first_stream = GetDefaultStreamImpl(0);
+  auto* second_stream = GetPoolStreamImpl(0, 0);
+  const int collective_queue = nrt::GetHardwareQueue(NRTA_XU_COLLECTIVES, second_stream->stream_id);
+  auto second = add_scheduled_operation(second_stream, KernelTypeEnum::kCollective, 3);
+  add_scheduled_operation(second_stream, KernelTypeEnum::kHLO, 6);
+  stall_default_stream_owner();
+  ASSERT_TRUE(second_stream->IsFailed());
+  engine.HandleConfirmedStall({second.get(), second_stream, StallPhase::kDeviceIncomplete,
+                               NRTA_XU_COLLECTIVES, collective_queue, 3, 0});
+  ASSERT_EQ(second->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(second->result_future.get().GetError().find("timed out"), std::string::npos);
+  EXPECT_EQ(second_stream->GetFailure(), first_stream->GetFailure());
+  second.reset();
+  clear_streams();
+  CleanupStreamPools();
+  InitializeStreamPools();
+
+  // Case 4: a merged request waits behind the owner. Each part gets the error.
+  auto* merged_stream = GetPoolStreamImpl(0, 0);
+  auto merged_kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*merged_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*merged_kernel, RequiresCompilation()).WillByDefault(Return(false));
+  auto merged = std::make_unique<OperationContext>(std::move(merged_kernel));
+  merged->stream = merged_stream;
+  merged->stream_id = merged_stream->stream_id;
+  merged->MarkExecutionReady();
+  merged->MarkScheduled(6);
+  OperationContext* merged_ptr = merged.get();
+  std::vector<std::shared_ptr<OperationContext>> parts;
+  std::vector<OperationContext*> parts_raw;
+  for (int i = 0; i < 2; ++i) {
+    auto part_kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*part_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+    ON_CALL(*part_kernel, RequiresCompilation()).WillByDefault(Return(false));
+    parts.push_back(std::make_shared<OperationContext>(std::move(part_kernel)));
+    parts.back()->stream = merged_stream;
+    parts.back()->stream_id = merged_stream->stream_id;
+    parts.back()->MarkExecutionReady();
+    parts_raw.push_back(parts.back().get());
+  }
+  auto state =
+      std::make_shared<ConcatenationState>(std::move(merged), parts_raw, [](OperationContext*) {});
+  merged_ptr->concatenation_state_raw_ = state.get();
+  for (auto& part : parts) {
+    part->concatenation_state_ = state;
+    engine.InjectIntoRuntimeQueue(merged_stream, part);
+    merged_stream->AdvanceToNextOperation(part.get());
+  }
+  stall_default_stream_owner();
+  ASSERT_TRUE(merged_stream->IsFailed());
+  for (auto& part : parts) {
+    ASSERT_EQ(part->result_future.wait_for(0s), std::future_status::ready);
+    EXPECT_NE(part->result_future.get().GetError().find("timed out"), std::string::npos);
+  }
+  clear_streams();
+  parts.clear();
+  state.reset();
+  CleanupStreamPools();
+  InitializeStreamPools();
+
+  // Case 5: the waiting stream failed before the stall. Its blocked request reports its own
+  // first error.
+  auto* early_stream = GetPoolStreamImpl(0, 0);
+  auto early = add_scheduled_operation(early_stream, KernelTypeEnum::kHLO, 6);
+  ASSERT_TRUE(early_stream->Fail(
+      std::make_exception_ptr(std::runtime_error("The stream failed before the stall."))));
+  stall_default_stream_owner();
+  ASSERT_EQ(early->result_future.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(early->result_future.get().GetError(), "The stream failed before the stall.");
+  early.reset();
+  clear_streams();
+}
+
+// The final recheck finds the owner gone: it completed or recovered before
+// the deadline. The detector must stand down, not confirm a stall.
+TEST_F(OperationExecutionEngineTest, RecheckReturningNulloptStandsDetectorDown) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+
+  StallOwner owner{
+      operation.get(), stream.get(), StallPhase::kHostRunning, NRTA_XU_TYPE_NUM, -1, 0, 41};
+  const auto start = std::chrono::steady_clock::now();
+  auto recheck = [](const StallOwner&) { return std::nullopt; };
+
+  EXPECT_TRUE(engine.ObserveStallOwners({owner}, start, 100ms, recheck).empty());
+  auto confirmed = engine.ObserveStallOwners({owner}, start + 100ms, 100ms, recheck);
+  EXPECT_TRUE(confirmed.empty());
+
+  // The dropped observation started a fresh clock: seeing the same owner
+  // again does not confirm at once.
+  EXPECT_TRUE(engine.ObserveStallOwners({owner}, start + 100ms, 100ms, recheck).empty());
+
+  engine.Shutdown();
+}
+
+// The final recheck finds a different identity at the same resource: the
+// owner moved on. The detector must not confirm a stall against a resource
+// someone else now holds.
+TEST_F(OperationExecutionEngineTest, RecheckReturningChangedOwnerStandsDetectorDown) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+
+  StallOwner owner{
+      operation.get(), stream.get(), StallPhase::kHostRunning, NRTA_XU_TYPE_NUM, -1, 0, 41};
+  StallOwner live_now = owner;
+  live_now.token = 42;  // A new token: a different operation now holds the resource.
+  const auto start = std::chrono::steady_clock::now();
+  auto recheck = [&live_now](const StallOwner&) { return std::optional<StallOwner>(live_now); };
+
+  EXPECT_TRUE(engine.ObserveStallOwners({owner}, start, 100ms, recheck).empty());
+  auto confirmed = engine.ObserveStallOwners({owner}, start + 100ms, 100ms, recheck);
+  EXPECT_TRUE(confirmed.empty());
+
+  engine.Shutdown();
+}
+
+// An idle device is never queried for completion state.
+TEST_F(OperationExecutionEngineTest, StallDetectorSkipsDevicesWithoutScheduledOperations) {
+  auto* mock_nrt = torch_neuronx::testing::MockNRT::GetInstance();
+  ::testing::Mock::VerifyAndClearExpectations(mock_nrt);
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, _, _, _)).Times(0);
+
+  // The engine holds no scheduled operation. The Times(0) expectation proves
+  // the poll costs no NRT call while the device is idle.
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  EXPECT_TRUE(engine.CollectStallOwners({0}).empty());
+  engine.Shutdown();
+}
+
+// One owner per hardware queue: the next sequence after the completion watermark.
+TEST_F(OperationExecutionEngineTest, DeviceOwnerUsesNextSequencePerPhysicalQueue) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  // Pick two distinct streams that GetHardwareQueue maps to the same physical
+  // queue. The owner selection is per queue, not per stream.
+  const int queue_count = nrt::GetNumQueuesForXU(NRTA_XU_COMPUTE);
+  auto first_stream = std::make_shared<StreamImpl>(0, 1);
+  auto second_stream = std::make_shared<StreamImpl>(0, queue_count <= 1 ? 2 : queue_count);
+
+  auto make_operation = [](StreamImpl* stream, nrt::SequenceId sequence) {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream;
+    operation->stream_id = stream->stream_id;
+    operation->MarkScheduled(sequence);
+    return operation;
+  };
+
+  // The newer sequence 7 waits behind the owner at sequence 3.
+  auto newer = make_operation(first_stream.get(), 7);
+  auto older = make_operation(second_stream.get(), 3);
+  engine.InjectIntoRuntimeQueue(first_stream.get(), newer);
+  engine.InjectIntoRuntimeQueue(second_stream.get(), older);
+
+  XUCompletionState completed;
+  completed.Set(NRTA_XU_COMPUTE, nrt::GetHardwareQueue(NRTA_XU_COMPUTE, second_stream->stream_id),
+                2);
+  auto owners = engine.SelectDeviceOwners(0, {first_stream.get(), second_stream.get()}, completed);
+
+  // Only the head of the queue can stall. The detector must blame sequence 3,
+  // because sequence 7 waits for it and is not the root cause.
+  ASSERT_EQ(owners.size(), 1);
+  EXPECT_EQ(owners.front().operation, older.get());
+  EXPECT_EQ(owners.front().sequence_id, 3);
+  EXPECT_EQ(owners.front().queue, nrt::GetHardwareQueue(NRTA_XU_COMPUTE, second_stream->stream_id));
+
+  engine.ClearRuntimeQueue(first_stream.get());
+  engine.ClearRuntimeQueue(second_stream.get());
+  engine.Shutdown();
+}
+
+// A sequence gap means that a runtime request still owns the queue.
+TEST_F(OperationExecutionEngineTest, RuntimeSequenceGapDoesNotSelectLaterOperation) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkScheduled(5);
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  const int queue = nrt::GetHardwareQueue(NRTA_XU_COMPUTE, stream->stream_id);
+  XUCompletionState completed;
+  completed.Set(NRTA_XU_COMPUTE, queue, 3);
+  EXPECT_TRUE(engine.SelectDeviceOwners(0, {stream.get()}, completed).empty());
+
+  completed.Set(NRTA_XU_COMPUTE, queue, 4);
+  auto owners = engine.SelectDeviceOwners(0, {stream.get()}, completed);
+  ASSERT_EQ(owners.size(), 1);
+  EXPECT_EQ(owners.front().operation, operation.get());
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.Shutdown();
+}
+
+// A read failure on one hardware queue must not blind the whole device: the
+// failed queue keeps its safe default (nothing completed yet), and every
+// other queue's read still lands.
+TEST_F(OperationExecutionEngineTest, ReadCompletionStateSurvivesOneFailedQueue) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto* mock_nrt = torch_neuronx::testing::MockNRT::GetInstance();
+  ::testing::Mock::VerifyAndClearExpectations(mock_nrt);
+  // Declared in gmock's match order: the general case first, the specific
+  // failing queue second, so the specific one is tried first.
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, _, _, _))
+      .WillRepeatedly(DoAll(SetArgPointee<3>(7), Return(NRT_SUCCESS)));
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, NRTA_XU_COMPUTE, 0, _))
+      .WillRepeatedly(Return(NRT_FAILURE));
+
+  XUCompletionState completed;
+  EXPECT_TRUE(engine.ReadCompletionState(0, &completed));
+  EXPECT_EQ(completed.Get(NRTA_XU_COMPUTE, 0), 0);
+  EXPECT_EQ(completed.Get(NRTA_XU_TENSOR_OP, 0), 7);
+
+  engine.Shutdown();
+}
+
+// An unread queue counts as completed sequence 0, so sequence 1 is its owner.
+TEST_F(OperationExecutionEngineTest, UnreadQueueSelectsSequenceOneAsOwner) {
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto* mock_nrt = torch_neuronx::testing::MockNRT::GetInstance();
+  ::testing::Mock::VerifyAndClearExpectations(mock_nrt);
+  const int unread_queue = nrt::GetHardwareQueue(NRTA_XU_COMPUTE, stream->stream_id);
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, _, _, _))
+      .WillRepeatedly(DoAll(SetArgPointee<3>(7), Return(NRT_SUCCESS)));
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, NRTA_XU_COMPUTE, unread_queue, _))
+      .WillRepeatedly(Return(NRT_FAILURE));
+
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkScheduled(1);
+
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  XUCompletionState completed;
+  EXPECT_TRUE(engine.ReadCompletionState(0, &completed));
+  auto owners = engine.SelectDeviceOwners(0, {stream.get()}, completed);
+  ASSERT_EQ(owners.size(), 1);
+  EXPECT_EQ(owners.front().operation, operation.get());
+
+  engine.ClearRuntimeQueue(stream.get());
+  engine.Shutdown();
+}
+
+// The final recheck must read the owner's queue before it confirms a stall.
+TEST_F(OperationExecutionEngineTest, UnreadOwnerQueueDoesNotConfirmStall) {
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkScheduled(5);
+
+  const int owner_queue = nrt::GetHardwareQueue(NRTA_XU_COMPUTE, stream->stream_id);
+  StallOwner owner{operation.get(),
+                   stream.get(),
+                   StallPhase::kDeviceIncomplete,
+                   NRTA_XU_COMPUTE,
+                   owner_queue,
+                   5,
+                   0};
+
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto* mock_nrt = torch_neuronx::testing::MockNRT::GetInstance();
+  ::testing::Mock::VerifyAndClearExpectations(mock_nrt);
+  // Declare the general case first. GMock matches the specific case first.
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, NRTA_XU_COMPUTE, owner_queue, _))
+      .WillOnce(Return(NRT_FAILURE));
+
+  EXPECT_FALSE(engine.RecheckStallOwner(owner).has_value());
+
+  engine.Shutdown();
+}
+
+// A device that fails every queue's read gives no information at all: only
+// then does the detector skip it for this poll.
+TEST_F(OperationExecutionEngineTest, ReadCompletionStateFailsOnlyWhenEveryQueueFails) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto* mock_nrt = torch_neuronx::testing::MockNRT::GetInstance();
+  ::testing::Mock::VerifyAndClearExpectations(mock_nrt);
+  EXPECT_CALL(*mock_nrt, nrta_get_sequence(_, _, _, _)).WillRepeatedly(Return(NRT_FAILURE));
+
+  XUCompletionState completed;
+  EXPECT_FALSE(engine.ReadCompletionState(0, &completed));
+
+  engine.Shutdown();
+}
+
+// A stream failure rejects new work with the stored error.
+TEST_F(OperationExecutionEngineTest, FailedStreamRejectsWork) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 101);
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream stalled."));
+  ASSERT_TRUE(stream->Fail(failure));
+
+  try {
+    stream->Query();
+    FAIL() << "The stream query did not report its error.";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "The stream stalled.");
+  }
+  EXPECT_TRUE(stream->IsFailed());
+
+  NeuronEvent event;
+  auto kernel = std::make_unique<EventDirectKernelExecution>(
+      "event_signal", event, EventDirectKernelExecution::EventAction::kSignal, 0);
+  auto result =
+      stream->SubmitOperationContext(std::make_unique<OperationContext>(std::move(kernel)));
+
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  auto operation_result = result.get();
+  EXPECT_FALSE(operation_result.IsSuccess());
+  EXPECT_EQ(operation_result.GetError(), "The stream stalled.");
+  EXPECT_THROW(event.query(), std::runtime_error);
+  EXPECT_TRUE(stream->IsFailed());
+  try {
+    stream->Synchronize();
+    FAIL() << "The stream did not report its error.";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "The stream stalled.");
+  }
+}
+
+// A failed stream cannot record a successful event.
+TEST_F(OperationExecutionEngineTest, FailedStreamRejectsEventRecord) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  NeuronStream stream = NeuronStream::getDefaultStream(/*device_index=*/0);
+  auto* stream_impl = stream.get_stream_impl();
+  ASSERT_NE(stream_impl, nullptr);
+  ASSERT_TRUE(
+      stream_impl->Fail(std::make_exception_ptr(std::runtime_error("The stream stalled."))));
+
+  NeuronEvent event;
+  try {
+    event.record(stream);
+    FAIL() << "The event record did not report the stream error.";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "The stream stalled.");
+  }
+  EXPECT_FALSE(event.get_impl()->is_recorded.load(std::memory_order_acquire));
+}
+
+// Verify that a kWait op consuming a failed event causes the consumer stream
+// to fail via stream->Fail(), not just a per-op error.
+TEST_F(OperationExecutionEngineTest, ErroredEventWaitFailsConsumerStream) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  NeuronEvent event;
+  auto stall_error = std::make_exception_ptr(std::runtime_error("The producer stream stalled."));
+  event.complete_event_with_error(stall_error);
+
+  auto kernel = std::make_unique<EventDirectKernelExecution>(
+      "test_event_wait", event, EventDirectKernelExecution::EventAction::kWait, 0);
+  auto op = std::make_shared<OperationContext>(std::move(kernel));
+  op->stream = stream.get();
+  op->stream_id = stream->stream_id;
+  op->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), op);
+  auto result = op->result_future;
+
+  ASSERT_TRUE(engine.DispatchAsyncExecutionTask(op.get()));
+
+  XUCompletionState completed_seqs;
+  engine.ProcessCompletions(stream.get(), completed_seqs);
+
+  EXPECT_TRUE(stream->IsFailed());
+  // NEURON_LAUNCH_BLOCKING=1 waits on the result of the kWait.
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_NE(result.get().GetError().find("producer stream stalled"), std::string::npos);
+  // The failed kWait must leave the queue, or the next pass selects it again
+  // and decrements the pending count a second time.
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0u);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+
+  engine.ProcessCompletions(stream.get(), completed_seqs);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+}
+
+// Queue an errored event wait instead of failing the consumer at submission.
+TEST_F(OperationExecutionEngineTest, WaitEventReportsErrorInConsumerFifo) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  const bool was_initialized = c10_neuron::is_initialized();
+  c10_neuron::set_initialized(true);
+  NeuronStream consumer = NeuronStream::getDefaultStream(/*device_index=*/0);
+
+  NeuronEvent event;
+  event.complete_event_with_error(
+      std::make_exception_ptr(std::runtime_error("The producer stream failed.")));
+
+  EXPECT_NO_THROW(consumer.wait_event(event));
+  EXPECT_THROW(consumer.synchronize(), std::runtime_error);
+  c10_neuron::set_initialized(was_initialized);
+}
+
+TEST_F(OperationExecutionEngineTest, HealthyCollectiveKeepsRuntimeWorker) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto* stream = GetDefaultStreamImpl(0);
+  std::vector<uint8_t> neff = {0x01};
+  std::thread::id collective_thread;
+  std::thread::id compute_thread;
+
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("inline_collective", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCA10);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+  model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                  std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}), 0,
+                                  true);
+  EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+      .WillOnce(::testing::Invoke(
+          [&](const auto&, NRT_STATUS* status, nrt::SequenceId* sequence, c10::StreamId) {
+            collective_thread = std::this_thread::get_id();
+            *status = NRT_SUCCESS;
+            *sequence = 1;
+            return true;
+          }));
+  auto collective = std::make_shared<OperationContext>(std::move(kernel));
+  collective->stream = stream;
+  collective->stream_id = stream->stream_id;
+  engine.SubmitOperation(collective);
+  ASSERT_EQ(collective->result_future.wait_for(2s), std::future_status::ready);
+  EXPECT_TRUE(collective->result_future.get().IsSuccess());
+
+  auto compute = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*compute, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*compute, RequiresCompilation()).WillByDefault(Return(false));
+  EXPECT_CALL(*compute, Schedule(_, _, _))
+      .WillOnce(
+          ::testing::Invoke([&](NRT_STATUS* status, nrt::SequenceId* sequence, c10::StreamId) {
+            compute_thread = std::this_thread::get_id();
+            *status = NRT_SUCCESS;
+            *sequence = 2;
+            return true;
+          }));
+  auto next = std::make_shared<OperationContext>(std::move(compute));
+  next->stream = stream;
+  next->stream_id = stream->stream_id;
+  engine.SubmitOperation(next);
+  ASSERT_EQ(next->result_future.wait_for(2s), std::future_status::ready);
+  EXPECT_TRUE(next->result_future.get().IsSuccess());
+  EXPECT_NE(collective_thread, std::this_thread::get_id());
+  EXPECT_EQ(collective_thread, compute_thread);
+}
+
+TEST_F(OperationExecutionEngineTest, BlockedPublishFailsOnlyOwnerAndKeepsOtherStreamsLive) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  const char* old_timeout = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      old_timeout ? std::make_optional<std::string>(old_timeout) : std::nullopt;
+  // Use the timeout cap instead of waiting for the healthy-call allowance.
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "2", 1);
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+  auto& engine = scoped.engine();
+  std::vector<uint8_t> neff = {0x01};
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::array<std::shared_ptr<OperationContext>, 2> operations;
+  std::array<std::promise<void>, 2> started;
+  const std::array<StreamImpl*, 2> streams = {GetDefaultStreamImpl(0), GetPoolStreamImpl(0, 0)};
+  for (auto* stream : streams) {
+    ASSERT_NE(stream, nullptr);
+  }
+
+  for (size_t index = 0; index < operations.size(); ++index) {
+    auto* stream = streams[index];
+    auto kernel = std::make_unique<MockCompilableKernelExecution>(
+        "retired_collective_" + std::to_string(index), "", "", true, 0);
+    kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+    auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCB00 + index);
+    EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+    model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                    std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}),
+                                    0, true);
+    EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+        .WillOnce(::testing::Invoke([&, index, released](const auto&, NRT_STATUS* status,
+                                                         nrt::SequenceId* sequence, c10::StreamId) {
+          started[index].set_value();
+          if (index == 0) released.wait();
+          *status = NRT_SUCCESS;
+          *sequence = index + 1;
+          return true;
+        }));
+    operations[index] = std::make_shared<OperationContext>(std::move(kernel));
+    operations[index]->stream = stream;
+    operations[index]->stream_id = stream->stream_id;
+    auto ready = started[index].get_future();
+    engine.SubmitOperation(operations[index]);
+    EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+  }
+  EXPECT_EQ(operations.back()->result_future.wait_for(2s), std::future_status::ready);
+  release.set_value();
+  for (const auto& operation : operations) {
+    EXPECT_EQ(operation->result_future.wait_for(2s), std::future_status::ready);
+  }
+  engine.Shutdown();
+  EXPECT_FALSE(operations.front()->result_future.get().IsSuccess());
+  EXPECT_TRUE(operations.back()->result_future.get().IsSuccess());
+}
+
+TEST_F(OperationExecutionEngineTest, ReplacementWorkersPreserveStallDeadline) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  const char* old_timeout = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      old_timeout ? std::make_optional<std::string>(old_timeout) : std::nullopt;
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "2", 1);
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+  auto& engine = scoped.engine();
+  std::vector<uint8_t> neff = {0x01};
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::array<std::shared_ptr<OperationContext>, 2> operations;
+  std::array<std::promise<std::chrono::steady_clock::time_point>, 2> entered;
+  std::array<std::future<std::chrono::steady_clock::time_point>, 2> arrivals = {
+      entered[0].get_future(), entered[1].get_future()};
+  const std::array<StreamImpl*, 2> streams = {GetDefaultStreamImpl(0), GetPoolStreamImpl(0, 0)};
+  for (size_t index = 0; index < operations.size(); ++index) {
+    auto* stream = streams[index];
+    ASSERT_NE(stream, nullptr);
+    auto kernel = std::make_unique<::testing::NiceMock<MockCompilableKernelExecution>>(
+        "blocked_deadline_" + std::to_string(index), "", "", true, 0);
+    kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+    auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCD00 + index);
+    EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+    model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                    std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}),
+                                    0, true);
+    EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+        .WillOnce(::testing::Invoke([released, index, &entered](const auto&, NRT_STATUS* status,
+                                                                nrt::SequenceId* sequence,
+                                                                c10::StreamId) {
+          entered[index].set_value(std::chrono::steady_clock::now());
+          released.wait();
+          *status = NRT_SUCCESS;
+          *sequence = index + 1;
+          return true;
+        }));
+    operations[index] = std::make_shared<OperationContext>(std::move(kernel));
+    operations[index]->stream = stream;
+    operations[index]->stream_id = stream->stream_id;
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  for (const auto& operation : operations) {
+    engine.SubmitOperation(operation);
+  }
+  std::array<std::optional<std::chrono::steady_clock::time_point>, 2> failure_times;
+  while ((!failure_times[0] || !failure_times[1]) &&
+         std::chrono::steady_clock::now() - start < 15s) {
+    for (size_t index = 0; index < operations.size(); ++index) {
+      if (!failure_times[index] && streams[index]->IsFailed()) {
+        failure_times[index] = std::chrono::steady_clock::now();
+        EXPECT_NE(torch_neuronx::ExceptionMessage(streams[index]->GetFailure())
+                      .find("phase=pre_sequence"),
+                  std::string::npos);
+      }
+    }
+    if (!failure_times[0] || !failure_times[1]) std::this_thread::sleep_for(10ms);
+  }
+  release.set_value();
+  for (const auto& operation : operations) {
+    EXPECT_EQ(operation->result_future.wait_for(3s), std::future_status::ready);
+  }
+  engine.Shutdown();
+  for (size_t index = 0; index < operations.size(); ++index) {
+    ASSERT_TRUE(failure_times[index].has_value());
+    ASSERT_EQ(arrivals[index].wait_for(0s), std::future_status::ready);
+    const auto publish_start = arrivals[index].get();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(*failure_times[index] - publish_start)
+            .count();
+    RecordProperty(
+        "publish_" + std::to_string(index) + "_delay_ms",
+        std::chrono::duration_cast<std::chrono::milliseconds>(publish_start - start).count());
+    RecordProperty("publish_" + std::to_string(index) + "_timeout_ms", elapsed);
+    EXPECT_GE(elapsed, 2000);
+    EXPECT_LT(elapsed, 3500);
+  }
+}
+
+// When the stall timeout is longer than the healthy allowance, the standby replaces
+// the worker before the timeout. A call that then returns must still succeed.
+TEST_F(OperationExecutionEngineTest, ReplacedHealthyCollectiveSucceedsBeforeTimeout) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  const char* old_timeout = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      old_timeout ? std::make_optional<std::string>(old_timeout) : std::nullopt;
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "30", 1);
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+  auto& engine = scoped.engine();
+  engine.SetHealthyPublishAllowance(200ms);
+  std::vector<uint8_t> neff = {0x01};
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::array<std::shared_ptr<OperationContext>, 2> operations;
+  std::array<std::promise<void>, 2> started;
+  const std::array<StreamImpl*, 2> streams = {GetDefaultStreamImpl(0), GetPoolStreamImpl(0, 0)};
+  for (auto* stream : streams) {
+    ASSERT_NE(stream, nullptr);
+  }
+
+  for (size_t index = 0; index < operations.size(); ++index) {
+    auto* stream = streams[index];
+    auto kernel = std::make_unique<MockCompilableKernelExecution>(
+        "healthy_collective_" + std::to_string(index), "", "", true, 0);
+    kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+    auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCE00 + index);
+    EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+    model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                    std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}),
+                                    0, true);
+    EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+        .WillOnce(::testing::Invoke([&, index, released](const auto&, NRT_STATUS* status,
+                                                         nrt::SequenceId* sequence, c10::StreamId) {
+          started[index].set_value();
+          if (index == 0) released.wait();
+          *status = NRT_SUCCESS;
+          *sequence = index + 1;
+          return true;
+        }));
+    operations[index] = std::make_shared<OperationContext>(std::move(kernel));
+    operations[index]->stream = stream;
+    operations[index]->stream_id = stream->stream_id;
+    auto ready = started[index].get_future();
+    engine.SubmitOperation(operations[index]);
+    EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+  }
+  // The first call still blocks the original worker. Only a successor can run the
+  // second collective, so its result proves the replacement.
+  EXPECT_EQ(operations.back()->result_future.wait_for(3s), std::future_status::ready);
+  // The replaced worker is still inside NRT, so exit must skip NRT close.
+  EXPECT_TRUE(torch_neuronx::is_teardown_unsafe());
+  release.set_value();
+  EXPECT_EQ(operations.front()->result_future.wait_for(3s), std::future_status::ready);
+  engine.Shutdown();
+  for (size_t index = 0; index < operations.size(); ++index) {
+    EXPECT_TRUE(operations[index]->result_future.get().IsSuccess());
+    EXPECT_FALSE(streams[index]->IsFailed());
+  }
+}
+
+TEST_F(OperationExecutionEngineTest, BlockedInlinePublishCanReturnAfterEngineDestruction) {
+  engine_->Shutdown();
+  NeuronResourceManager::Instance().GetOperationExecutionEngine().Shutdown();
+  // The standby retires the blocked worker at shutdown. A timeout of 0 starts no standby.
+  const char* old_timeout = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      old_timeout ? std::make_optional<std::string>(old_timeout) : std::nullopt;
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "600", 1);
+  auto scoped =
+      std::make_unique<ScopedTestEngine>(compilation_cache_.get(), model_handle_cache_.get());
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+  auto* stream = GetDefaultStreamImpl(0);
+  std::vector<uint8_t> neff = {0x01};
+  std::promise<void> started;
+  auto ready = started.get_future();
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("retired_shutdown", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCC00);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+  model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                  std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}), 0,
+                                  true);
+  EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+      .WillOnce(::testing::Invoke(
+          [&](const auto&, NRT_STATUS* status, nrt::SequenceId* sequence, c10::StreamId) {
+            started.set_value();
+            released.wait();
+            *status = NRT_SUCCESS;
+            *sequence = 1;
+            return true;
+          }));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream;
+  operation->stream_id = stream->stream_id;
+  std::weak_ptr<OperationContext> lifetime = operation;
+  scoped->engine().SubmitOperation(operation);
+  EXPECT_EQ(ready.wait_for(2s), std::future_status::ready);
+  const auto shutdown_start = std::chrono::steady_clock::now();
+  scoped->engine().Shutdown();
+  EXPECT_LT(std::chrono::steady_clock::now() - shutdown_start, 1s);
+  // Shutdown detached a worker that is still inside NRT, so exit must skip NRT close.
+  EXPECT_TRUE(torch_neuronx::is_teardown_unsafe());
+  scoped->engine().ClearRuntimeQueue(stream);
+  scoped.reset();
+  operation.reset();
+  EXPECT_FALSE(lifetime.expired());
+  release.set_value();
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!lifetime.expired() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_TRUE(lifetime.expired());
+}
+
+// Direct scheduling outside the worker uses a detached publish task.
+TEST_F(OperationExecutionEngineTest, CollectivePublishOutsideWorkerUsesDetachedTask) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto first_stream = std::make_shared<StreamImpl>(0, 1);
+  auto second_stream = std::make_shared<StreamImpl>(0, 2);
+
+  std::vector<uint8_t> neff = {0x01};
+  const std::string base_compile_key = "collective_model";
+  auto first_kernel =
+      std::make_unique<MockCompilableKernelExecution>(base_compile_key, "", "", true, 0);
+  first_kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+
+  nrt::ModelHandle* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xABCD);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(fake_model)).Times(1);
+  const std::string compile_key = first_kernel->GetCompileKey();
+  const std::string cache_key = model_handle_cache_->MakeCacheKey(compile_key, 0);
+  model_handle_cache_->StoreModel(
+      cache_key, std::shared_ptr<nrt::ModelHandle>(fake_model, nrt::ModelDeleter{}), 0, true);
+
+  auto first_started = std::make_shared<std::promise<void>>();
+  auto first_started_future = first_started->get_future();
+  auto second_started = std::make_shared<std::promise<void>>();
+  auto second_started_future = second_started->get_future();
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+
+  EXPECT_CALL(*first_kernel, ScheduleLoadedModel(_, _, _, _))
+      .WillOnce(::testing::Invoke([first_started, release_future](
+                                      const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* status,
+                                      nrt::SequenceId* sequence_id, c10::StreamId) {
+        first_started->set_value();
+        release_future.wait();
+        *status = NRT_SUCCESS;
+        *sequence_id = 11;
+        return true;
+      }));
+  auto first_operation = std::make_shared<OperationContext>(std::move(first_kernel));
+  first_operation->stream = first_stream.get();
+  first_operation->stream_id = first_stream->stream_id;
+  first_operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(first_stream.get(), first_operation);
+
+  EXPECT_TRUE(engine.ScheduleOperation(first_operation.get(), first_stream.get()));
+  const auto first_status = first_started_future.wait_for(1s);
+  EXPECT_EQ(first_status, std::future_status::ready);
+  if (first_status != std::future_status::ready) {
+    release.set_value();
+    engine.ClearRuntimeQueue(first_stream.get());
+    engine.Shutdown();
+    return;
+  }
+  // A retry must not start a second task for the same operation.
+  EXPECT_FALSE(engine.ScheduleOperation(first_operation.get(), first_stream.get()));
+
+  auto second_kernel =
+      std::make_unique<MockCompilableKernelExecution>(base_compile_key, "", "", true, 0);
+  second_kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  EXPECT_EQ(second_kernel->GetCompileKey(), compile_key);
+  EXPECT_CALL(*second_kernel, ScheduleLoadedModel(::testing::Truly([fake_model](const auto& model) {
+                                                    return model.get() == fake_model;
+                                                  }),
+                                                  _, _, _))
+      .WillOnce(::testing::Invoke([second_started, release_future](
+                                      const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* status,
+                                      nrt::SequenceId* sequence_id, c10::StreamId) {
+        second_started->set_value();
+        release_future.wait();
+        *status = NRT_SUCCESS;
+        *sequence_id = 12;
+        return true;
+      }));
+  auto second_operation = std::make_shared<OperationContext>(std::move(second_kernel));
+  second_operation->stream = second_stream.get();
+  second_operation->stream_id = second_stream->stream_id;
+  second_operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(second_stream.get(), second_operation);
+
+  EXPECT_TRUE(engine.ScheduleOperation(second_operation.get(), second_stream.get()));
+  const auto second_status = second_started_future.wait_for(1s);
+  EXPECT_EQ(second_status, std::future_status::ready);
+  if (second_status != std::future_status::ready) {
+    release.set_value();
+    for (int attempt = 0; attempt < 1000 && !engine.DrainSequencePublishTasks(); ++attempt) {
+      std::this_thread::sleep_for(1ms);
+    }
+    engine.ClearRuntimeQueue(first_stream.get());
+    engine.ClearRuntimeQueue(second_stream.get());
+    engine.Shutdown();
+    return;
+  }
+  EXPECT_FALSE(engine.DrainSequencePublishTasks());
+
+  release.set_value();
+  for (int attempt = 0; attempt < 1000 && (!first_operation->nrt_async_state_.is_scheduled ||
+                                           !second_operation->nrt_async_state_.is_scheduled);
+       ++attempt) {
+    engine.DrainSequencePublishTasks();
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_TRUE(first_operation->nrt_async_state_.is_scheduled);
+  EXPECT_TRUE(second_operation->nrt_async_state_.is_scheduled);
+
+  engine.ClearRuntimeQueue(first_stream.get());
+  engine.ClearRuntimeQueue(second_stream.get());
+  engine.Shutdown();
+}
+
+// The test thread calls ScheduleOperation, so the call takes the detached path.
+// The checked logic does not depend on the path.
+TEST_F(OperationExecutionEngineTest, FailedStreamRetainsCollectiveAfterLateCompletion) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  std::vector<uint8_t> neff = {0x01};
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("failed_stream_collective", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+
+  nrt::ModelHandle* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xCAFE);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(fake_model)).Times(1);
+  const std::string cache_key = model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0);
+  model_handle_cache_->StoreModel(
+      cache_key, std::shared_ptr<nrt::ModelHandle>(fake_model, nrt::ModelDeleter{}), 0, true);
+
+  auto started = std::make_shared<std::promise<void>>();
+  auto started_future = started->get_future();
+  auto finished = std::make_shared<std::promise<void>>();
+  auto finished_future = finished->get_future();
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+  EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+      .WillOnce(::testing::Invoke([started, finished, release_future](
+                                      const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* status,
+                                      nrt::SequenceId* sequence_id, c10::StreamId) {
+        started->set_value();
+        release_future.wait();
+        *status = NRT_SUCCESS;
+        *sequence_id = 33;
+        finished->set_value();
+        return true;
+      }));
+
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  ASSERT_TRUE(engine.ScheduleOperation(operation.get(), stream.get()));
+  ASSERT_EQ(started_future.wait_for(1s), std::future_status::ready);
+  ASSERT_GE(operation->xu_type, 0);
+  const auto xu_idx = static_cast<size_t>(operation->xu_type);
+
+  EXPECT_TRUE(stream->Fail(std::make_exception_ptr(std::runtime_error("The stream failed."))));
+  EXPECT_EQ(operation->xu_type, static_cast<int32_t>(xu_idx));
+
+  EXPECT_TRUE(engine.DispatchAsyncExecutionTask(operation.get()));
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 1);
+  EXPECT_TRUE(engine.RuntimeCursorAtEnd(stream.get()));
+
+  release.set_value();
+  ASSERT_EQ(finished_future.wait_for(1s), std::future_status::ready);
+  bool publish_drained = false;
+  for (int attempt = 0; attempt < 5000; ++attempt) {
+    if (engine.DrainSequencePublishTasks() ||
+        !operation->sequence_publish_pending_.load(std::memory_order_acquire)) {
+      publish_drained = true;
+      break;
+    }
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_TRUE(publish_drained);
+  const auto inflight_before = engine.xu_inflight_counts_[0][xu_idx];
+  const auto pending_before = engine.pending_async_ops_count_.load();
+  ASSERT_GT(inflight_before, 0);
+
+  // A failed stream retains in-flight work while the device still runs it.
+  engine.ProcessCompletions(stream.get(), XUCompletionState{});
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 1);
+  EXPECT_EQ(engine.xu_inflight_counts_[0][xu_idx], inflight_before);
+  EXPECT_EQ(operation->xu_type, static_cast<int32_t>(xu_idx));
+
+  // Completed work releases its credit and pending count exactly once.
+  XUCompletionState completed;
+  completed.Set(static_cast<nrta_xu_t>(xu_idx),
+                nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id), 33);
+  engine.ProcessCompletions(stream.get(), completed);
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0);
+  EXPECT_EQ(engine.xu_inflight_counts_[0][xu_idx], inflight_before - 1);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), pending_before - 1);
+  EXPECT_FALSE(operation->result_future.get().IsSuccess());
+  engine.ProcessCompletions(stream.get(), completed);
+  EXPECT_EQ(engine.xu_inflight_counts_[0][xu_idx], inflight_before - 1);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), pending_before - 1);
+
+  // With one credit for each XU, a healthy stream on the same device can schedule.
+  ASSERT_EQ(GetXUIndex(KernelTypeEnum::kHLO), xu_idx);
+  const auto max_inflight = engine.max_inflight_per_xu_;
+  engine.max_inflight_per_xu_ = 1;
+  auto healthy = std::make_shared<StreamImpl>(0, 2);
+  auto healthy_kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*healthy_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*healthy_kernel, RequiresCompilation()).WillByDefault(Return(false));
+  EXPECT_CALL(*healthy_kernel, Schedule(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(1), Return(true)));
+  auto healthy_operation = std::make_shared<OperationContext>(std::move(healthy_kernel));
+  healthy_operation->stream = healthy.get();
+  healthy_operation->stream_id = healthy->stream_id;
+  healthy_operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(healthy.get(), healthy_operation);
+  EXPECT_TRUE(engine.ScheduleOperation(healthy_operation.get(), healthy.get()));
+
+  engine.ClearRuntimeQueue(healthy.get());
+  engine.xu_inflight_counts_[0][xu_idx] = 0;
+  engine.xu_slot_bitmask_[0][xu_idx] = 0;
+  engine.pending_async_ops_count_.store(0);
+  engine.max_inflight_per_xu_ = max_inflight;
+}
+
+// A merged operation holds one XU credit for all of its parts. A failed stream
+// must release that credit once, not once for each cascading operation.
+TEST_F(OperationExecutionEngineTest, FailedStreamReleasesMergedCreditOnce) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto make_operation = [&stream]() {
+    auto kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+    auto operation = std::make_unique<OperationContext>(std::move(kernel));
+    operation->stream = stream.get();
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    return operation;
+  };
+
+  auto merged = make_operation();
+  merged->MarkScheduled(5);
+  merged->dispatch_slot = 0;
+  OperationContext* merged_ptr = merged.get();
+  std::vector<std::shared_ptr<OperationContext>> cascading;
+  std::vector<OperationContext*> cascading_raw;
+  for (int i = 0; i < 2; ++i) {
+    cascading.push_back(make_operation());
+    cascading_raw.push_back(cascading.back().get());
+  }
+  auto state = std::make_shared<ConcatenationState>(std::move(merged), cascading_raw,
+                                                    [](OperationContext*) {});
+  merged_ptr->concatenation_state_raw_ = state.get();
+  for (auto& cascading_operation : cascading) {
+    cascading_operation->concatenation_state_ = state;
+    engine.InjectIntoRuntimeQueue(stream.get(), cascading_operation);
+  }
+  // The first part scheduled the merged operation. The cursor is at the second part.
+  stream->AdvanceToNextOperation(cascading.front().get());
+  const auto xu_idx = GetXUIndex(KernelTypeEnum::kHLO);
+  engine.xu_inflight_counts_[0][xu_idx] = 1;
+  engine.xu_slot_bitmask_[0][xu_idx] = 1;
+  engine.pending_async_ops_count_.store(1);
+
+  ASSERT_TRUE(stream->Fail(std::make_exception_ptr(std::runtime_error("The stream failed."))));
+  // The merged operation still runs and points to the second part. Keep the part.
+  EXPECT_TRUE(engine.DispatchAsyncExecutionTask(cascading.back().get()));
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 2u);
+  XUCompletionState completed;
+  completed.Set(static_cast<nrta_xu_t>(xu_idx),
+                nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id), 5);
+  for (int pass = 0; pass < 2; ++pass) {
+    engine.ProcessCompletions(stream.get(), completed);
+    EXPECT_EQ(engine.xu_inflight_counts_[0][xu_idx], 0);
+    EXPECT_EQ(static_cast<int>(engine.xu_slot_bitmask_[0][xu_idx]), 0);
+    EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+    EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0);
+  }
+
+  engine.ClearRuntimeQueue(stream.get());
+  cascading.clear();
+  state.reset();
+  engine.Shutdown();
+}
+
+// A detached publisher that still runs at shutdown keeps its own state and a
+// duplicate fd, so it completes safely and teardown stays safe. Only a caller on
+// another thread takes the detached path. BlockedInlinePublishCanReturnAfterEngineDestruction
+// covers the inline path of the runtime worker.
+TEST_F(OperationExecutionEngineTest, DetachedPublisherAtShutdownKeepsTeardownSafe) {
+  ScopedTestEngine scoped(compilation_cache_.get(), model_handle_cache_.get());
+  auto& engine = scoped.engine();
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+
+  std::vector<uint8_t> neff = {0x01};
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("blocked_publish_shutdown", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+
+  nrt::ModelHandle* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xBEEF);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(fake_model)).Times(1);
+  const std::string cache_key = model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0);
+  model_handle_cache_->StoreModel(
+      cache_key, std::shared_ptr<nrt::ModelHandle>(fake_model, nrt::ModelDeleter{}), 0, true);
+
+  auto started = std::make_shared<std::promise<void>>();
+  auto started_future = started->get_future();
+  auto finished = std::make_shared<std::promise<void>>();
+  auto finished_future = finished->get_future();
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+  EXPECT_CALL(*kernel, ScheduleLoadedModel(_, _, _, _))
+      .WillOnce(::testing::Invoke([started, finished, release_future](
+                                      const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* status,
+                                      nrt::SequenceId* sequence_id, c10::StreamId) {
+        started->set_value();
+        release_future.wait();
+        *status = NRT_SUCCESS;
+        *sequence_id = 44;
+        finished->set_value();
+        return true;
+      }));
+
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  ASSERT_TRUE(engine.ScheduleOperation(operation.get(), stream.get()));
+  ASSERT_EQ(started_future.wait_for(1s), std::future_status::ready);
+
+  // The stream has no failure yet because the stall is not confirmed.
+  engine.Shutdown();
+  EXPECT_FALSE(torch_neuronx::is_teardown_unsafe());
+
+  // Unblock the publisher and wait for it, so the test tears down cleanly.
+  release.set_value();
+  ASSERT_EQ(finished_future.wait_for(1s), std::future_status::ready);
+  for (int attempt = 0;
+       attempt < 1000 && operation->sequence_publish_pending_.load(std::memory_order_acquire);
+       ++attempt) {
+    engine.DrainSequencePublishTasks();
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_FALSE(operation->sequence_publish_pending_.load(std::memory_order_acquire));
+  engine.ClearRuntimeQueue(stream.get());
+}
+
+// The test thread calls ScheduleOperation, so the call takes the detached path.
+// The checked logic does not depend on the path.
+TEST_F(OperationExecutionEngineTest, FailedCollectivePublishReleasesXuCredit) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  std::vector<uint8_t> neff = {0x01};
+
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(_)).Times(9);
+  for (int attempt = 0; attempt < 9; ++attempt) {
+    auto kernel = std::make_unique<MockCompilableKernelExecution>(
+        "failed_collective_" + std::to_string(attempt), "", "", true, 0);
+    kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+    const std::string cache_key = model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0);
+    auto* fake_model =
+        reinterpret_cast<nrt::ModelHandle*>(static_cast<uintptr_t>(0x1000 + attempt));
+    model_handle_cache_->StoreModel(
+        cache_key, std::shared_ptr<nrt::ModelHandle>(fake_model, nrt::ModelDeleter{}), 0, true);
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    EXPECT_CALL(*kernel, Schedule(_, _, _))
+        .WillOnce(::testing::Invoke([release_future](NRT_STATUS*, nrt::SequenceId*, c10::StreamId) {
+          release_future.wait();
+          return false;
+        }));
+
+    auto operation = std::make_shared<OperationContext>(std::move(kernel));
+    operation->stream = stream.get();
+    operation->stream_id = stream->stream_id;
+    operation->MarkExecutionReady();
+    auto result = operation->result_future;
+    engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+    // The test calls ScheduleOperation outside the runtime worker. Publish after its counters.
+    const bool scheduled = engine.ScheduleOperation(operation.get(), stream.get());
+    release.set_value();
+    ASSERT_TRUE(scheduled);
+    for (int poll = 0; poll < 1000 && result.wait_for(0s) != std::future_status::ready; ++poll) {
+      engine.DrainSequencePublishTasks();
+      std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(result.get().IsSuccess());
+  }
+
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(20), Return(true)));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  EXPECT_TRUE(engine.ScheduleOperation(operation.get(), stream.get()));
+
+  engine.ClearRuntimeQueue(stream.get());
+  ASSERT_EQ(engine.pending_async_ops_count_.load(), 1);
+  engine.Shutdown();
+}
+
+// A stall fails a stream that a pinned block used. The free in the deleter must
+// not raise, and the block must stay out of the pool.
+TEST_F(OperationExecutionEngineTest, PinnedFreeAfterStreamFailureKeepsBlockOutOfPool) {
+  // Use an encoded stream ID. StreamImpl::stream_id is not in the c10::StreamId space.
+  auto neuron_stream = NeuronStream::createStream(/*device_index=*/0);
+  auto* stream = neuron_stream.get_stream_impl();
+  ASSERT_NE(stream, nullptr);
+  auto* host_allocator = torch_neuronx::GetNeuronHostAllocatorAsHostAllocator();
+  // Use a size that no other test uses, so that this test owns the free blocks of the size.
+  constexpr size_t kBlockSize = 3 << 20;
+  {
+    // Control: a freed block with no recorded event returns to the pool.
+    auto first = torch_neuronx::GetNeuronHostAllocator()->allocate(kBlockSize);
+    void* free_block = first.get();
+    first.clear();
+    auto again = torch_neuronx::GetNeuronHostAllocator()->allocate(kBlockSize);
+    ASSERT_EQ(again.get(), free_block);
+  }
+  auto data_ptr = torch_neuronx::GetNeuronHostAllocator()->allocate(kBlockSize);
+  void* block = data_ptr.get();
+  c10::Stream used_stream(c10::Stream::UNSAFE, c10::Device(c10::DeviceType::PrivateUse1, 0),
+                          neuron_stream.id());
+  ASSERT_TRUE(host_allocator->record_event(block, data_ptr.get_context(), used_stream));
+  stream->Fail(std::make_exception_ptr(std::runtime_error("The stream stalled.")));
+
+  data_ptr.clear();
+  auto next = torch_neuronx::GetNeuronHostAllocator()->allocate(kBlockSize);
+  EXPECT_NE(next.get(), block);
+
+  next.clear();
+  CleanupStreamPools();
+  InitializeStreamPools();
+}
+
+// An NRT error from the collective call goes to the execution error handler.
+TEST_F(OperationExecutionEngineTest, CollectivePublishNrtErrorUsesExecutionErrorHandler) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  std::vector<uint8_t> neff = {0x01};
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("nrt_error_collective", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  auto* model = reinterpret_cast<nrt::ModelHandle*>(0x3000);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+  model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                  std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}), 0,
+                                  true);
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .WillOnce(::testing::Throw(torch_neuronx::ExecutionRuntimeException("schedule rejected")));
+
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  auto result = operation->result_future;
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  ASSERT_TRUE(engine.ScheduleOperation(operation.get(), stream.get()));
+  for (int poll = 0; poll < 1000 && result.wait_for(0s) != std::future_status::ready; ++poll) {
+    engine.DrainSequencePublishTasks();
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  const auto& outcome = result.get();
+  EXPECT_FALSE(outcome.IsSuccess());
+  EXPECT_THAT(outcome.GetError(), ::testing::HasSubstr("NRT EXECUTION FAILED: schedule rejected"));
+  EXPECT_FALSE(stream->IsFailed());
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+  engine.Shutdown();
+}
+
+// The stream fails while the collective call is blocked. The call then returns without a
+// sequence. The failed stream must release the retained operation and report the stream error.
+TEST_F(OperationExecutionEngineTest, FailedStreamReleasesUnpublishedCollective) {
+  MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  std::vector<uint8_t> neff = {0x01};
+  auto kernel =
+      std::make_unique<MockCompilableKernelExecution>("unpublished_collective", "", "", true, 0);
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  auto* model = reinterpret_cast<nrt::ModelHandle*>(0x2000);
+  EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+  model_handle_cache_->StoreModel(model_handle_cache_->MakeCacheKey(kernel->GetCompileKey(), 0),
+                                  std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}), 0,
+                                  true);
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .WillOnce(::testing::Invoke([release_future](NRT_STATUS*, nrt::SequenceId*, c10::StreamId) {
+        release_future.wait();
+        return false;
+      }));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream.get();
+  operation->stream_id = stream->stream_id;
+  operation->MarkExecutionReady();
+  auto result = operation->result_future;
+  engine.InjectIntoRuntimeQueue(stream.get(), operation);
+
+  ASSERT_TRUE(engine.ScheduleOperation(operation.get(), stream.get()));
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream failed during publish."));
+  ASSERT_TRUE(stream->Fail(failure));
+  // The failed stream rejects the result, but keeps the operation while the call is pending.
+  EXPECT_TRUE(engine.DispatchAsyncExecutionTask(operation.get()));
+  EXPECT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 1u);
+
+  release.set_value();
+  for (int poll = 0; poll < 1000 && engine.RuntimeQueueSize(stream.get()) != 0; ++poll) {
+    engine.DrainSequencePublishTasks();
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(engine.RuntimeQueueSize(stream.get()), 0u);
+  EXPECT_EQ(engine.pending_async_ops_count_.load(), 0);
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(result.get().GetError(), "The stream failed during publish.");
+  operation.reset();
+  engine.Shutdown();
+}
+
+// The test thread calls ScheduleOperation, so the call takes the detached path.
+// The checked logic does not depend on the path.
+TEST_F(OperationExecutionEngineTest, ComputeWaitsForPendingCollectiveOnSharedXu) {
+  const char* old_timeout = std::getenv("TORCH_NEURONX_STALL_TIMEOUT");
+  const std::optional<std::string> previous =
+      old_timeout ? std::make_optional<std::string>(old_timeout) : std::nullopt;
+  setenv("TORCH_NEURONX_STALL_TIMEOUT", "3600", 1);
+  for (const int failure_kind : {0, 1, 2, 3}) {
+    const bool fail_owner = failure_kind == 1 || failure_kind == 3;
+    MockOperationExecutionEngine engine(compilation_cache_.get(), model_handle_cache_.get());
+    auto collective_stream = std::make_shared<StreamImpl>(0, 1);
+    auto compute_stream = std::make_shared<StreamImpl>(0, 2);
+    std::vector<uint8_t> neff = {0x01};
+    auto collective_kernel = std::make_unique<MockCompilableKernelExecution>(
+        "blocked_collective_" + std::to_string(failure_kind), "", "", true, 0);
+    collective_kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+    auto* fake_model = reinterpret_cast<nrt::ModelHandle*>(0x3000 + failure_kind * 16);
+    EXPECT_CALL(*torch_neuronx::testing::MockNRT::GetInstance(), nrt_unload(fake_model)).Times(1);
+    const auto cache_key = model_handle_cache_->MakeCacheKey(collective_kernel->GetCompileKey(), 0);
+    model_handle_cache_->StoreModel(
+        cache_key, std::shared_ptr<nrt::ModelHandle>(fake_model, nrt::ModelDeleter{}), 0, true);
+
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    EXPECT_CALL(*collective_kernel, ScheduleLoadedModel(_, _, _, _))
+        .WillOnce(::testing::Invoke(
+            [&started, release_future](const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* status,
+                                       nrt::SequenceId* sequence_id, c10::StreamId) {
+              started.set_value();
+              release_future.wait();
+              *status = NRT_SUCCESS;
+              *sequence_id = 90;
+              return true;
+            }));
+    auto collective = std::make_shared<OperationContext>(std::move(collective_kernel));
+    collective->stream = collective_stream.get();
+    collective->stream_id = collective_stream->stream_id;
+    collective->MarkExecutionReady();
+    engine.InjectIntoRuntimeQueue(collective_stream.get(), collective);
+    EXPECT_TRUE(engine.ScheduleOperation(collective.get(), collective_stream.get()));
+    EXPECT_EQ(started_future.wait_for(1s), std::future_status::ready);
+
+    auto compute_kernel = std::make_unique<MockNeuronKernelExecution>();
+    ON_CALL(*compute_kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+    ON_CALL(*compute_kernel, RequiresCompilation()).WillByDefault(Return(false));
+    EXPECT_CALL(*compute_kernel, Schedule(_, _, _))
+        .Times(fail_owner ? 0 : 1)
+        .WillRepeatedly(DoAll(SetArgPointee<0>(NRT_SUCCESS), SetArgPointee<1>(91), Return(true)));
+    auto compute = std::make_shared<OperationContext>(std::move(compute_kernel));
+    compute->stream = compute_stream.get();
+    compute->stream_id = compute_stream->stream_id;
+    compute->MarkExecutionReady();
+    engine.InjectIntoRuntimeQueue(compute_stream.get(), compute);
+    if (failure_kind >= 2) {
+      collective_stream->Fail(std::make_exception_ptr(
+          std::runtime_error("An earlier operation failed on this stream.")));
+    }
+    if (fail_owner) {
+      const auto now = std::chrono::steady_clock::now();
+      EXPECT_TRUE(engine.DetectStalledOwners({0}, now).empty());
+      const auto stalled = engine.DetectStalledOwners({0}, now + 1h);
+      EXPECT_EQ(stalled.size(), 1);
+      for (const auto& owner : stalled) {
+        engine.HandleConfirmedStall(owner);
+      }
+      EXPECT_TRUE(engine.CollectStallOwners({0}).empty());
+    }
+    EXPECT_FALSE(engine.ScheduleOperation(compute.get(), compute_stream.get()));
+    EXPECT_EQ(compute_stream->IsFailed(), fail_owner);
+    if (failure_kind == 1) {
+      EXPECT_EQ(compute_stream->GetFailure(), collective_stream->GetFailure());
+    } else if (failure_kind == 3) {
+      EXPECT_NE(compute_stream->GetFailure(), nullptr);
+      EXPECT_NE(compute_stream->GetFailure(), collective_stream->GetFailure());
+    }
+    release.set_value();
+    for (int poll = 0; poll < 1000 && collective->sequence_publish_pending_.load(); ++poll) {
+      engine.DrainSequencePublishTasks();
+      std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_FALSE(collective->sequence_publish_pending_.load());
+    if (!fail_owner) {
+      EXPECT_TRUE(engine.ScheduleOperation(compute.get(), compute_stream.get()));
+    }
+    engine.ClearRuntimeQueue(collective_stream.get());
+    engine.ClearRuntimeQueue(compute_stream.get());
+    torch_neuronx::reset_teardown_unsafe_for_testing();
+    engine.Shutdown();
+  }
+  if (previous) {
+    setenv("TORCH_NEURONX_STALL_TIMEOUT", previous->c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_STALL_TIMEOUT");
+  }
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+class ConcatenationStateMetricsTest : public OperationExecutionEngineTest {};
+
+TEST_F(ConcatenationStateMetricsTest, PublishesSubmissionAcrossThreads) {
+  auto operation = std::make_unique<OperationContext>(
+      std::make_unique<::testing::NiceMock<MockNeuronKernelExecution>>());
+  ConcatenationState state(std::move(operation), {}, [](OperationContext*) {}, 42);
+  EXPECT_EQ(state.GetMetricsId(), 42);
+  EXPECT_FALSE(state.WasDeviceSubmitted());
+  int published = 0;
+  std::thread writer([&] {
+    published = 73;
+    state.MarkDeviceSubmitted();
+  });
+  while (!state.WasDeviceSubmitted()) std::this_thread::yield();
+  EXPECT_EQ(published, 73);
+  writer.join();
 }

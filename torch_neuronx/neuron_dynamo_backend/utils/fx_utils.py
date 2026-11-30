@@ -12,11 +12,17 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 logger = logging.getLogger(__name__)
 
 
-def _add_metadata_to_node(node: torch.fx.Node, shape, dtype) -> torch.fx.Node:
-    """Add metadata to a node for torch-mlir compatibility."""
+def _add_metadata_to_node(
+    node: torch.fx.Node, shape, dtype, fake_mode: FakeTensorMode | None = None
+) -> torch.fx.Node:
+    """Add metadata to a node for torch-mlir compatibility.
+
+    Pass ``fake_mode`` to use one mode for many nodes. Each new FakeTensorMode records
+    the full Python stack, which is slow inside a deep torch.compile stack.
+    """
     if not hasattr(node, "meta"):
         node.meta = {}
-    with FakeTensorMode():
+    with fake_mode if fake_mode is not None else FakeTensorMode():
         node.meta["val"] = torch.empty(shape, dtype=dtype)
     return node
 

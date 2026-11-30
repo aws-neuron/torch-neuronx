@@ -496,6 +496,30 @@ TEST(DowncastArgsTest, PreservesValues) {
   EXPECT_NEAR(result[2].item<float>(), 3.5f, 1e-6);
 }
 
+TEST(DowncastArgsTest, Float8ToFloat32KeepsFractions) {
+  for (auto dt : {c10::ScalarType::Float8_e4m3fn, c10::ScalarType::Float8_e5m2}) {
+    auto t = torch::tensor({0.25, 0.5, 1.5, -2.5}, torch::kFloat32).to(dt);
+    std::vector<c10::IValue> args = {t, torch::zeros({4}, dt), 1};
+    DowncastArgs(args, AddSchema());
+    auto result = args[0].toTensor();
+    EXPECT_EQ(result.scalar_type(), c10::ScalarType::Float) << dt;
+    EXPECT_NEAR(result[0].item<float>(), 0.25f, 1e-6) << dt;
+    EXPECT_NEAR(result[1].item<float>(), 0.5f, 1e-6) << dt;
+    EXPECT_NEAR(result[2].item<float>(), 1.5f, 1e-6) << dt;
+    EXPECT_NEAR(result[3].item<float>(), -2.5f, 1e-6) << dt;
+  }
+}
+
+TEST(DowncastTensorListTest, Float8ToFloat32KeepsFractions) {
+  // A collective downcasts its tensors with this function. An int32 target gave 0 for 0.5.
+  std::vector<at::Tensor> tensors = {
+      torch::tensor({0.5, 1.5}, torch::kFloat32).to(c10::ScalarType::Float8_e4m3fn)};
+  EXPECT_TRUE(DowncastTensorList(tensors));
+  EXPECT_EQ(tensors[0].scalar_type(), c10::ScalarType::Float);
+  EXPECT_NEAR(tensors[0][0].item<float>(), 0.5f, 1e-6);
+  EXPECT_NEAR(tensors[0][1].item<float>(), 1.5f, 1e-6);
+}
+
 // ═══════════════════════════════════════════════════════════════
 //  SnapshotOutTensors
 // ═══════════════════════════════════════════════════════════════
@@ -1287,6 +1311,202 @@ TEST(CoalesceAdjacentViewsTest, SingleEntryTilesItself) {
 TEST(CoalesceAdjacentViewsTest, UndefinedEntryDeclines) {
   auto base = torch::zeros({512}, torch::kFloat32);
   EXPECT_FALSE(CoalesceAdjacentViews(MakeList({base, at::Tensor()})).defined());
+}
+
+// ---------------------------------------------------------------
+//  CoalesceSmallRowView
+// ---------------------------------------------------------------
+
+static void ExpectSameElements(const at::Tensor& t, const std::vector<int64_t>& sizes,
+                               const std::vector<int64_t>& strides) {
+  auto flat = t.as_strided(sizes, strides, t.storage_offset());
+  EXPECT_TRUE(torch::equal(flat.contiguous().view(t.sizes()), t.contiguous()));
+}
+
+TEST(CoalesceSmallRowViewTest, FusedQkvSplitViewMergesToRank2) {
+  auto qkv = torch::arange(4 * 64 * 2 * 10 * 64, torch::kFloat32).to(torch::kBFloat16);
+  auto xk = qkv.view({4, 64, 2, 10, 64}).narrow(3, 8, 1).reshape({4, 64, 2, 64});
+  ASSERT_FALSE(xk.is_contiguous());
+  std::vector<int64_t> sizes, strides;
+  ASSERT_TRUE(CoalesceSmallRowView(xk, sizes, strides));
+  EXPECT_EQ(sizes, (std::vector<int64_t>{512, 64}));
+  EXPECT_EQ(strides, (std::vector<int64_t>{640, 1}));
+  ExpectSameElements(xk, sizes, strides);
+}
+
+TEST(CoalesceSmallRowViewTest, RowBytesWindow) {
+  std::vector<int64_t> sizes, strides;
+  auto base = torch::zeros({4, 8, 2, 10, 64}, torch::kFloat32);
+  auto rows = [&](int64_t w) { return base.select(3, 5).narrow(3, 0, w); };
+  EXPECT_FALSE(CoalesceSmallRowView(rows(16), sizes, strides));  // 64 B
+  EXPECT_TRUE(CoalesceSmallRowView(rows(17), sizes, strides));   // 68 B
+  EXPECT_TRUE(CoalesceSmallRowView(rows(32), sizes, strides));   // 128 B
+  EXPECT_FALSE(CoalesceSmallRowView(rows(33), sizes, strides));  // 132 B
+  auto half = base.to(torch::kBFloat16);
+  EXPECT_TRUE(CoalesceSmallRowView(half.select(3, 5), sizes, strides));  // 128 B
+  EXPECT_FALSE(CoalesceSmallRowView(half.select(3, 5).narrow(3, 0, 32), sizes, strides));
+}
+
+TEST(CoalesceSmallRowViewTest, DtypeGate) {
+  std::vector<int64_t> sizes, strides;
+  auto base = torch::zeros({4, 8, 2, 10, 128}, torch::kInt8);
+  EXPECT_FALSE(CoalesceSmallRowView(base.select(3, 5), sizes, strides));
+  EXPECT_FALSE(CoalesceSmallRowView(base.to(torch::kBool).select(3, 5), sizes, strides));
+  auto rows = [&](c10::ScalarType dt, int64_t w) {
+    return base.to(dt).select(3, 5).narrow(3, 0, w);
+  };
+  EXPECT_FALSE(CoalesceSmallRowView(rows(torch::kInt16, 64), sizes, strides));
+  EXPECT_TRUE(CoalesceSmallRowView(rows(torch::kHalf, 64), sizes, strides));
+  EXPECT_TRUE(CoalesceSmallRowView(rows(torch::kInt32, 32), sizes, strides));
+  EXPECT_FALSE(CoalesceSmallRowView(rows(torch::kFloat64, 16), sizes, strides));
+}
+
+TEST(CoalesceSmallRowViewTest, DeclinesLowRankStridedRowsAndNoMerge) {
+  std::vector<int64_t> sizes, strides;
+  auto base = torch::zeros({64, 10, 64}, torch::kBFloat16);
+  EXPECT_FALSE(CoalesceSmallRowView(base.select(1, 3), sizes, strides));  // rank 2
+  auto t = torch::zeros({4, 64, 128}, torch::kBFloat16).transpose(0, 1).narrow(2, 0, 64);
+  EXPECT_FALSE(CoalesceSmallRowView(t, sizes, strides));  // transposed outer dims do not merge
+  auto step = torch::zeros({4, 8, 128}, torch::kBFloat16).slice(2, 0, 128, 2);
+  EXPECT_FALSE(CoalesceSmallRowView(step, sizes, strides));  // last stride 2
+}
+
+TEST(CoalesceSmallRowViewTest, DropsSizeOneDimsAndKeepsOffset) {
+  auto base = torch::arange(3 * 1 * 16 * 1 * 128, torch::kFloat32).view({3, 1, 16, 1, 128});
+  auto v = base.narrow(0, 1, 2).narrow(4, 8, 32);
+  std::vector<int64_t> sizes, strides;
+  ASSERT_TRUE(CoalesceSmallRowView(v, sizes, strides));
+  EXPECT_EQ(sizes, (std::vector<int64_t>{32, 32}));
+  EXPECT_EQ(strides, (std::vector<int64_t>{128, 1}));
+  ExpectSameElements(v, sizes, strides);
+}
+
+TEST(CoalesceSmallRowViewTest, ExpandedDimsKeepStrideZero) {
+  auto v =
+      torch::arange(64, torch::kFloat32).to(torch::kBFloat16).view({1, 1, 64}).expand({4, 32, 64});
+  std::vector<int64_t> sizes, strides;
+  ASSERT_TRUE(CoalesceSmallRowView(v, sizes, strides));
+  EXPECT_EQ(sizes, (std::vector<int64_t>{128, 64}));
+  EXPECT_EQ(strides, (std::vector<int64_t>{0, 1}));
+  ExpectSameElements(v, sizes, strides);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Dynamic NKI shape pre-check
+// ═══════════════════════════════════════════════════════════════
+
+static c10::IValue MetaTensor(c10::IntArrayRef shape, c10::ScalarType dtype = at::kFloat) {
+  return c10::IValue(at::empty(shape, at::TensorOptions().dtype(dtype).device(at::kMeta)));
+}
+
+TEST(DynNkiShapeGateTest, BaseName) {
+  EXPECT_EQ(DynNkiBaseName("aten::mul.Tensor"), "mul");
+  EXPECT_EQ(DynNkiBaseName("aten::add_"), "add_");
+  EXPECT_EQ(DynNkiBaseName("index"), "index");
+}
+
+TEST(DynNkiShapeGateTest, Pow2CliffAtAndBelowThreshold) {
+  const std::vector<c10::IValue> at_min = {MetaTensor({65536, 2048}), MetaTensor({65536, 1})};
+  const std::vector<c10::IValue> below = {MetaTensor({32768, 2048}), MetaTensor({32768, 1})};
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("mul", at_min));
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("add_", at_min));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("mul", below));
+  // mul is commutative: the cliff tensor can be the second operand.
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("mul", {at_min[1], at_min[0]}));
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("sum", {at_min[0], c10::IValue(std::vector<int64_t>{-1})}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("div", at_min));
+}
+
+TEST(DynNkiShapeGateTest, AlignedCliffAtAndBelowThreshold) {
+  // fp32 [98304, 2048] = 3 * 2^28 bytes; bf16 of the same shape = 3 * 2^27 bytes.
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("mul", {MetaTensor({98304, 2048}), c10::IValue(2.0)}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle(
+      "mul", {MetaTensor({98304, 2048}, at::kBFloat16), c10::IValue(2.0)}));
+  // 2^28 bytes: aligned, below the 2^29-byte minimum.
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("mul", {MetaTensor({32768, 2048}), c10::IValue(2.0)}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("mul", {MetaTensor({98303, 2048}), c10::IValue(2.0)}));
+}
+
+TEST(DynNkiShapeGateTest, CliffNeedsContiguousFloatRank2) {
+  auto t = at::empty({2048, 65536}, at::TensorOptions().device(at::kMeta));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("mul", {c10::IValue(t.t()), c10::IValue(2.0)}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("mul", {MetaTensor({int64_t{1} << 27}), c10::IValue(2.0)}));
+  EXPECT_FALSE(
+      DynNkiShapeGateMayHandle("mul", {MetaTensor({65536, 2048}, at::kInt), c10::IValue(2.0)}));
+}
+
+TEST(DynNkiShapeGateTest, LaneViewAtAndBelowThreshold) {
+  auto x = at::empty({256, 128}, at::TensorOptions().dtype(at::kBFloat16).device(at::kMeta));
+  auto y = at::empty({255, 128}, at::TensorOptions().dtype(at::kBFloat16).device(at::kMeta));
+  using at::indexing::None;
+  using at::indexing::Slice;
+  const c10::IValue at_min(x.index({"...", Slice(None, None, 2)}));  // 16384 elements
+  const c10::IValue below(y.index({"...", Slice(None, None, 2)}));   // 16320 elements
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("lt", {at_min, c10::IValue(0.0)}));
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("ge", {at_min, c10::IValue(0.0)}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("lt", {below, c10::IValue(0.0)}));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("lt", {c10::IValue(x), c10::IValue(0.0)}));
+  // clamp needs 2^24 view elements.
+  EXPECT_FALSE(DynNkiShapeGateMayHandle("clamp", {at_min, c10::IValue(0.0)}));
+  auto big = at::empty({4096, 8192}, at::TensorOptions().dtype(at::kBFloat16).device(at::kMeta));
+  const c10::IValue clamp_min(big.index({"...", Slice(None, None, 2)}));  // 2^24 elements
+  EXPECT_TRUE(DynNkiShapeGateMayHandle("clamp", {clamp_min, c10::IValue(0.0)}));
+  auto small = at::empty({4095, 8192}, at::TensorOptions().dtype(at::kBFloat16).device(at::kMeta));
+  EXPECT_FALSE(DynNkiShapeGateMayHandle(
+      "clamp", {c10::IValue(small.index({"...", Slice(None, None, 2)})), c10::IValue(0.0)}));
+}
+
+TEST(DynNkiShapeGateTest, AllowListHasEveryShapeGatedKey) {
+  for (std::string_view key :
+       {"mul_row_split", "add_row_split", "sub_row_split", "sum_row_split", "add_inplace_row_split",
+        "clamp_lane", "lt_lane", "gt_lane", "le_lane", "ge_lane"}) {
+    EXPECT_TRUE(DynNkiListHas(kDynNkiAllowList, key)) << key;
+  }
+  for (std::string_view op : kDynNkiRowSplitOps) {
+    EXPECT_FALSE(DynNkiListHas(kDynNkiAllowList, op)) << op;
+  }
+  for (std::string_view op : kDynNkiLaneOps) {
+    EXPECT_FALSE(DynNkiListHas(kDynNkiAllowList, op)) << op;
+  }
+}
+
+TEST(FindInputOnOtherDeviceTest, FindsAVectorOnAnotherDevice) {
+  const auto schema = c10::Dispatcher::singleton().findSchemaOrThrow("aten::eq", "Tensor").schema();
+  const c10::Device neuron(c10::DeviceType::PrivateUse1, 0);
+  std::vector<c10::IValue> args{torch::zeros({0}), torch::zeros({0})};
+  EXPECT_EQ(FindInputOnOtherDevice(args, schema, neuron), c10::Device(c10::kCPU));
+  // Every input on the op's device.
+  EXPECT_EQ(FindInputOnOtherDevice(args, schema, c10::Device(c10::kCPU)), std::nullopt);
+}
+
+TEST(FindInputOnOtherDeviceTest, AllowsCpuScalarsAndSkipsWrittenArguments) {
+  const c10::Device neuron(c10::DeviceType::PrivateUse1, 0);
+  const auto eq = c10::Dispatcher::singleton().findSchemaOrThrow("aten::eq", "Tensor").schema();
+  std::vector<c10::IValue> scalars{torch::tensor(1.0), torch::tensor(2.0)};
+  EXPECT_EQ(FindInputOnOtherDevice(scalars, eq, neuron), std::nullopt);
+  const auto eq_out =
+      c10::Dispatcher::singleton().findSchemaOrThrow("aten::eq", "Tensor_out").schema();
+  std::vector<c10::IValue> with_out{torch::tensor(1.0), torch::tensor(2.0), torch::zeros({0})};
+  EXPECT_EQ(FindInputOnOtherDevice(with_out, eq_out, neuron), std::nullopt);
+}
+
+TEST(HasWrittenArgumentTest, FunctionalOutAndInPlaceSchemas) {
+  auto schema = [](const char* name, const char* overload) {
+    return c10::Dispatcher::singleton().findSchemaOrThrow(name, overload).schema();
+  };
+  EXPECT_FALSE(HasWrittenArgument(schema("aten::eq", "Tensor")));
+  EXPECT_TRUE(HasWrittenArgument(schema("aten::eq", "Tensor_out")));
+  EXPECT_TRUE(HasWrittenArgument(schema("aten::add_", "Tensor")));
+}
+
+TEST(HasTensorListArgumentTest, ListAndPlainSchemas) {
+  auto schema = [](const char* name, const char* overload) {
+    return c10::Dispatcher::singleton().findSchemaOrThrow(name, overload).schema();
+  };
+  EXPECT_FALSE(HasTensorListArgument(schema("aten::eq", "Tensor")));
+  // A foreach op takes its packed scalars as a CPU vector beside its Tensor[] arguments.
+  EXPECT_TRUE(HasTensorListArgument(schema("aten::_foreach_addcmul", "Tensor")));
+  EXPECT_TRUE(HasTensorListArgument(schema("aten::index", "Tensor")));  // Tensor?[] indices
 }
 
 }  // namespace

@@ -1,4 +1,4 @@
-"""Dynamic-M matmul lhs[M,K] @ rhs[K,N] -> [M,N]. M runtime-dynamic (num_m_tiles),
+"""Dynamic-M matmul lhs[M,K] @ rhs[K,N] -> [M,N]. M is runtime-dynamic,
 K any positive size, N a multiple of num_programs (LNC shard). Weight-resident + LNC-sharded.
 
 - weight-resident: n-block loop outer; each n-block's rhs loaded once, reused across M-tiles.
@@ -86,13 +86,13 @@ def static_matmul_block(
 
 
 @nki.jit()
-def dynamic_m_matmul_kernel(lhs, rhs, num_m_tiles):
+def dynamic_m_matmul_kernel(lhs, rhs, num_rows):
     """Multiply matrices with a runtime-dynamic row dimension.
 
     Args:
         lhs (tensor): Left operand with shape ``[m_static, K]``.
         rhs (tensor): Right operand with shape ``[K, N]``.
-        num_m_tiles (tensor): Int32 ``[1, 1]`` count of 128-row M tiles.
+        num_rows (tensor): Int32 ``[1, 1]`` count of M rows to process.
 
     Returns:
         tensor: Product with shape ``[m_static, N]`` and the left operand dtype.
@@ -104,7 +104,7 @@ def dynamic_m_matmul_kernel(lhs, rhs, num_m_tiles):
         K may be any positive size; N may be any positive size divisible by the
         program count. Final K and per-program N tiles may be ragged.
         Operands are loaded into bfloat16 scratch and accumulated in float32.
-        Only the first ``128 * num_m_tiles`` rows are written.
+        Only the first ``num_rows`` rows are written.
     """
     m_static, k_max = lhs.shape
     k_max_, n_max = rhs.shape
@@ -164,8 +164,32 @@ def dynamic_m_matmul_kernel(lhs, rhs, num_m_tiles):
 
     res = nl.ndarray((m_static, n_max), lhs.dtype, nl.shared_hbm)
 
-    num_m_tiles_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_m_tiles_sbuf, src=num_m_tiles[0])
+    num_rows_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=num_rows_sbuf, src=num_rows[0])
+    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_rows_sbuf, op0=nl.add, operand0=-1)
+    nisa.tensor_scalar(
+        dst=num_full_sbuf,
+        data=num_full_sbuf,
+        op0=nl.right_shift,
+        operand0=7,
+    )
+    full_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=full_rows,
+        data=num_full_sbuf,
+        op0=nl.multiply,
+        operand0=tile_size_m,
+    )
+    tail_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=tail_rows,
+        data1=num_rows_sbuf,
+        data2=full_rows,
+        op=nl.subtract,
+    )
+    tail_rows_reg = nisa.register_alloc()
+    nisa.register_load(dst=tail_rows_reg, src=tail_rows)
 
     # Top-level SBUF scratch (only PSUM must be in-body); distinct buffer per k-tile.
     lhsT_stripes = []  # noqa: N806
@@ -193,7 +217,7 @@ def dynamic_m_matmul_kernel(lhs, rhs, num_m_tiles):
         nisa.memset(m_start, 0.0)
         m_tile_starts.append(m_start)
         reg = nisa.register_alloc()
-        nisa.register_load(reg, num_m_tiles_sbuf)
+        nisa.register_load(reg, num_full_sbuf)
         m_tile_regs.append(reg)
 
     # n-block OUTER (unrolled): load its rhs stripes once, then the M-loop reuses them.
@@ -282,5 +306,71 @@ def dynamic_m_matmul_kernel(lhs, rhs, num_m_tiles):
             nisa.tensor_scalar(m_tile_start, m_tile_start, nl.add, tile_size_m)
 
         nl.fori_loop(0, m_tile_regs[n_block], body)
+
+        # One straight-line short tile. Dynamic counts are kept outside fori_loop.
+        temp_transposes = []
+        for _ in range(tiles_in_block_k):
+            temp_transposes.append(nl.ndarray((tile_size_k, tile_size_m), nl.bfloat16, nl.psum))
+        psum_tiles = []
+        for _ in range(len(block_local_tiles)):
+            psum_tiles.append(nl.ndarray((tile_size_m, tile_size_n), nl.float32, nl.psum))
+        result_accum = nl.ndarray((tile_size_m, block_width), nl.float32, nl.sbuf)
+        nisa.memset(result_accum, 0.0)
+        tail_lhs_t_stripes = []
+        tail_lhs_tiles = []
+        for _ in range(tiles_in_block_k):
+            tail_lhs_t_stripes.append(nl.ndarray((tile_size_k, tile_size_m), nl.bfloat16, nl.sbuf))
+            tail_lhs_tiles.append(nl.ndarray((tile_size_m, tile_size_k), nl.bfloat16, nl.sbuf))
+
+        for k_block in range(num_block_k):
+            tiles_this_k = min(tiles_in_block_k, num_tile_k - k_block * tiles_in_block_k)
+            for tk_local in range(tiles_this_k):
+                tk_global = k_block * tiles_in_block_k + tk_local
+                k_this = k_tile_widths[tk_global]
+                nisa.memset(tail_lhs_tiles[tk_local], 0.0)
+                nisa.dma_copy(
+                    dst=tail_lhs_tiles[tk_local].ap(
+                        pattern=[[tile_size_k, tail_rows_reg], [1, k_this]]
+                    ),
+                    src=lhs.ap(
+                        pattern=[[k_max, tail_rows_reg], [1, k_this]],
+                        offset=tk_global * tile_size_k,
+                        scalar_offset=m_tile_start,
+                        indirect_dim=0,
+                    ),
+                )
+                nisa.nc_transpose(
+                    dst=temp_transposes[tk_local][0:k_this, 0:tile_size_m],
+                    data=tail_lhs_tiles[tk_local][0:tile_size_m, 0:k_this],
+                )
+                nisa.tensor_copy(
+                    dst=tail_lhs_t_stripes[tk_local][0:k_this, 0:tile_size_m],
+                    src=temp_transposes[tk_local][0:k_this, 0:tile_size_m],
+                )
+
+            static_matmul_block(
+                tail_lhs_t_stripes,
+                rhs_resident[
+                    k_block * tiles_in_block_k : k_block * tiles_in_block_k + tiles_this_k
+                ],
+                result_accum,
+                psum_tiles,
+                tile_size_m,
+                k_tile_widths[
+                    k_block * tiles_in_block_k : k_block * tiles_in_block_k + tiles_this_k
+                ],
+                block_local_tiles,
+                tiles_this_k,
+            )
+
+        nisa.dma_copy(
+            dst=res.ap(
+                pattern=[[n_max, tail_rows_reg], [1, block_width]],
+                offset=col_offset,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+            src=result_accum.ap(pattern=[[block_width, tail_rows_reg], [1, block_width]]),
+        )
 
     return res

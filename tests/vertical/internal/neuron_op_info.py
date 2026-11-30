@@ -27,6 +27,7 @@ from torch.testing._internal.opinfo.core import OpInfo, SampleInput, _dispatch_d
 # reference it without a circular import.
 TENSOR_LIST_DEFAULT_COUNT = 15
 
+from .correctness import case_seed, seeded  # noqa: E402
 from .neuron_shape_registry import (  # noqa: E402
     BUILTIN_SOURCE,
     SHAPE_REGISTRY,
@@ -57,7 +58,40 @@ _DTYPE_MAP = {
     "float32": None,
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
+    "float8_e4m3fn": torch.float8_e4m3fn,
+    "float8_e5m2": torch.float8_e5m2,
+    "float8_e8m0fnu": torch.float8_e8m0fnu,
 }
+
+
+# dtype names in _DTYPE_MAP that denote an integer domain.
+_INTEGER_DTYPE_NAMES = frozenset(
+    {"long", "int64", "int", "int32", "int16", "int8", "uint8", "bool"}
+)
+
+
+def _entry_is_integer_domain(arg_shapes: dict) -> bool:
+    """Return True when every tensor arg in the entry has an integer dtype.
+
+    A compiler cache key does not record a Scalar operand value, so the
+    registry fills a type-based placeholder (float ``0.0``). That float is
+    wrong for an integer op: an int tensor compared to, shifted by, or filled
+    with a float scalar promotes to float and leaves the native integer path
+    (eager bounces to CPU; compile rejects a float bitwise shift). Detect such
+    an entry so the sample builder can coerce the placeholder back to int.
+    """
+    saw_tensor = False
+    for val in arg_shapes.values():
+        specs = val if isinstance(val, list) else [val]
+        for spec in specs:
+            if isinstance(spec, dict) and "shape" in spec:
+                saw_tensor = True
+                if spec.get("dtype", "float") not in _INTEGER_DTYPE_NAMES:
+                    return False
+            elif isinstance(spec, tuple | list) and spec and isinstance(spec[0], int):
+                # A bare shape builds a tensor with the caller's default (float) dtype.
+                return False
+    return saw_tensor
 
 
 def _resolve_op(op_name: str):
@@ -82,8 +116,10 @@ def _tensor_from_spec(spec, device, default_dtype):
     """Build a tensor from a shape tuple/list or a dict spec.
 
     Supported dict keys:
-      shape (required), dtype, low, high, sigmoid, names, sorted, starts_at,
-      expand, distinct, multiple_of.
+      shape (required), dtype, low, high, sigmoid, log_softmax, names, sorted,
+      starts_at, ends_at, expand, distinct, distinct_dims, multiple_of.
+
+    ``log_softmax`` (a dim) replaces the float tensor by its log_softmax along that dim.
 
     When ``names`` is provided (tuple of strings matching ``len(shape)``),
     the tensor is tagged with those names via ``refine_names`` so it can be
@@ -92,8 +128,10 @@ def _tensor_from_spec(spec, device, default_dtype):
 
     When ``sorted`` is True, the tensor values are sorted in ascending order.
     When ``starts_at`` is set, the first element is forced to that value.
+    When ``ends_at`` is set, the last element is forced to that value.
     These are useful for ops like embedding_bag that require monotonically
-    increasing offsets starting at 0.
+    increasing offsets starting at 0, and for the varlen attention cu_seq
+    offsets, which also end at the total token count.
 
     When ``expand`` is provided, the tensor built from ``shape`` is broadcast
     (via ``.expand``) to the ``expand`` size, producing zero-stride dims. Used
@@ -107,13 +145,22 @@ def _tensor_from_spec(spec, device, default_dtype):
         shape = tuple(spec["shape"])
         dt = _DTYPE_MAP.get(spec.get("dtype", "float"))
         dt = dt if dt is not None else default_dtype
-        if dt in (torch.long, torch.int32):
+        if dt in (torch.long, torch.int32, torch.int16, torch.int8, torch.uint8):
             if spec.get("distinct"):
                 # Draw each index only once. A repeated index makes an overwrite undefined
                 # and makes the order of an accumulate unknown.
                 low, high = spec.get("low", 0), spec.get("high", 4)
-                n = int(prod(shape))
-                t = (low + torch.randperm(high - low, device=device)[:n]).to(dt).reshape(shape)
+                dims = spec.get("distinct_dims")
+                if dims is None:
+                    n = int(prod(shape))
+                    t = (low + torch.randperm(high - low, device=device)[:n]).to(dt).reshape(shape)
+                else:
+                    dims = [d % len(shape) for d in dims]
+                    rest = [s for d, s in enumerate(shape) if d not in dims]
+                    n = int(prod(shape[d] for d in dims))
+                    perm = torch.rand((high - low, *rest), device=device).argsort(dim=0)[:n]
+                    t = (low + perm).reshape(*(shape[d] for d in dims), *rest)
+                    t = t.movedim(list(range(len(dims))), dims).to(dt)
             else:
                 t = torch.randint(
                     spec.get("low", 0), spec.get("high", 4), shape, device=device, dtype=dt
@@ -123,14 +170,21 @@ def _tensor_from_spec(spec, device, default_dtype):
                 t = t * mul
         elif dt is torch.bool:
             t = torch.randint(0, 2, shape, device=device, dtype=torch.bool)
+        elif dt in (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e8m0fnu):
+            # No randn for 8-bit floats. An e8m0 scale takes |x| so that it is finite.
+            t = torch.randn(shape, device=device).abs().to(dt)
         else:
             t = torch.randn(shape, device=device, dtype=dt)
             if spec.get("sigmoid"):
                 t = t.sigmoid()
+            if "log_softmax" in spec:
+                t = t.log_softmax(spec["log_softmax"])
         if spec.get("sorted"):
             t = t.sort().values
         if "starts_at" in spec:
             t[0] = spec["starts_at"]
+        if "ends_at" in spec:
+            t[-1] = spec["ends_at"]
         names = spec.get("names")
         if names:
             t = t.refine_names(*names)
@@ -241,11 +295,24 @@ def _schema_make_sample(op, arg_shapes, device, dtype):
     if schema is None:
         return None
 
+    integer_domain = _entry_is_integer_domain(arg_shapes)
+
     positional, kwargs = [], {}
     for arg in schema.arguments:
         type_str = str(arg.type)
         if arg.name in arg_shapes:
-            val = _build_value(type_str, arg_shapes[arg.name], device, dtype)
+            raw = arg_shapes[arg.name]
+            # Repair a lost Scalar capture: an integer-domain op must get an int
+            # scalar, not the registry's float placeholder (see
+            # _entry_is_integer_domain).
+            if (
+                integer_domain
+                and type_str in ("Scalar", "number")
+                and isinstance(raw, float)
+                and raw.is_integer()
+            ):
+                raw = int(raw)
+            val = _build_value(type_str, raw, device, dtype)
         elif arg.kwarg_only:
             # Kwarg-only args not in the entry. If the schema has a default,
             # skip and PyTorch uses it. Otherwise, if the type is Optional or
@@ -277,7 +344,7 @@ def _schema_make_sample(op, arg_shapes, device, dtype):
 
 
 def _is_out_schema(schema) -> bool:
-    """True if any argument is a write-alias (i.e. an ``out=`` overload)."""
+    """True if any argument is a write alias, positional (rrelu_with_noise) or kwarg-only."""
     return any(getattr(getattr(a, "alias_info", None), "is_write", False) for a in schema.arguments)
 
 
@@ -306,7 +373,9 @@ def _functional_probe_candidates(op, n_positional: int):
     for overload in pkt.overloads():
         cand = getattr(pkt, overload)
         cand_schema = getattr(cand, "_schema", None)
-        if cand_schema is None or _is_out_schema(cand_schema):
+        # Keep a functional op that writes a positional buffer (rrelu_with_noise
+        # writes `noise`). Only a kwarg-only write alias marks an out variant.
+        if cand_schema is None or _is_out_variant(cand_schema):
             continue
         positional = [a for a in cand_schema.arguments if not a.kwarg_only]
         required = [a for a in positional if not a.has_default_value()]
@@ -317,7 +386,24 @@ def _functional_probe_candidates(op, n_positional: int):
     return [cand for _, cand in candidates]
 
 
-def _probe_out_specs(op, sample) -> list[tuple[torch.Size, torch.dtype]] | None:
+def _probe_device() -> str | None:
+    """Name of the registered PrivateUse1 device (``neuron``), or None if no backend renamed it."""
+    name = torch._C._get_privateuse1_backend_name()
+    return None if name == "privateuseone" else name
+
+
+def _to_fake(value, device: str):
+    """Fake copy of each tensor in ``value`` on ``device``. Call it inside a FakeTensorMode."""
+    if isinstance(value, torch.Tensor):
+        return torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device=device)
+    if isinstance(value, list | tuple):
+        return type(value)(_to_fake(v, device) for v in value)
+    if isinstance(value, dict):
+        return {k: _to_fake(v, device) for k, v in value.items()}
+    return value
+
+
+def _probe_out_specs(op, sample) -> list[tuple[torch.Size, torch.dtype] | None] | None:
     """Infer expected out-variant output shapes+dtypes via FakeTensorMode.
 
     Runs the op's functional overload inside FakeTensorMode so no real kernel
@@ -325,8 +411,15 @@ def _probe_out_specs(op, sample) -> list[tuple[torch.Size, torch.dtype]] | None:
     from triggering Neuron compilation as a side effect (e.g., when a
     composite op decomposes onto device-sensitive primitives).
 
+    Probe on the device under test first. An output shape can depend on the
+    device: in inference, batch norm returns an empty save_mean on CPU but a
+    (C,) save_mean on other devices. If that probe fails, probe on CPU. Only
+    the CPU probe can use the real fallback kernel of an op with no meta.
+
     Returns one ``(shape, dtype)`` per output tensor — a single-element list
-    for ordinary ops and a multi-element list for multi-output ops.
+    for ordinary ops and a multi-element list for multi-output ops. An
+    undefined output (None, for example a convolution_backward output that
+    output_mask turns off) gives a None entry.
     """
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -341,21 +434,62 @@ def _probe_out_specs(op, sample) -> list[tuple[torch.Size, torch.dtype]] | None:
         # candidates and keep the first that dispatches under fake tensors.
         probe_ops = _functional_probe_candidates(op, 1 + len(sample.args)) or [op]
 
-    for probe_op in probe_ops:
-        try:
-            with FakeTensorMode(allow_non_fake_inputs=True):
-                out = probe_op(sample.input, *sample.args, **kw)
-            if isinstance(out, torch.Tensor):
-                return [(out.shape, out.dtype)]
-            if (
-                isinstance(out, tuple | list)
-                and out
-                and all(isinstance(o, torch.Tensor) for o in out)
-            ):
-                return [(o.shape, o.dtype) for o in out]
-        except Exception as e:
-            logger.debug("out-probe failed for %s via %s: %s", op, probe_op, e)
+    args = (sample.input, *sample.args)
+    probe_device = _probe_device()
+    for device in (probe_device, None) if probe_device else (None,):
+        for probe_op in probe_ops:
+            try:
+                with FakeTensorMode(
+                    allow_non_fake_inputs=True, allow_fallback_kernels=device is None
+                ):
+                    if device is None:
+                        out = probe_op(*args, **kw)
+                    else:
+                        out = probe_op(*_to_fake(args, device), **_to_fake(kw, device))
+                if isinstance(out, torch.Tensor):
+                    return [(out.shape, out.dtype)]
+                if (
+                    isinstance(out, tuple | list)
+                    and out
+                    and all(o is None or isinstance(o, torch.Tensor) for o in out)
+                ):
+                    return [None if o is None else (o.shape, o.dtype) for o in out]
+            except Exception as e:
+                logger.debug("out-probe failed for %s via %s on %s: %s", op, probe_op, device, e)
     return None
+
+
+def _drop_trailing_defaults(schema, sample):
+    """Remove each trailing positional arg that equals its schema default.
+
+    The call is the same, because the dispatcher fills the default. Some out
+    wrappers in torch._refs make an arg kwarg-only that the ATen schema makes
+    positional (`alpha` on add.Scalar_out). A positional value then fails the
+    fake-tensor trace with "Too many positional arguments".
+    """
+    positional = [a for a in schema.arguments if not a.kwarg_only]
+    args = list(sample.args)
+    while args and len(args) < len(positional):
+        arg, val = positional[len(args)], args[-1]
+        if not (arg.has_default_value() and _is_plain_default(val, arg.default_value)):
+            break
+        args.pop()
+    if len(args) == len(sample.args):
+        return sample
+    return SampleInput(sample.input, args=tuple(args), kwargs=sample.kwargs)
+
+
+def _is_plain_default(val, default) -> bool:
+    """True if a non-tensor ``val`` equals ``default``. A bool matches only a bool.
+
+    An int default matches an equal float value. A schema gives the Scalar default
+    ``alpha=1`` as an int, but a sample for a float input gives ``1.0``.
+    """
+    if val is None or default is None:
+        return val is default
+    if not isinstance(val, bool | int | float | str):
+        return False
+    return isinstance(val, bool) == isinstance(default, bool) and val == default
 
 
 def _shape_of(spec) -> list:
@@ -365,6 +499,18 @@ def _shape_of(spec) -> list:
     if isinstance(spec, list | tuple):
         return list(spec)
     return []
+
+
+def _platform_runs_scales(arg_shapes: dict) -> bool:
+    """False for float8_e8m0fnu (MXFP8) scales on a platform without e8m0 support."""
+    from torch_neuronx import utils
+
+    scales = []
+    for name in ("scale_a", "scale_b"):
+        value = arg_shapes.get(name)
+        scales.extend(value if isinstance(value, list | tuple) else [value])
+    is_mx = any(isinstance(v, dict) and v.get("dtype") == "float8_e8m0fnu" for v in scales)
+    return not is_mx or bool(utils.get_fp8_support(torch.float8_e8m0fnu))
 
 
 def _has_index_into_size1(arg_shapes: dict) -> bool:
@@ -457,7 +603,7 @@ class NeuronOpInfo(OpInfo):
     # Per-op predicates that drop model-traced entries whose random-fill would
     # violate a value-level constraint (alignment, bounds, sum). Keyed by base
     # op name so one entry covers all overloads. Builtin defaults encode the
-    # required metadata and pass unchanged.
+    # required metadata and pass unchanged, unless the platform cannot run them.
     _ENTRY_VALIDATORS: ClassVar[dict[str, Callable[[dict], bool]]] = {
         # offs must be sorted + multiple of 128 (NKI tile alignment).
         "_grouped_mm": lambda s: not (
@@ -471,11 +617,14 @@ class NeuronOpInfo(OpInfo):
             or not isinstance(s.get("repeats"), dict)
             or "low" in s["repeats"]
         ),
+        # MXFP8 needs Trn3.
+        "_scaled_mm": _platform_runs_scales,
+        "_scaled_mm_v2": _platform_runs_scales,
     }
 
     @classmethod
     def _entry_is_valid(cls, op_name: str, arg_shapes: dict) -> bool:
-        """Drop model-traced entries that violate op-specific preconditions."""
+        """Drop entries that violate op-specific preconditions or that the platform cannot run."""
         base = op_name.replace("aten::", "").split(".")[0]
         validator = cls._ENTRY_VALIDATORS.get(base)
         return validator(arg_shapes) if validator else True
@@ -486,15 +635,16 @@ class NeuronOpInfo(OpInfo):
         covered schema-compatible ``.out`` / ``.default`` overloads, so no
         name-based runtime fallbacks are needed here.
 
-        Caps the vended list to the top-N entries by max tensor element
-        count, where N comes from the ``NEURON_MAX_SHAPES_PER_OP`` env var
-        (default ``10``). Set by conftest from the ``--max-shapes-per-op``
-        CLI option. Model-traced registries generated from compile-cache
-        keys can carry 500-1000 entries per op with tensors up to multiple
-        GB, which turns a single op's coverage run into a multi-hour
-        cold-compile sweep and can OOM HBM on the largest shapes. Keeping
-        the top-N by size preserves the strongest roofline signal per
-        compile. A non-positive value disables the cap.
+        Caps the vended list to the top-N entries, where N comes from the
+        ``NEURON_MAX_SHAPES_PER_OP`` env var (default ``DEFAULT_MAX_SHAPES_PER_OP``).
+        Set by conftest from the ``--max-shapes-per-op`` CLI option. Model-traced registries
+        generated from compile-cache keys can carry 500-1000 entries per op
+        with tensors up to multiple GB, which turns a single op's coverage
+        run into a multi-hour cold-compile sweep and can OOM HBM on the
+        largest shapes. The cap keeps model-traced shapes before builtin
+        defaults, then the largest tensors first, so a real model shape is
+        never dropped in favor of a builtin default. A non-positive value
+        disables the cap.
 
         ``NEURON_TRACED_MODEL`` (``--traced-model``) restricts the vended list to
         one model's traced shapes. Without it, a run pointed at a model registry
@@ -524,15 +674,21 @@ class NeuronOpInfo(OpInfo):
         if entries:
             entries = [e for e in entries if self._entry_is_valid(self.op_name, e.arg_shapes)]
 
-        max_per_op = int(os.environ.get("NEURON_MAX_SHAPES_PER_OP", "10"))
+        from .common import DEFAULT_MAX_SHAPES_PER_OP
+
+        max_per_op = int(os.environ.get("NEURON_MAX_SHAPES_PER_OP", DEFAULT_MAX_SHAPES_PER_OP))
         if self.op_name in self._SLOW_COMPILE_OPS:
             max_per_op = min(max_per_op, self._SLOW_COMPILE_MAX_SHAPES)
         # max_per_op <= 0 disables the cap: select ALL shapes registered for this op (no top-N
-        # truncation). max_per_op > 0 keeps only the N largest-tensor shapes.
+        # truncation). max_per_op > 0 keeps the N top entries: model-traced shapes rank before
+        # builtin defaults, then the largest tensors first.
         if max_per_op > 0 and len(entries) > max_per_op:
             entries = sorted(
                 entries,
-                key=lambda e: max_tensor_elems(e.arg_shapes, self.op_name),
+                key=lambda e: (
+                    any(s != BUILTIN_SOURCE for s in e.sources),
+                    max_tensor_elems(e.arg_shapes, self.op_name),
+                ),
                 reverse=True,
             )[:max_per_op]
         return entries
@@ -540,12 +696,15 @@ class NeuronOpInfo(OpInfo):
     def _registry_samples(self, device, dtype) -> Iterable[SampleInput]:
         for config in self._registry_entries():
             try:
-                sample = self.make_sample(config.arg_shapes, device, dtype)
+                # Seed each entry from its own key, so a change of the shape budget
+                # does not change the values of the other samples.
+                with seeded(case_seed(self.op_name, config.shapes_key)):
+                    sample = self.make_sample(config.arg_shapes, device, dtype)
             except Exception as e:
                 logger.debug("%s: sample build failed: %s", self.op_name, e)
                 continue
-            if sample is not None:
-                yield self._with_out_kwargs(sample)
+            if sample is not None and (sample := self._with_out_kwargs(sample)) is not None:
+                yield sample
 
     def _opdb_samples(self, op_info, device, dtype, requires_grad, **kwargs):
         if self._pytorch_sample_inputs_func is None or not self.op_resolved:
@@ -584,6 +743,8 @@ class NeuronOpInfo(OpInfo):
         # functional opdb sample_inputs_func emits samples for every functional
         # shape of the base op (e.g. eye(n) AND eye(n, m));
         pos_max = _schema_positional_bounds(schema)[1] if schema is not None else None
+        # The op_db samples share one generator, so seed it once for the op.
+        torch.random.default_generator.manual_seed(case_seed(self.op_name))
         try:
             for sample in self._pytorch_sample_inputs_func(
                 op_info, device, dtype, requires_grad, **kwargs
@@ -605,7 +766,8 @@ class NeuronOpInfo(OpInfo):
                         sample = SampleInput(
                             sample.input, args=sample.args, kwargs={**sample.kwargs, **missing}
                         )
-                yield self._with_out_kwargs(sample)
+                if (sample := self._with_out_kwargs(sample)) is not None:
+                    yield sample
         except Exception as e:
             logger.debug("%s: opdb fallback failed: %s", self.op_name, e)
 
@@ -623,7 +785,7 @@ class NeuronOpInfo(OpInfo):
         if not yielded:
             yield from self._opdb_samples(op_info, device, dtype, requires_grad, **kwargs)
 
-    def _with_out_kwargs(self, sample: SampleInput) -> SampleInput:
+    def _with_out_kwargs(self, sample: SampleInput) -> SampleInput | None:
         """Return a new SampleInput with writable alias kwargs populated when missing.
 
         Uses a functional probe to learn expected shape/dtype instead of string heuristics.
@@ -634,29 +796,37 @@ class NeuronOpInfo(OpInfo):
         probe re-derives the correct shape. For data-dependent ops
         (``masked_select.out``, ``nonzero.out``, ...) the probe raises and returns
         None, so the placeholder is left untouched — exactly as before.
+
+        Returns None when no out tensor can express the sample (an undefined
+        output, see _probe_out_specs).
         """
         if self._resolved_op is None:
             return sample
         schema = getattr(self._resolved_op, "_schema", None)
         if schema is None:
             return sample
+        if _is_out_variant(schema):
+            sample = _drop_trailing_defaults(schema, sample)
 
-        write_args = [
+        all_write = [
             a
             for a in schema.arguments
-            if a.kwarg_only
-            and (a.name not in sample.kwargs or _is_placeholder_out(sample.kwargs[a.name]))
-            and getattr(getattr(a, "alias_info", None), "is_write", False)
+            if a.kwarg_only and getattr(getattr(a, "alias_info", None), "is_write", False)
         ]
-        if not write_args:
+        missing_write = [
+            a
+            for a in all_write
+            if a.name not in sample.kwargs or _is_placeholder_out(sample.kwargs[a.name])
+        ]
+        if not missing_write:
             return sample
 
-        # Probe against a copy with placeholder out values dropped, so the
-        # functional probe sees a clean call and no stale (0,) buffer leaks in.
+        # Probe against a copy with all out values dropped, so the functional
+        # probe sees a clean call and no stale (0,) buffer leaks in.
         # Keep the original sample for the fallback paths below — if the probe
         # can't derive a shape (e.g. data-dependent ops), the original (with its
         # placeholder) is returned unchanged, exactly as before this change.
-        write_names = {a.name for a in write_args}
+        write_names = {a.name for a in all_write}
         probe_sample = SampleInput(
             sample.input,
             args=sample.args,
@@ -667,28 +837,37 @@ class NeuronOpInfo(OpInfo):
         if specs is None:
             return sample
 
-        single_tensor_list = len(write_args) == 1 and (
-            "Tensor[]" in str(write_args[0].type) or "List[Tensor]" in str(write_args[0].type)
+        single_tensor_list = len(all_write) == 1 and (
+            "Tensor[]" in str(all_write[0].type) or "List[Tensor]" in str(all_write[0].type)
         )
-        if not single_tensor_list and len(specs) < len(write_args):
+        if not single_tensor_list and len(specs) < len(all_write):
             return sample
 
         extra = {}
-        for i, arg in enumerate(write_args):
+        for arg in missing_write:
+            # Output i of the functional op fills out arg i. The registry entry
+            # can already give some of the out args.
+            i = all_write.index(arg)
             type_str = str(arg.type)
             # Match both C++ schema style ("Tensor[]") and Python-style
             # ("List[Tensor]") — torch returns the latter for _foreach_*_out.
-            if "Tensor[]" in type_str or "List[Tensor]" in type_str:
+            is_list = "Tensor[]" in type_str or "List[Tensor]" in type_str
+            spec = specs[0] if is_list else specs[i]
+            if spec is None:
+                # An out tensor cannot stand for an undefined output, so no call
+                # can express this sample. Drop it.
+                logger.info("%s: drop the sample. Output %s is undefined.", self.op_name, arg.name)
+                return None
+            shape, out_dtype = spec
+            if is_list:
                 # list length inferred from first tensor-list input, else 2
                 n_list = 2
                 for a in (sample.input, *sample.args):
                     if isinstance(a, list) and a and isinstance(a[0], torch.Tensor):
                         n_list = len(a)
                         break
-                shape, out_dtype = specs[0]
                 extra[arg.name] = [torch.empty(shape, dtype=out_dtype) for _ in range(n_list)]
             elif "Tensor" in type_str:
-                shape, out_dtype = specs[i]
                 extra[arg.name] = torch.empty(shape, dtype=out_dtype)
             else:
                 return sample

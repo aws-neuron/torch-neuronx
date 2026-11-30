@@ -26,6 +26,10 @@ enum class CacheKeySource : uint8_t {
  *    frontend (e.g., op_name + shapes + dtypes from eager, or a hash string
  *    from torch.compile). Includes Python source/version info so that any
  *    upstream change forces a re-trace/re-lower.
+ *    For torch.compile, the frontend adds a tag of the per-graph compiler
+ *    flags (the "compiler_args" option) to base_key. The same MLIR with two
+ *    sets of flags thus gets two entries. The flags from the environment
+ *    (NEURON_CC_FLAGS, NEURON_COMPILER_OPT_LEVEL) are not in base_key.
  *
  * 2. Persistent key: gated by TORCH_NEURONX_NEFF_KEY_FROM_HLO.
  *    Computed lazily when persistent cache access is needed.

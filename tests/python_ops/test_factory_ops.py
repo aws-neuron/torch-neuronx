@@ -3,6 +3,7 @@ import torch
 
 import torch_neuronx  # Registers the neuron device and operations
 from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from torch_neuronx.utils import is_float8_e8m0fnu_supported
 
 
 def test_ones_basic_shape_and_device():
@@ -94,3 +95,22 @@ def test_empty_explicit_cpu_device():
     y = torch.empty((2, 3), device="cpu")
     assert y.device.type == "cpu"
     assert y.shape == (2, 3)
+
+
+@pytest.mark.skipif(
+    not is_float8_e8m0fnu_supported(),
+    reason="The float8_e8m0fnu dtype needs a platform later than trn2.",
+)
+@pytest.mark.parametrize("op_name", ["zeros", "ones", "full"])
+def test_value_factories_accept_float8_e8m0fnu(op_name):
+    """The value factories must accept the MX block-scale dtype.
+
+    ScalarTypeToPyDtype must map the dtype. These operations lower in Python, so
+    the dispatcher converts the dtype argument before it calls the lowering.
+    """
+    args = ((2, 3), 0) if op_name == "full" else ((2, 3),)
+    with track_neuron_ops():
+        x = getattr(torch, op_name)(*args, device="neuron:0", dtype=torch.float8_e8m0fnu)
+        assert x.device.type == "neuron"
+        assert x.dtype == torch.float8_e8m0fnu
+        assert_op_runs_on_neuron(f"aten::{op_name}")

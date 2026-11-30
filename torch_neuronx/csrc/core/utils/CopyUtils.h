@@ -26,6 +26,9 @@ void copy_strided_neuron_to_neuron(const at::Tensor& src, at::Tensor& dst);
 /// Default entry point for a strided copy.
 void nki_copy_strided_neuron_to_neuron(const at::Tensor& src, at::Tensor& dst);
 
+/// True when the NKI stride-S kernel can run this copy.
+bool IsNkiStridedCopyEligible(const at::Tensor& src, const at::Tensor& dst);
+
 nrt_tensor_t* get_nrt_tensor(const at::Tensor& tensor, bool non_blocking = false);
 void write_to_noncontiguous_neuron(at::Tensor& dst, const at::Tensor& src);
 

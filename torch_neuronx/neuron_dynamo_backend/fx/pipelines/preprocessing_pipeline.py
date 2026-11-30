@@ -18,6 +18,9 @@ from torch_neuronx.neuron_dynamo_backend.fx.passes.contiguous_memory import (
 from torch_neuronx.neuron_dynamo_backend.fx.passes.dynamic_shape_analysis import (
     DynamicShapeAnalysis,
 )
+from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_sinks import FlexAttentionSinks
+from torch_neuronx.neuron_dynamo_backend.fx.passes.moe_combine import MoeCombineRewrite
+from torch_neuronx.neuron_dynamo_backend.fx.passes.permute_gather import PermutationGatherRewrite
 from torch_neuronx.neuron_dynamo_backend.fx.passes.sdpa_causal_mask import (
     SdpaCausalMaskRewrite,
 )
@@ -51,8 +54,19 @@ def preprocess_graph(gm: torch.fx.GraphModule) -> PreprocessResult:
     dynamic_shape_analysis = DynamicShapeAnalysis()
     ensure_contiguous = EnsureContiguousInputs()
     sdpa_causal_mask = SdpaCausalMaskRewrite()
+    flex_sinks = FlexAttentionSinks()
+    moe_combine = MoeCombineRewrite()
+    permutation_gather = PermutationGatherRewrite()
     pm = PassManager(
-        passes=[ensure_contiguous, sdpa_causal_mask, aliasing_analysis, dynamic_shape_analysis],
+        passes=[
+            ensure_contiguous,
+            sdpa_causal_mask,
+            flex_sinks,
+            moe_combine,
+            permutation_gather,
+            aliasing_analysis,
+            dynamic_shape_analysis,
+        ],
         run_checks_after_each_pass=True,
     )
     pass_result = pm(gm)

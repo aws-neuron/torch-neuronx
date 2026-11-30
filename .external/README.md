@@ -31,7 +31,8 @@ AI coding tool can follow. A person directs the tool and owns the result (see [A
 | `aten-lowering-orchestrator` | The top-level lowering agent. Starts one `aten-op-lowering` agent per operator and a `pr-review` agent per pull request. |
 | `aten-op-lowering` | `aten-op-lowering` for one operator. |
 | `upstream-debugger-orchestrator` | `pytorch-upstream-test-debugger` for many failing tests in parallel, then `pr-review`. |
-| `pr-review` | `pr-review` for one pull request. |
+| `pr-review` | Agent spec only. Its prompt is the `pr-review` skill. In Claude Code, run the skill with `/pr-review` instead. |
+| `pr-review-perspective` | One review perspective, a vote, or the check of one finding, for the `pr-review` skill. |
 
 The orchestrators use `agent-isolation` to run several agents on one host. Point your agent tool at
 `.external/agents/<name>.agent-spec.json`, or give it `.external/agents/<name>.md` as the prompt.

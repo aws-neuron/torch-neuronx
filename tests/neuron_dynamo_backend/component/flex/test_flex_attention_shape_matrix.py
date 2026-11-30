@@ -1,18 +1,21 @@
-"""Shape-matrix coverage for flex_attention on both Neuron lowering paths.
+"""Shape-matrix coverage for flex_attention on the Neuron lowering paths.
 
 Every cell uses seq_len=8192, 8 query heads and bfloat16. The matrix crosses four
 mask and score patterns, two batch sizes, two key/value head counts (GQA 8:2 and MHA 8:8) and
 two head dimensions.
 
-A cell runs in the default configuration, so the compile budget picks its lowering the
-way it would for a real caller. At this sequence length that covers both paths: the
-sparser patterns at batch 1 stay on the NKI kernel, and the rest exceed the budget and
-reach the decomposition. The cell records which pass consumed the operator and requires
-one pass to take all of them, rather than requiring a particular pass.
+A cell runs in the default configuration that a caller gets, with the document route on.
+The route runs the noop, causal and sliding_window patterns on the attention kernels, and
+those cells require it. The compile budget picks the lowering of the alibi pattern. At this
+sequence length it exceeds the budget of the NKI kernel and reaches the decomposition. The
+cell records which pass consumed the operator and requires one pass to take all of them.
 
-One cell can need an hour to compile, so the suite is opt-in. Set
-TORCH_NEURONX_RUN_FLEX_SHAPE_MATRIX=1 to run it. The cells whose compile time was
-measured above 300 s are skipped even then.
+Each direction of a cell has to compile inside a budget.
+
+The budget is for a compilation that starts with no cache. The CI run of this file sets
+TORCH_NEURONX_NEFF_DISABLE_CACHE=1 and NKI_ENABLE_TRACE_CACHE=0 in
+internal_test_distribution_config.json. Thus each run does the full compilation, also on
+the retry pass. To run this file locally with the same conditions, set the two variables.
 """
 
 import contextlib
@@ -24,13 +27,15 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention, noop_mask
 
 import torch_neuronx
+from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_document_route import (
+    FlexAttentionDocumentRoute,
+)
 from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_legalization import (
     FlexAttentionLegalization,
 )
 from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_nki_lowering import (
     FlexAttentionNKILowering,
 )
-from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool
 
 _SEQ_LEN = 8192
 _Q_HEADS = 8
@@ -41,8 +46,6 @@ _BLOCK_SIZE = (128, 128)
 # Float32 scores in one reference block. A whole score matrix does not fit in host memory.
 _REF_BLOCK_SCORES = 2**26
 
-_RUN_ENV = "TORCH_NEURONX_RUN_FLEX_SHAPE_MATRIX"
-
 # Both lowerings matmul in bfloat16, so the relative L2 error against a float32 reference
 # sits near 8e-3. The limit leaves room above that and still rejects a dropped mask or a
 # missing score_mod derivative, which move the error to the order of 0.1 or more.
@@ -52,24 +55,8 @@ _L2_LIMIT = 2e-2
 # per cell, so a forward and a backward each get the whole of it.
 _COMPILE_BUDGET_S = 300.0
 
-# Cells whose backward does not fit the budget, measured at 304 to 330 s. A sliding window
-# holds a score-shaped tensor per live block, which the decomposition does not tile, so every
-# batch-4 cell of that pattern is over.
-_BACKWARD_OVER_BUDGET = frozenset(
-    {
-        ("sliding_window", 4, 2, 64),
-        ("sliding_window", 4, 2, 128),
-        ("sliding_window", 4, 8, 64),
-        ("sliding_window", 4, 8, 128),
-    }
-)
-
 pytestmark = [
     pytest.mark.slow,
-    pytest.mark.skipif(
-        not _getenv_bool(_RUN_ENV, False),
-        reason=f"one cell can need an hour to compile. Set {_RUN_ENV}=1 to run the matrix.",
-    ),
     pytest.mark.usefixtures("disable_flex_attention_device_check"),
 ]
 
@@ -94,13 +81,14 @@ _PATTERNS = {
     "sliding_window": (sliding_window, None),
 }
 
-_PASSES = (FlexAttentionNKILowering, FlexAttentionLegalization)
+_ROUTED = ("noop", "causal", "sliding_window")
+_PASSES = (FlexAttentionDocumentRoute, FlexAttentionNKILowering, FlexAttentionLegalization)
 _DIRECTIONS = ("forward", "backward")
 
 
 @contextlib.contextmanager
 def _record_lowerings():
-    """Record what each lowering returned for each flex_attention operator.
+    """Record what each pass returned for each flex_attention operator.
 
     A pass legalizes the forward and the backward separately, so a fallback in one
     direction is invisible in the other. Record every pass and direction.
@@ -119,28 +107,39 @@ def _record_lowerings():
 
         return patch.object(pass_cls, method, wrapper)
 
+    original_route = FlexAttentionDocumentRoute._rewrite
+
+    def route(self, gm, node, backward):
+        lowered = original_route(self, gm, node, backward)
+        recorded[(FlexAttentionDocumentRoute, _DIRECTIONS[backward])].append(lowered)
+        return lowered
+
     with contextlib.ExitStack() as stack:
-        for pass_cls in _PASSES:
+        stack.enter_context(patch.object(FlexAttentionDocumentRoute, "_rewrite", route))
+        for pass_cls in (FlexAttentionNKILowering, FlexAttentionLegalization):
             for direction in _DIRECTIONS:
                 stack.enter_context(recorder(pass_cls, direction))
         yield recorded
 
 
-def _assert_lowered(recorded, directions):
-    """Check that exactly one lowering consumed every operator, whichever the budget picked.
+def _assert_lowered(recorded, directions, pattern):
+    """Check that exactly one pass consumed every operator, and that a pattern in ``_ROUTED``
+    took the route.
 
-    The compile budget decides the path, so the cell does not require a particular one. It
-    does require a clean choice: one pass took every operator of a direction and none of
-    them fell back.
+    The compile budget decides the path of the other patterns, so they do not require a
+    particular pass. Every cell requires a clean choice: one pass took every operator of a
+    direction and none of them fell back.
     """
     for direction in directions:
-        nki = recorded[(FlexAttentionNKILowering, direction)]
-        decomposed = recorded[(FlexAttentionLegalization, direction)]
-        used = [lowered for lowered in nki + decomposed if lowered]
-        assert used, f"no {direction} lowering consumed the operator"
-        assert bool(nki and all(nki)) != bool(
-            decomposed and all(decomposed)
-        ), f"the {direction} operators split across lowerings: nki={nki}, decomposed={decomposed}"
+        results = {p.__name__: recorded[(p, direction)] for p in _PASSES}
+        used = [name for name, lowered in results.items() if any(lowered)]
+        assert used, f"no {direction} lowering consumed the operator: {results}"
+        assert len(used) == 1 and all(
+            results[used[0]]
+        ), f"the {direction} operators split across lowerings: {results}"
+        if pattern in _ROUTED:
+            route = FlexAttentionDocumentRoute.__name__
+            assert used == [route], f"the {direction} of {pattern} did not take the route: {used}"
 
 
 def _block_mask(mask_mod):
@@ -292,7 +291,7 @@ def _assert_within_compile_budget(recorded):
 @pytest.mark.parametrize("batch", [1, 4])
 @pytest.mark.parametrize("pattern", ["noop", "causal", "alibi", "sliding_window"])
 class TestFlexAttentionShapeMatrix:
-    """One cell of the shape matrix, on whichever lowering the compile budget picks."""
+    """One cell of the shape matrix, on whichever path the route or the compile budget picks."""
 
     @staticmethod
     def _compiled(score_mod, kv_heads):
@@ -323,16 +322,12 @@ class TestFlexAttentionShapeMatrix:
                 _block_mask(mask_mod),
             )
 
-        _assert_lowered(recorded, ("forward",))
+        _assert_lowered(recorded, ("forward",), pattern)
         expected = _reference(query, key, value, mask_mod, score_mod)
         _assert_close_in_norm(neuron_output.cpu().float(), expected, "output")
         _assert_within_compile_budget(timings)
 
     def test_backward_matches_reference(self, pattern, batch, kv_heads, head_dim):
-        if (pattern, batch, kv_heads, head_dim) in _BACKWARD_OVER_BUDGET:
-            pytest.skip(
-                f"the backward of this cell compiles above the {_COMPILE_BUDGET_S:.0f} s budget"
-            )
         mask_mod, score_mod = _PATTERNS[pattern]
         inputs = _inputs(batch, kv_heads, head_dim)
         grad_out = torch.randn(batch, _Q_HEADS, _SEQ_LEN, head_dim, dtype=_DTYPE)
@@ -346,7 +341,7 @@ class TestFlexAttentionShapeMatrix:
             with _timed("backward", timings):
                 neuron_output.backward(grad_out.to("neuron"))
 
-        _assert_lowered(recorded, _DIRECTIONS)
+        _assert_lowered(recorded, _DIRECTIONS, pattern)
         expected = _reference_grads(*inputs, mask_mod, score_mod, grad_out)
         for neuron_input, expected_grad, name in zip(neuron_inputs, expected, "qkv", strict=True):
             _assert_close_in_norm(neuron_input.grad.cpu().float(), expected_grad, f"grad {name}")

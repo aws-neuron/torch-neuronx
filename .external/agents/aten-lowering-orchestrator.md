@@ -56,7 +56,7 @@ agent-level dispatch policy; the SKILL is the step-by-step.
   cannot forge. This is the only "role" that may run inline (it calls no model);
   spawn it as a fresh subagent when you want an adversarial re-run of the
   on-device measurements.
-- **Reviewer**  -  `subagent_type: pr-review`. Judges code quality/BC/security and
+- **Reviewer**  -  `subagent_type: general-purpose` that runs `/pr-review`. Judges code quality/BC/security and
   publishes. A different job from the Verifier  -  see the SKILL's "Verifier vs
   Reviewer".
 
@@ -234,8 +234,9 @@ verbatim; label `torch-neuronx-agent`; base `main`. **No `Co-Authored-By`.**
 
 ### Phase 2  -  Review (streams per op)
 
-As each PR opens, spawn a **Reviewer** (`subagent_type: pr-review`,
-`model: "opus"`) that runs `/pr-review` in PR mode and **publishes** via the
+As each PR opens, spawn a **Reviewer** (`subagent_type: general-purpose`,
+`model: "opus"`) that runs the `/pr-review` skill in PR mode with the instruction
+`auto post comments` and **publishes** via the
 Reviews API (`event: "COMMENT"`  -  self-reviews 422 on APPROVE/REQUEST_CHANGES).
 Keep hardware-bound and read-only spawns in **separate** parallel-Agent calls.
 Substantive findings -> a **fresh `aten-op-lowering` Implementer on the persisted

@@ -5,6 +5,7 @@ import torch
 
 import torch_neuronx
 from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
     assert_op_runs_on_neuron,
     assert_raises,
     track_neuron_ops,
@@ -208,6 +209,22 @@ class TestSum:
         result = torch.sum(x, dim=0)
         expected = torch.sum(x.cpu(), dim=0)
         assert result.dtype == expected.dtype
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_sum_low_precision_accumulates_in_fp32(self, device, compiled, dtype):
+        """A long sum has at most twice the same-dtype CPU error."""
+        x = torch.randn(128, 64, 512, generator=torch.Generator().manual_seed(0)).to(dtype)
+        fn = (
+            torch.compile(lambda t: t.sum((0, 1)), backend="neuron")
+            if compiled
+            else lambda t: t.sum((0, 1))
+        )
+        result = fn(x.to(device)).cpu()
+
+        truth = x.double().sum((0, 1))
+        assert result.dtype == dtype
+        assert_frobenius_ratio(result, x.sum((0, 1)), truth, 2.0)
 
     @pytest.mark.parametrize("shape", [(4, 8), (32, 64), (3, 4, 5)])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

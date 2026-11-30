@@ -193,6 +193,40 @@ class TestContinuousExport:
         assert torch_neuronx.ExportStatus is ExportStatus
 
 
+class TestLiveExportConfig:
+    """Test cases for NeuronConfig live_export and staging_arena_mb."""
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_live_export_serialization(self, enabled):
+        parts = NeuronConfig(live_export=enabled).custom_profiler_config.split(";")
+        assert f"live_export:{str(enabled).lower()}" in parts
+
+    @pytest.mark.parametrize("size_mb", [0, 8192])
+    def test_staging_arena_serialization(self, size_mb):
+        parts = NeuronConfig(staging_arena_mb=size_mb).custom_profiler_config.split(";")
+        assert f"staging_arena_mb:{size_mb}" in parts
+
+    def test_absent_by_default(self):
+        config_str = NeuronConfig().custom_profiler_config
+        assert "live_export" not in config_str
+        assert "staging_arena_mb" not in config_str
+
+    @pytest.mark.parametrize("value", [1, "true", object()])
+    def test_live_export_type_validation(self, value):
+        with pytest.raises(TypeError, match="live_export has an invalid type"):
+            NeuronConfig(live_export=value)
+
+    @pytest.mark.parametrize("value", ["1", 1.5, True])
+    def test_staging_arena_type_validation(self, value):
+        with pytest.raises(TypeError, match="staging_arena_mb has an invalid type"):
+            NeuronConfig(staging_arena_mb=value)
+
+    @pytest.mark.parametrize("value", [-1, 2**32])
+    def test_staging_arena_rejects_out_of_range(self, value):
+        with pytest.raises(ValueError, match="outside the supported range"):
+            NeuronConfig(staging_arena_mb=value)
+
+
 class TestNeuronProfiler:
     """Test cases for NeuronConfig.get_session_dir and NeuronProfiler.export_trace."""
 

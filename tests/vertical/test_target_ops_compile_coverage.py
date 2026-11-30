@@ -24,11 +24,16 @@ import torch
 import torch_neuronx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "testing" / "vertical"))
+import correctness_gate
+from correctness_baseline import BASELINE_GROUPS
 from internal import NeuronOpInfo
 from internal.common import (
     COMPILE_TIMEOUT_S,
     CompileTimeoutError,
     compile_time_limit,
+    compile_timeout_for,
+    fail_device_fault,
     get_neuron_op_db,
     kill_compile_subprocesses,
 )
@@ -40,6 +45,9 @@ from internal.common import (
 )
 from internal.common import (
     build_params as _build_params_for,
+)
+from internal.common import (
+    classify_error as _classify_error,
 )
 from internal.common import (
     classify_op as _classify_op,
@@ -59,9 +67,7 @@ from internal.common import (
 from internal.common import (
     reset_cache_dirs as _reset_cache_dirs,
 )
-from internal.common import (
-    sample_inputs_have_nan as _sample_inputs_have_nan,
-)
+from internal.correctness import check, record_verdict
 from internal.neuron_op_info import _resolve_op
 from internal.roofline import compute_roofline
 from known_coverage_gaps import COMPILE_GAPS
@@ -95,22 +101,16 @@ _OPS_SKIP_CPU_CORRECTNESS: tuple[str, ...] = (
     "aten::_weight_norm_interface_backward",
 )
 
-# Ops that return multiple outputs where only a subset is mathematically unique;
-# the rest are valid-but-implementation-defined intermediates (e.g. an LU
-# factorization's L/U/pivots are non-unique — many valid pivotings give the same
-# determinant). For these, correctness is checked only on the listed output
-# indices. Keyed by aten op name (without overload), matched by substring.
-_OPS_CORRECTNESS_OUTPUT_INDICES: dict[str, tuple[int, ...]] = {
-    # _linalg_det returns (det, LU, pivots); only the determinant is unique.
-    "_linalg_det": (0,),
-    # mode returns (values, indices); the value is unique but index may not
-    # match CPU unstable sort
-    "aten::mode": (0,),
-    # topk returns (values, indices); with sorted=False the k values come back in an
-    # unspecified order and the indices are tie-unstable -- compare values only, made
-    # order-invariant by _normalize_unordered below.
-    "aten::topk": (0,),
-}
+# Ops whose CPU reference computes a different (but valid) result, so a CPU
+# comparison is meaningless. Unlike _OPS_SKIP_CPU_CORRECTNESS, the CPU kernel is
+# cheap and the meta kernel probes fine, so only the correctness assert is
+# skipped: the meta output probe (roofline) and the CPU sample pre-flight still
+# run.
+#   - _dyn_quant_matmul_4bit: the CPU kernel quantizes the activation to int8
+#     first. Neuron runs the float matmul on the dequantized weight.
+#   - _scaled_mm, _scaled_mm_v2: CPU accepts only swizzled MX scales. Neuron
+#     accepts only unswizzled scales.
+_OPS_CPU_REFERENCE_DIVERGES: tuple[str, ...] = ("_dyn_quant_matmul_4bit", "_scaled_mm")
 
 # Skip reasons for _OPS_SKIP_COMPILE_HANG.
 _REASON_0D_HANG = "hangs with 0d tensor inputs"
@@ -215,139 +215,6 @@ _OPS_STATUS_OVERRIDE: dict[str, tuple[str, str]] = {
 }
 
 
-# Above this many input elements, the float32 CPU oracle's own reduction loses
-# enough precision (a float32 sum drops small terms once the partial exceeds
-# 2**24 ~= 16.7M) that an accurate device result reads as a mismatch. Only above
-# this threshold do we bother recomputing a float64 reference.
-_FLOAT64_ORACLE_MIN_ELEMS = 10_000_000
-
-
-def _input_elem_count(args, kwargs) -> int:
-    """Largest single tensor element count across args/kwargs (incl. tensor lists)."""
-    biggest = 0
-    for v in (*args, *kwargs.values()):
-        items = v if isinstance(v, tuple | list) else (v,)
-        for t in items:
-            if torch.is_tensor(t):
-                biggest = max(biggest, t.numel())
-    return biggest
-
-
-def _filter_outputs(out, indices: tuple[int, ...] | None):
-    """Select only the given output indices from a tuple/list output, or pass through."""
-    if indices is not None and isinstance(out, tuple | list):
-        return tuple(out[i] for i in indices)
-    return out
-
-
-def _correctness_output_indices(op_name: str) -> tuple[int, ...] | None:
-    """Return the output indices to compare for correctness, or None for all."""
-    for pat, idxs in _OPS_CORRECTNESS_OUTPUT_INDICES.items():
-        if pat in op_name:
-            return idxs
-    return None
-
-
-def _trim_grouped_mm_undefined_rows(op_name, neuron_cpu, cpu_out, sample):
-    """aten::_grouped_mm leaves output rows >= offs[-1] undefined (uninitialized) on
-    CPU and Neuron alike, so a value comparison there is meaningless. For the 2Dx3D
-    form (2D output) compare only the defined rows [0, offs[-1])."""
-    if "_grouped_mm" not in op_name:
-        return neuron_cpu, cpu_out
-    if not (torch.is_tensor(neuron_cpu) and neuron_cpu.dim() == 2):
-        return neuron_cpu, cpu_out
-    args = (sample.input, *sample.args)
-    if len(args) < 3 or not torch.is_tensor(args[2]) or args[2].dim() != 1:
-        return neuron_cpu, cpu_out
-    n = int(args[2][-1])
-    if 0 <= n < neuron_cpu.shape[0]:
-        return neuron_cpu[:n], cpu_out[:n]
-    return neuron_cpu, cpu_out
-
-
-# Ops whose output ordering is unspecified -- e.g. topk with sorted=False returns the k values
-# in arbitrary order.
-_OPS_ORDER_INSENSITIVE: tuple[str, ...] = ("aten::topk",)
-
-
-def _normalize_unordered(op_name: str, out):
-    """Sort compared value tensors along the last dim for order-unspecified ops."""
-    if not any(pat in op_name for pat in _OPS_ORDER_INSENSITIVE):
-        return out
-
-    def _srt(x):
-        return torch.sort(x, dim=-1).values if torch.is_tensor(x) and x.dim() else x
-
-    return _srt(out) if torch.is_tensor(out) else type(out)(_srt(x) for x in out)
-
-
-def _is_rng_op(op) -> bool:
-    """Return True if the op reads the global RNG state.
-
-    An RNG op gives different values on the device and on the CPU oracle, so a
-    value comparison is not meaningful. Detect the op with PyTorch's own
-    ``nondeterministic_seeded`` tag, which marks each seeded random op.
-    """
-    try:
-        return torch.Tag.nondeterministic_seeded in op.tags
-    except (AttributeError, TypeError):
-        return False
-
-
-def _matches_float64_oracle(
-    op, cpu_args, cpu_kwargs, neuron_cpu, *, rtol, atol, output_indices=None, op_name=""
-) -> bool:
-    """Re-check a failed correctness comparison against a float64 CPU oracle."""
-
-    def _to_f64(x):
-        if torch.is_tensor(x) and x.dtype in (torch.float32, torch.float16, torch.bfloat16):
-            return x.double()
-        if isinstance(x, tuple | list):
-            return type(x)(_to_f64(e) for e in x)
-        return x
-
-    def _close(a, b):
-        try:
-            torch.testing.assert_close(
-                a, b, rtol=rtol, atol=atol, equal_nan=True, check_dtype=False
-            )
-            return True
-        except AssertionError:
-            return False
-
-    try:
-        f64_args = tuple(_to_f64(a) for a in cpu_args)
-        f64_kwargs = {k: _to_f64(v) for k, v in cpu_kwargs.items()}
-        with torch.no_grad():
-            cpu_f32 = op(*cpu_args, **cpu_kwargs)
-            cpu_f64 = op(*f64_args, **f64_kwargs)
-
-        cpu_f32 = _normalize_unordered(op_name, _filter_outputs(cpu_f32, output_indices))
-        cpu_f64 = _normalize_unordered(op_name, _filter_outputs(cpu_f64, output_indices))
-        neuron_cpu = _normalize_unordered(op_name, _filter_outputs(neuron_cpu, output_indices))
-
-        flat32 = list(cpu_f32) if isinstance(cpu_f32, tuple | list) else [cpu_f32]
-        flat64 = list(cpu_f64) if isinstance(cpu_f64, tuple | list) else [cpu_f64]
-        nflat = list(neuron_cpu) if isinstance(neuron_cpu, tuple | list) else [neuron_cpu]
-
-        # Is the float32 oracle itself unreliable here? Compare it to float64.
-        # If they agree, the oracle is fine -> do not rescue (return False).
-        oracle_reliable = all(
-            _close(a.double() if torch.is_tensor(a) else a, b)
-            for a, b in zip(flat32, flat64, strict=False)
-        )
-        if oracle_reliable:
-            return False
-
-        # Oracle is the inaccurate side: accept the device iff it matches float64.
-        return all(
-            _close(n.double() if torch.is_tensor(n) else n, b)
-            for n, b in zip(nflat, flat64, strict=False)
-        )
-    except Exception:
-        return False
-
-
 if "NEURON_COVERAGE_TIMESTAMP" not in os.environ:
     os.environ["NEURON_COVERAGE_TIMESTAMP"] = datetime.now(timezone.utc).strftime(
         "%Y-%m-%d %H:%M:%S"
@@ -378,9 +245,15 @@ def _save_compile_result(result: dict):
         json.dump(result, f)
 
 
-# Compile statuses that mean an expected-supported op did not lower. A compile
-# timeout is watchdog/load dependent, so it does not gate.
-_COMPILE_BLOCKING = frozenset({"failed_lowering", "graph_break"})
+# Compile statuses that mean an expected-supported op was not tested. A compile timeout counts:
+# the slow-compile ops get a longer limit (see compile_timeout_for), so a timeout is a regression.
+_COMPILE_BLOCKING = frozenset({"failed_lowering", "graph_break", "compile_timeout"})
+
+
+def _compile_expected(op_name: str) -> bool:
+    return _classify_op(op_name) in ("registered", "composite") or (
+        op_name in _compile_supported_ops()
+    )
 
 
 def _gate_check_compile(op_name: str, status: str, error: str) -> None:
@@ -388,14 +261,16 @@ def _gate_check_compile(op_name: str, status: str, error: str) -> None:
 
     "Supported" is static: a registered or composite op, or an op the backend
     lowers through a decomposition. A known gap is on the allowlist, so it
-    reports xfail, not a failure.
+    reports xfail, not a failure. A device fault fails any other op, because the
+    op was not tested.
     """
+    if status == "infra_error":
+        if op_name in COMPILE_GAPS:
+            pytest.xfail(f"known compile gap: {COMPILE_GAPS[op_name]}")
+        fail_device_fault(op_name, error)
     if status not in _COMPILE_BLOCKING:
         return
-    expected = _classify_op(op_name) in ("registered", "composite") or (
-        op_name in _compile_supported_ops()
-    )
-    if not expected:
+    if not _compile_expected(op_name):
         return
     if op_name in COMPILE_GAPS:
         pytest.xfail(f"known compile gap: {COMPILE_GAPS[op_name]}")
@@ -420,6 +295,9 @@ def _run_one_sample_compile(op, op_name: str, classification: str, sample) -> di
     }
 
     sample.kwargs.pop("requires_grad", None)
+    positional = (sample.input, *sample.args)
+    out["case_dtype"] = correctness_gate.case_dtype(positional)
+    out["case_shape"] = correctness_gate.shape_signature(positional, sample.kwargs)
 
     # Compute roofline from CPU-side inputs before device allocation
     input_tensors = []
@@ -509,7 +387,7 @@ def _run_one_sample_compile(op, op_name: str, classification: str, sample) -> di
                 )
             _reset_cache_dirs(*_reset_dirs)
             start = time.perf_counter()
-            with torch.no_grad(), compile_time_limit():
+            with torch.no_grad(), compile_time_limit(compile_timeout_for(op_name)):
                 _ = compiled_fn(*neuron_args, **neuron_kwargs)
                 # torch.compile(backend="neuron") runs lazily: the neuronx-cc
                 # compile fires at synchronize, so the time limit must cover it
@@ -526,15 +404,23 @@ def _run_one_sample_compile(op, op_name: str, classification: str, sample) -> di
         except Exception as e:
             exc_str = str(e)
             out["error"] = exc_str.replace("\n", " ").replace("\r", "")[:ERROR_MAXLEN]
-            # Dynamo raises "Unsupported" on graph break (with fullgraph=True);
-            # everything else is a real compile/runtime failure.
-            err_class = "graph_break" if "Unsupported" in exc_str else "failed_lowering"
+            # Dynamo raises "Unsupported" on graph break (with fullgraph=True).
+            # A runtime device fault is infra, not an op gap. Everything else is
+            # a real compile/runtime failure.
+            if "Unsupported" in exc_str:
+                err_class = "graph_break"
+            elif _classify_error(exc_str) == "infra_error":
+                err_class = "infra_error"
+            else:
+                err_class = "failed_lowering"
 
         # Single status decision.
         if err_class == "graph_break":
             out["status"] = "graph_break"
         elif err_class == "compile_timeout":
             out["status"] = "compile_timeout"
+        elif err_class == "infra_error":
+            out["status"] = "infra_error"
         elif err_class == "failed_lowering":
             out["status"] = "failed_lowering"
         else:
@@ -562,7 +448,7 @@ def _run_one_sample_compile(op, op_name: str, classification: str, sample) -> di
             for i in range(NUM_EXEC_ITERATIONS + 1):
                 torch_neuronx.synchronize()
                 start = time.perf_counter()
-                with torch.no_grad(), compile_time_limit():
+                with torch.no_grad(), compile_time_limit(compile_timeout_for(op_name)):
                     _ = compiled_fn(*neuron_args, **neuron_kwargs)
                     torch_neuronx.synchronize()
                 if i > 0:  # skip warmup
@@ -580,71 +466,54 @@ def _run_one_sample_compile(op, op_name: str, classification: str, sample) -> di
         # matching shapes/dtypes).
         if any(pat in op_name for pat in _OPS_SKIP_CPU_CORRECTNESS):
             out["correctness"] = "skip_slow_cpu"
-        elif _is_rng_op(op):
-            out["correctness"] = "skip_accuracy_check_rng"
-        elif _sample_inputs_have_nan(sample):
-            out["correctness"] = "skip_nan"
+        elif any(pat in op_name for pat in _OPS_CPU_REFERENCE_DIVERGES):
+            out["correctness"] = "skip_cpu_reference_diverges"
         else:
             try:
                 cpu_args = tuple(
                     _allocate_to_device(a, "cpu") for a in (sample.input, *sample.args)
                 )
                 cpu_kwargs = {k: _allocate_to_device(v, "cpu") for k, v in sample.kwargs.items()}
-                fresh_neuron_args = tuple(
-                    _allocate_to_device(a, "neuron") for a in (sample.input, *sample.args)
-                )
-                fresh_neuron_kwargs = {
-                    k: _allocate_to_device(v, "neuron") for k, v in sample.kwargs.items()
-                }
-                with torch.no_grad():
-                    cpu_out = op(*cpu_args, **cpu_kwargs)
-                    neuron_out = compiled_fn(*fresh_neuron_args, **fresh_neuron_kwargs)
-                neuron_cpu = _allocate_to_device(neuron_out, "cpu")
-                output_indices = _correctness_output_indices(op_name)
-                cpu_cmp = _normalize_unordered(op_name, _filter_outputs(neuron_cpu, output_indices))
-                ref_cmp = _normalize_unordered(op_name, _filter_outputs(cpu_out, output_indices))
-                cpu_cmp, ref_cmp = _trim_grouped_mm_undefined_rows(
-                    op_name, cpu_cmp, ref_cmp, sample
-                )
-                try:
-                    torch.testing.assert_close(
-                        cpu_cmp, ref_cmp, rtol=1e-2, atol=1e-3, equal_nan=True
+
+                def run_device():
+                    fresh_args = tuple(
+                        _allocate_to_device(a, "neuron") for a in (sample.input, *sample.args)
                     )
-                    out["correctness"] = "pass"
-                except AssertionError:
-                    # For large reductions the float32 CPU oracle is inaccurate
-                    # Recheck against a float64 oracle
-                    if _input_elem_count(
-                        cpu_args, cpu_kwargs
-                    ) >= _FLOAT64_ORACLE_MIN_ELEMS and _matches_float64_oracle(
-                        op,
-                        cpu_args,
-                        cpu_kwargs,
-                        neuron_cpu,
-                        rtol=1e-2,
-                        atol=1e-3,
-                        output_indices=output_indices,
-                        op_name=op_name,
-                    ):
-                        out["correctness"] = "pass"
-                    else:
-                        raise
+                    fresh_kwargs = {
+                        k: _allocate_to_device(v, "neuron") for k, v in sample.kwargs.items()
+                    }
+                    with torch.no_grad():
+                        return _allocate_to_device(compiled_fn(*fresh_args, **fresh_kwargs), "cpu")
+
+                record_verdict(out, check(op, cpu_args, cpu_kwargs, run_device, op_name))
+                if out["correctness"] == "fail" and not out["error"]:
+                    out["error"] = f"correctness: {out['correctness_detail']}"
             except Exception as e:
-                exc_str = str(e)
-                # CPU-side limitation (not a Neuron bug) — mark skip_no_cpu.
-                is_cpu_gap = (
-                    ("backend" in exc_str and "Could not run" in exc_str)
-                    or "not implemented for" in exc_str
-                    or "does not support" in exc_str
-                )
-                out["correctness"] = "skip_no_cpu" if is_cpu_gap else "fail"
+                # check() gives a skip state for a CPU reference error, so this is a device error.
+                out["correctness"] = "fail"
+                clean = str(e).replace(chr(10), " ").replace(chr(13), "")
+                out["correctness_detail"] = f"{type(e).__name__}: {clean[:ERROR_MAXLEN]}"
                 if not out["error"]:
-                    clean = exc_str.replace(chr(10), " ").replace(chr(13), "")
                     out["error"] = f"correctness: {clean[:ERROR_MAXLEN]}"
     finally:
         torch._dynamo.reset()
 
     return out
+
+
+def _compile_sample_with_retry(op, op_name: str, classification: str, sample) -> dict:
+    """Compile one sample; retry once on a transient failure.
+
+    A neuronx-cc cache collision or a flaky compiler crash can fail one shape
+    that a rerun compiles cleanly. A real lowering gap fails again. This retries
+    only ``failed_lowering``. It mirrors the gate rule: a failure counts only if it repeats.
+    The gate does not retry here. It has its own run-level retry, and a retry
+    here can hide a real failure from the gate.
+    """
+    result = _run_one_sample_compile(op, op_name, classification, sample)
+    if result.get("status") == "failed_lowering" and not _gate_enabled():
+        result = _run_one_sample_compile(op, op_name, classification, sample)
+    return result
 
 
 def _aggregate_compile_results(result: dict, per_shape: list[dict], classification: str) -> None:
@@ -716,6 +585,8 @@ def _aggregate_compile_results(result: dict, per_shape: list[dict], classificati
             result["correctness_test"] = "skip_accuracy_check_rng"
         elif "skip_nan" in correctness:
             result["correctness_test"] = "skip_nan"
+        elif skips := sorted(c for c in correctness if c.startswith("skip_")):
+            result["correctness_test"] = skips[0]
 
 
 class TestTargetOpsCompileCoverage:
@@ -769,14 +640,21 @@ class TestTargetOpsCompileCoverage:
             pytest.skip(f"{op_name}: {status} ({detail})")
 
         try:
-            samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
+            try:
+                samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
+            except Exception:
+                # Sample construction compiles a probe NEFF for some ops. A
+                # transient neuronx-cc failure or a cache collision can break it.
+                # Retry once; a real failure repeats.
+                samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
         except Exception as e:
             exc_str = str(e)
             result["error"] = f"sample_inputs failed: {exc_str[:ERROR_MAXLEN]}"
-            from internal.common import classify_error as _cls_err
-
-            err_class = _cls_err(exc_str)
-            if err_class == "failed_lowering":
+            err_class = _classify_error(exc_str)
+            if err_class == "infra_error":
+                # Runtime device fault during sample construction, not a gap.
+                result["status"] = "infra_error"
+            elif err_class == "failed_lowering":
                 # Real Neuron failure raised during sample construction.
                 result["status"] = "failed_lowering"
             else:
@@ -785,6 +663,8 @@ class TestTargetOpsCompileCoverage:
                 result["status"] = "no_input_sample"
                 result["input_source"] = "pending_registry"
             _save_compile_result(result)
+            if _gate_enabled() and result["status"] == "infra_error":
+                _gate_check_compile(op_name, result["status"], result["error"])
             pytest.skip(f"{op_name}: {result['status']}")
 
         if not samples:
@@ -812,9 +692,19 @@ class TestTargetOpsCompileCoverage:
         result["error"] = f"compile exceeded {COMPILE_TIMEOUT_S}s (hard abort)"
         _save_compile_result(result)
 
-        per_shape = [_run_one_sample_compile(op, op_name, classification, s) for s in samples]
+        per_shape = [_compile_sample_with_retry(op, op_name, classification, s) for s in samples]
         _aggregate_compile_results(result, per_shape, classification)
         _save_compile_result(result)
+        records = correctness_gate.build_records(
+            op_name, "compile", per_shape, op_judged=_compile_expected(op_name)
+        )
+        correctness_gate.write_records(correctness_gate.cases_dir(), op_name, "compile", records)
 
         if _gate_enabled():
+            failures, known = correctness_gate.judge(records, BASELINE_GROUPS)
+            # A device fault explains a bad output, so the status gate reports it first.
+            if failures and result["status"] != "infra_error":
+                pytest.fail("\n".join(failures), pytrace=False)
             _gate_check_compile(op_name, result["status"], result["error"])
+            if known:
+                pytest.xfail("; ".join(known))

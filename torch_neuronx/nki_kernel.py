@@ -1,11 +1,14 @@
 """NKI kernel support for torch-neuronx (free-function get_config)."""
 
+import contextlib
 import functools
 import hashlib
 import os
+import sys
 import warnings
 from typing import Any
 
+from filelock import Timeout
 from nki.compiler.ncc_driver import FrameworkConfig
 from nki.framework.compiled import CompileKernel
 from torch.utils._filelock import FileLock
@@ -63,6 +66,91 @@ def _get_config_cache(kernel: CompileKernel) -> dict | None:
     return kernel.func._config_cache
 
 
+def _trace_cache_enabled() -> bool:
+    try:
+        from nki.compiler._trace_cache import is_trace_cache_enabled
+
+        return is_trace_cache_enabled()
+    except Exception:
+        return False
+
+
+def _trace_key(kernel: CompileKernel, kwargs: dict) -> str | None:
+    """Return NKI's trace-free trace-cache key for this call, or None if NKI cannot build one."""
+    try:
+        inputs = kernel._convert_inputs(kernel._bind_args((), kwargs))
+        key = kernel._generate_trace_cache_key(inputs, kernel._compile_opts())
+    except Exception:
+        return None
+    if not isinstance(key, str):
+        return None
+    import nki
+
+    return f"{getattr(nki, '__version__', '')}:{key}"
+
+
+def _trace_cache_has(kernel: CompileKernel, kwargs: dict) -> bool:
+    """True if NKI's persistent trace cache holds a valid entry for this call."""
+    try:
+        from nki.compiler._trace_cache import PersistentTraceCache
+
+        inputs = kernel._convert_inputs(kernel._bind_args((), kwargs))
+        key = kernel._generate_trace_cache_key(inputs, kernel._compile_opts())
+        return key is not None and PersistentTraceCache().load(key) is not None
+    except Exception:
+        return False
+
+
+def _trace(kernel: CompileKernel, kwargs: dict) -> FrameworkConfig:
+    """Run an NKI trace that misses the trace cache.
+
+    NKI's trace dependency collector returns sys.monitoring.DISABLE for each function it
+    sees, so a later trace in this process records too few files. Re-arm those events first.
+    """
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None:
+        monitoring.restart_events()
+    return kernel.compile(**kwargs)[0]
+
+
+def _write_marker(path: str) -> None:
+    with open(path, "w"):
+        pass
+
+
+def _compile_one_rank_at_a_time(kernel: CompileKernel, kwargs: dict, trace_key: str):
+    if _trace_cache_has(kernel, kwargs):
+        return kernel.compile(**kwargs)[0]
+    from nki.compiler._trace_cache import get_trace_cache_dir
+
+    digest = hashlib.sha256(trace_key.encode()).hexdigest()
+    lock_path = os.path.join(CACHE_DIR, digest + ".lock")
+    # The marker is per trace-cache dir, so a new trace cache starts without it.
+    scope = hashlib.sha256(f"{trace_key}\0{get_trace_cache_dir()}".encode()).hexdigest()
+    uncached_marker = os.path.join(CACHE_DIR, scope + ".not_trace_cached")
+    if not os.path.exists(uncached_marker):
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(FileLock(lock_path, timeout=1800))
+                locked = True
+            except Timeout:
+                locked = False
+            if locked and _trace_cache_has(kernel, kwargs):
+                return kernel.compile(**kwargs)[0]
+            if locked and not os.path.exists(uncached_marker):
+                # A failed trace also writes the marker, so the waiters do not retry it in turn.
+                try:
+                    config = _trace(kernel, kwargs)
+                except Exception:
+                    _write_marker(uncached_marker)
+                    raise
+                if not _trace_cache_has(kernel, kwargs):
+                    _write_marker(uncached_marker)
+                return config
+    # The trace cache cannot hold this kernel, or the lock timed out: trace without the lock.
+    return _trace(kernel, kwargs)
+
+
 def get_config(kernel: CompileKernel, **kwargs: Any) -> FrameworkConfig:
     """Compile an NKI kernel and return its framework configuration.
 
@@ -75,37 +163,40 @@ def get_config(kernel: CompileKernel, **kwargs: Any) -> FrameworkConfig:
 
     Note:
         This serves the HOP and flex-attention lowering paths. It checks an
-        in-memory cache first, then uses a cache-keyed cross-rank file lock so
-        waiters can reuse NKI's persistent compilation cache. However,
-        ``kernel.get_cache_key`` may itself compile before the lock; the lock
-        serializes only the subsequent ``kernel.compile`` call in that case.
-        A process warning describes stale trace-cache risks when
-        ``NKI_ENABLE_TRACE_CACHE=1``.
+        in-memory cache first. With NKI's trace cache on, ranks that compile
+        the same kernel take a cross-rank file lock keyed by NKI's trace-free
+        key before the trace, so one rank traces and the others load the
+        result from the trace cache. A call whose trace is already in that
+        cache loads it without the lock. If that cache cannot hold the kernel, a
+        marker file sends the other ranks to trace it in parallel. Otherwise,
+        and for kernels without a trace-free key, the lock is keyed by
+        ``kernel.get_cache_key``, which traces before the lock. A process
+        warning describes stale trace-cache risks when ``NKI_ENABLE_TRACE_CACHE=1``.
     """
     _warn_trace_cache_once()
 
+    dc_cache = _get_config_cache(kernel)
+    trace_key = _trace_key(kernel, kwargs) if _trace_cache_enabled() else None
+    if trace_key is not None:
+        if dc_cache is not None and trace_key in dc_cache:
+            return dc_cache[trace_key]
+        config = _compile_one_rank_at_a_time(kernel, kwargs, trace_key)
+        if dc_cache is not None:
+            dc_cache[trace_key] = config
+        return config
+
     cache_key = kernel.get_cache_key(**kwargs)
 
-    dc_cache = _get_config_cache(kernel)
     if dc_cache is not None and cache_key is not None and cache_key in dc_cache:
         return dc_cache[cache_key]
 
-    # Cross-rank coordination: serialize compilation of a given key across
-    # ranks so only one rank performs the (potentially expensive) NKI
-    # compile; the others block on the lock and then hit kernel.compile()'s
-    # own persistent cache.
-    #
-    # NOTE: kernel.get_cache_key() currently derives the key by calling
-    # compile() internally, so the first compile happens before the lock is
-    # taken. This lock therefore only fully serializes ranks once NKI makes
-    # get_cache_key() a cheap, compile-free operation.
+    # kernel.get_cache_key() has already traced here, so this lock only serializes
+    # the second compile() call, which NKI's in-process cache answers.
     if cache_key is not None:
         lock_path = os.path.join(
             CACHE_DIR, hashlib.sha256(cache_key.encode()).hexdigest() + ".lock"
         )
         with FileLock(lock_path, timeout=1800):
-            # NOTE: We rely on NKI's persistent cache to handle picking up the
-            # result of the kernel compile from another rank
             config, _ = kernel.compile(**kwargs)
     else:
         config, _ = kernel.compile(**kwargs)

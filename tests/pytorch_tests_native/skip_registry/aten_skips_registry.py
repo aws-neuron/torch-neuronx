@@ -21,9 +21,11 @@ SKIP_GROUPS: list[SkipGroup] = [
         reason=(
             "[platform.float64] float64 is not natively supported on Neuron (64-bit types"
             " are computed on a 32-bit datapath), so float64 floor_divide/remainder/div-floor"
-            " leave a residual that exceeds test_decomp's strict DecompCrossRefMode tolerance."
+            " and cross_entropy (log_softmax + nll_loss) leave a residual that exceeds"
+            " test_decomp's strict DecompCrossRefMode tolerance."
         ),
         tests=[
+            "test_decomp.py::TestDecompNEURON::test_comprehensive_nn_functional_cross_entropy_neuron_float64",
             "test_decomp.py::TestDecompNEURON::test_comprehensive_div_floor_rounding_neuron_float64",
             "test_decomp.py::TestDecompNEURON::test_comprehensive_floor_divide_neuron_float64",
             "test_decomp.py::TestDecompNEURON::test_comprehensive_remainder_neuron_float64",
@@ -39,7 +41,7 @@ SKIP_GROUPS: list[SkipGroup] = [
             " exception'); Neuron is in the same category."
         ),
         tests=[
-            "test_indexing.py::NumpyTestsNEURON::test_trivial_fancy_out_of_bounds_neuron",
+            "test_indexing.py::NumpyTests*NEURON::test_trivial_fancy_out_of_bounds_neuron",
         ],
     ),
     SkipGroup(
@@ -72,54 +74,31 @@ SKIP_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "uint16, uint32 and uint64 are not supported on Neuron hardware."
+            "uint32 and uint64 are not supported on Neuron hardware."
             " Tensor creation already raises 'Unsupported ScalarType', and the"
             " dispatcher cast policy has no target for them: unlike int64 they"
             " cannot fold to int32 without changing the value range."
         ),
         tests=[
-            "test_decomp.py::TestDecompNEURON::test_comprehensive_unique_neuron_uint16",
             "test_decomp.py::TestDecompNEURON::test_comprehensive_unique_neuron_uint32",
             "test_decomp.py::TestDecompNEURON::test_comprehensive_unique_neuron_uint64",
-            "test_meta.py::TestMetaNEURON::test_dispatch_meta_outplace_unique_neuron_uint16",
             "test_meta.py::TestMetaNEURON::test_dispatch_meta_outplace_unique_neuron_uint32",
             "test_meta.py::TestMetaNEURON::test_dispatch_meta_outplace_unique_neuron_uint64",
-            "test_meta.py::TestMetaNEURON::test_dispatch_symbolic_meta_outplace_unique_neuron_uint16",
             "test_meta.py::TestMetaNEURON::test_dispatch_symbolic_meta_outplace_unique_neuron_uint32",
             "test_meta.py::TestMetaNEURON::test_dispatch_symbolic_meta_outplace_unique_neuron_uint64",
-            "test_meta.py::TestMetaNEURON::test_meta_outplace_unique_neuron_uint16",
             "test_meta.py::TestMetaNEURON::test_meta_outplace_unique_neuron_uint32",
             "test_meta.py::TestMetaNEURON::test_meta_outplace_unique_neuron_uint64",
-            "test_tensor_creation_ops.py::TestTensorCreationNEURON::test_cat_out_fast_path_dim0_dim1_neuron_uint16",
             "test_tensor_creation_ops.py::TestTensorCreationNEURON::test_cat_out_fast_path_dim0_dim1_neuron_uint32",
             "test_tensor_creation_ops.py::TestTensorCreationNEURON::test_cat_out_fast_path_dim0_dim1_neuron_uint64",
-            "test_torch.py::TestTorchDeviceTypeNEURON::test_item_neuron_uint16",
             "test_torch.py::TestTorchDeviceTypeNEURON::test_item_neuron_uint32",
             "test_torch.py::TestTorchDeviceTypeNEURON::test_item_neuron_uint64",
         ],
     ),
     SkipGroup(
-        reason=(
-            "float8_e4m3fnuz and float8_e5m2fnuz are AMD ROCm-specific float8"
-            " variants. Neuron implements the OCP float8 types, so tensor"
-            " creation raises 'Unsupported ScalarType' for these two."
-        ),
-        tests=[
-            "test_decomp.py::TestDecompNEURON::test_comprehensive_eye_neuron_float8_e4m3fnuz",
-            "test_decomp.py::TestDecompNEURON::test_comprehensive_eye_neuron_float8_e5m2fnuz",
-            "test_decomp.py::TestDecompNEURON::test_quick_eye_neuron_float8_e4m3fnuz",
-            "test_decomp.py::TestDecompNEURON::test_quick_eye_neuron_float8_e5m2fnuz",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_eye_neuron_float8_e4m3fnuz",
-            "test_ops.py::TestCommonNEURON::test_python_ref__refs_eye_neuron_float8_e5m2fnuz",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_eye_neuron_float8_e4m3fnuz",
-            "test_ops.py::TestCommonNEURON::test_python_ref_torch_fallback__refs_eye_neuron_float8_e5m2fnuz",
-            "test_torch.py::TestTorchDeviceTypeNEURON::test_item_neuron_float8_e4m3fnuz",
-            "test_torch.py::TestTorchDeviceTypeNEURON::test_item_neuron_float8_e5m2fnuz",
-        ],
-    ),
-    SkipGroup(
         reason="CUDA graphs are not supported on Neuron hardware",
-        patterns=["*cuda_graph*"],
+        # torch 2.15 renames the use_cuda_graph parameter to use_accelerator_graph.
+        # Only the _True variants use a graph; the _False variants run eager and pass.
+        patterns=["*cuda_graph*", "*accelerator_graph_True*"],
         match_target="test_method",
     ),
     SkipGroup(
@@ -188,7 +167,7 @@ SKIP_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason="Functionality Gap: We do not support quantization_per_channel format currently",
         tests=[
-            "test_ddp_hooks.py::DistributedDataParallelCommHookTest::test_ddp_comm_hook_quantize_per_channel_hook",
+            "test_ddp_hooks.py::DistributedDataParallelCommHookTest*::test_ddp_comm_hook_quantize_per_channel_hook*",
         ],
     ),
     SkipGroup(
@@ -218,7 +197,7 @@ SKIP_GROUPS: list[SkipGroup] = [
             # Compiles with dynamic=True (symbolic shapes); MHA's Q/K/V reshapes
             # then need an i64->index materialization torch-mlir can't legalize.
             # A dynamic-shape config, not a per-op lowering bug (static lowers fine).
-            "test_transformers.py::TestTransformersNEURON::test_transformer_encoder_layer_fwd_fake_neuron",
+            "test_transformers.py::TestTransformers*NEURON::test_transformer_encoder_layer_fwd_fake_neuron",
         ],
     ),
     SkipGroup(
@@ -799,14 +778,31 @@ SKIP_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "float8_e4m3fnuz and float8_e5m2fnuz are AMD ROCm-specific float8"
-            " variants not supported on Neuron hardware. Unlike the standard OCP"
-            " float8 formats (e4m3fn, e5m2), these fnuz variants use a different"
-            " NaN/zero encoding and are not a Neuron roadmap item."
+            "CUDA-specific feature: the cuDNN varlen attention backend"
+            " (aten::_cudnn_attention_forward and aten::_cudnn_attention_backward)."
+            " Neuron has no cuDNN backend."
         ),
-        patterns=[
-            "*float8_e4m3fnuz*",
-            "*float8_e5m2fnuz*",
+        tests=[
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_cudnn_*",
+            "test_varlen_attention.py::TestVarlenAttentionNEURON::test_batch_invariance_*_backend_cudnn_neuron_*",
+        ],
+    ),
+    # ════════════════════════════════════════════════════════════════════
+    #  PT2.15: new root causes.
+    # ════════════════════════════════════════════════════════════════════
+    SkipGroup(
+        reason=(
+            "[PT2.15] [upstream test: CI tooling] Self-tests of the PyTorch CI tooling."
+            " They do not use the Neuron device. They need upstream files that the Neuron"
+            " harness replaces or does not stage. The TestPeriodicDecorator test runs"
+            " test/run_test.py with the upstream pytest.ini, conftest.py and tools/testing."
+            " TestVerifyDynamoRocm loads tools/dynamo/verify_dynamo.py. Why a new group:"
+            " the blocklist skips CI-tooling files as whole files, but test_testing.py and"
+            " test_utils.py also have Neuron tests that pass, so only these tests are skipped."
+        ),
+        tests=[
+            "test_testing.py::TestPeriodicDecorator::test_periodic_config_selects_only_periodic_tests",
+            "test_utils.py::TestVerifyDynamoRocm",
         ],
     ),
 ]

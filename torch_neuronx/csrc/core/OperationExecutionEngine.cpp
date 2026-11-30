@@ -1,5 +1,7 @@
 #include "OperationExecutionEngine.h"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -21,11 +23,13 @@
 #include "torch_neuronx/csrc/core/NeuronOpTracking.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/concatenation/ConcatenationEngine.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h"
 #include "torch_neuronx/csrc/core/concatenation/OpConcatUtils.h"
 #include "torch_neuronx/csrc/core/lazy_materialization/LazyTransformationManager.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/runtime/NRTHandler.h"
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
 #include "torch_neuronx/csrc/profiler/ProfilerEventBuffer.h"
@@ -44,7 +48,7 @@ inline void AdvanceHostCompletion(OperationContext* op) {
 }  // namespace
 
 HostWorkerPool::HostWorkerPool(size_t num_threads, CompletionCb on_complete)
-    : on_complete_(std::move(on_complete)) {
+    : active_operations_(num_threads, nullptr), on_complete_(std::move(on_complete)) {
   EXECUTION_RUNTIME_CHECK(num_threads > 0, "HostWorkerPool requires at least 1 thread");
   EXECUTION_RUNTIME_CHECK(static_cast<bool>(on_complete_),
                           "HostWorkerPool requires a non-null completion callback");
@@ -68,6 +72,21 @@ HostWorkerPool::HostWorkerPool(size_t num_threads, CompletionCb on_complete)
 }
 
 HostWorkerPool::~HostWorkerPool() { Shutdown(); }
+
+std::vector<OperationContext*> HostWorkerPool::GetActiveOperations() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return active_operations_;
+}
+
+std::vector<OperationContext*> HostWorkerPool::GetQueuedOperations() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<OperationContext*> operations;
+  operations.reserve(jobs_.size());
+  for (const auto& job : jobs_) {
+    operations.push_back(job.op);
+  }
+  return operations;
+}
 
 void HostWorkerPool::Submit(OperationContext* op) {
   EXECUTION_RUNTIME_CHECK(op != nullptr, "HostWorkerPool::Submit got null op");
@@ -127,19 +146,84 @@ void HostWorkerPool::Shutdown() {
   TORCH_NEURONX_DEBUG("HostWorkerPool shutdown complete", "drained=", leftover.size());
 }
 
+namespace {
+std::atomic<HostProgressFn> g_host_progress_fn{nullptr};
+
+// RunProgress() holds this lock while it calls the callback. SetHostProgressFn(nullptr)
+// waits for a call that is in progress to return, and the callback does not run after that.
+// Leaked, because the host worker can run during static teardown.
+std::mutex& HostProgressMutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
+}
+
+// Host-worker progress polling.
+//
+// The interval only bounds completion detection while the job queue is idle:
+// RunProgress also runs after every job, so a busy queue polls at job granularity.
+// A worker therefore starts hot after each job and backs off while nothing arrives,
+// so a long-lived batch with no traffic does not spin a core.
+//
+// The hot end is fixed: a timed condvar wait is at scheduler granularity, so a
+// smaller value does not deliver a shorter wait. The ceiling trades completion
+// latency against idle CPU.
+constexpr std::chrono::microseconds kProgressPollHot{50};
+constexpr std::chrono::microseconds kProgressPollCeiling{1000};
+}  // namespace
+
+void SetHostProgressFn(HostProgressFn fn) {
+  std::lock_guard<std::mutex> lock(HostProgressMutex());
+  g_host_progress_fn.store(fn, std::memory_order_release);
+}
+HostProgressFn GetHostProgressFn() { return g_host_progress_fn.load(std::memory_order_acquire); }
+
+void HostWorkerPool::RunProgress() {
+  std::lock_guard<std::mutex> lock(HostProgressMutex());
+  auto fn = GetHostProgressFn();
+  if (!fn) return;
+  // Must never throw into the worker loop: an escape here would take down every
+  // host op, not just the one whose work failed. The callback is expected to
+  // record per-item failures itself.
+  try {
+    wants_poll_.store(fn(), std::memory_order_relaxed);
+  } catch (const std::exception& e) {
+    TORCH_NEURONX_ERROR("HostWorkerPool progress callback threw: ", e.what());
+  } catch (...) {
+    TORCH_NEURONX_ERROR("HostWorkerPool progress callback threw a non-std exception");
+  }
+}
+
 void HostWorkerPool::WorkerLoop(size_t worker_idx) {
+  utils::MarkEnvironmentWorkerThread();
   TORCH_NEURONX_DEBUG("HostWorkerPool worker started", "worker_idx=", worker_idx);
+  auto poll_interval = kProgressPollHot;
   while (true) {
     Job job;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait(lock,
-               [this] { return !jobs_.empty() || shutdown_.load(std::memory_order_acquire); });
+      auto ready = [this] { return !jobs_.empty() || shutdown_.load(std::memory_order_acquire); };
+      // Poll on a timer while the progress callback reports outstanding work, otherwise block.
+      if (wants_poll_.load(std::memory_order_relaxed)) {
+        cv_.wait_for(lock, poll_interval, ready);
+      } else {
+        cv_.wait(lock, ready);
+      }
       if (jobs_.empty() && shutdown_.load(std::memory_order_acquire)) {
         break;
       }
+      if (jobs_.empty()) {
+        lock.unlock();
+        RunProgress();  // woke on the timer, not a job
+        // Nothing arrived, so widen the interval up to the ceiling.
+        poll_interval = std::min(poll_interval * 2, kProgressPollCeiling);
+        continue;
+      }
+      // A job means activity, so reset poll interval; a transfer posted by this job (or
+      // its peer's) most likely completes within the next few intervals.
+      poll_interval = kProgressPollHot;
       job = std::move(jobs_.front());
       jobs_.pop_front();
+      active_operations_[worker_idx] = job.op;
     }
 
     std::exception_ptr eptr = nullptr;
@@ -150,16 +234,27 @@ void HostWorkerPool::WorkerLoop(size_t worker_idx) {
       EXECUTION_RUNTIME_CHECK(job.op->GetKernelType() == KernelTypeEnum::kHost,
                               "HostWorkerPool got non-kHost op");
 
-      // Stamp execute_start (profiler timing) and worker_idx (routes the DRIVER
-      // activity to a per-worker pftrace track).
-      job.op->execute_start = std::chrono::steady_clock::now();
-      job.op->neuron_stream_os_tid = getOsTid();
-      job.op->host_worker_idx = static_cast<int32_t>(worker_idx);
+      const auto stream_failure =
+          job.op->stream == nullptr ? nullptr : job.op->stream->GetFailure();
+      if (stream_failure) {
+        eptr = stream_failure;
+      } else {
+        // Stamp execute_start (profiler timing) and worker_idx (routes the DRIVER
+        // activity to a per-worker pftrace track).
+        job.op->execute_start = std::chrono::steady_clock::now();
+        job.op->neuron_stream_os_tid = getOsTid();
+        job.op->host_worker_idx = static_cast<int32_t>(worker_idx);
 
-      auto* host_kernel = static_cast<HostKernelExecution*>(job.op->kernel_execution.get());
-      host_kernel->RunHost();
+        auto* host_kernel = static_cast<HostKernelExecution*>(job.op->kernel_execution.get());
+        host_kernel->RunHost();
+      }
     } catch (...) {
       eptr = std::current_exception();
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      active_operations_[worker_idx] = nullptr;
     }
 
     // Advance the seq BEFORE on_complete_: the release store must happen-before
@@ -176,6 +271,9 @@ void HostWorkerPool::WorkerLoop(size_t worker_idx) {
       TORCH_NEURONX_ERROR("HostWorkerPool: completion drain threw unknown exception",
                           " despite invariants — op may leak.");
     }
+
+    // Also progress after every job: a busy queue must not starve it.
+    RunProgress();
   }
   TORCH_NEURONX_DEBUG("HostWorkerPool worker exiting", "worker_idx=", worker_idx);
 }
@@ -183,6 +281,12 @@ void HostWorkerPool::WorkerLoop(size_t worker_idx) {
 OperationExecutionEngine::OperationExecutionEngine(CompilationCache* compilation_cache,
                                                    ModelHandleCache* model_handle_cache)
     : compilation_cache_(compilation_cache), model_handle_cache_(model_handle_cache) {
+  stall_timeout_ = ReadStallTimeoutFromEnv();
+  const auto stall_poll_interval = GetStallPollInterval(stall_timeout_);
+  next_stall_poll_ = stall_poll_interval > std::chrono::milliseconds::zero()
+                         ? std::chrono::steady_clock::now() + stall_poll_interval
+                         : std::chrono::steady_clock::time_point::max();
+
   // Check if concatenation is enabled via environment variable (cache the result)
   // TODO(apoorvgu):Use torch.use_deterministic_algorithms instead
   const char* concat_env = std::getenv("TORCH_NEURONX_ENABLE_CONCATENATION");
@@ -232,6 +336,9 @@ OperationExecutionEngine::OperationExecutionEngine(CompilationCache* compilation
     }
   }
 
+  // The worker and SchedulesDevice() share this list.
+  scheduled_devices_ = c10_neuron::get_visible_device_indices();
+
   // Start the runtime worker thread. The host worker pool is created lazily on
   // first kHost dispatch (EnsureHostWorkerPool), not here.
   try {
@@ -239,8 +346,19 @@ OperationExecutionEngine::OperationExecutionEngine(CompilationCache* compilation
     TORCH_CHECK(completion_efd_ >= 0, "Failed to create eventfd for runtime worker");
 
     runtime_thread_ = std::thread(&OperationExecutionEngine::RuntimeWorker, this);
+    // A disabled stall detector needs no worker replacement.
+    if (stall_timeout_ > std::chrono::milliseconds::zero()) {
+      runtime_standby_thread_ = std::thread(&OperationExecutionEngine::RuntimeStandby, this);
+    }
   } catch (...) {
     shutdown_requested_.store(true, std::memory_order_release);
+    if (runtime_thread_.joinable()) {
+      WriteEventfd();
+      runtime_thread_.join();
+    }
+    if (runtime_standby_thread_.joinable()) {
+      runtime_standby_thread_.join();
+    }
     if (host_worker_pool_) {
       host_worker_pool_->Shutdown();
       // Drain entries the pool's Shutdown pushed before reset (empty in practice
@@ -289,12 +407,25 @@ void OperationExecutionEngine::Shutdown() {
     concatenation_cv_.notify_all();
   }
   WriteEventfd();
+  runtime_worker_state_->cv.notify_one();
 
   if (concatenation_enabled_ && concatenation_thread_.joinable()) {
     concatenation_thread_.join();
   }
+  if (runtime_standby_thread_.joinable()) {
+    runtime_standby_thread_.join();
+  }
   if (runtime_thread_.joinable()) {
     runtime_thread_.join();
+  }
+
+  if (torch_neuronx::is_teardown_unsafe()) {
+    // A stall or a detached worker can leave host or NRT work blocked. Leak the pool so
+    // that exit does not wait for that work. A job that returns during static
+    // teardown can use destroyed objects. This risk is accepted at exit.
+    host_worker_pool_.release();
+    TORCH_NEURONX_DEBUG("OperationExecutionEngine shutdown kept runtime resources alive");
+    return;
   }
 
   // Tear down the host worker pool AFTER the runtime thread has joined so any
@@ -326,6 +457,7 @@ bool OperationExecutionEngine::CompileNextPending() {
     operation = compilation_queue_.front();
     compilation_queue_.pop_front();
   }
+  operation->compile_dequeue = std::chrono::steady_clock::now();
   ProcessPrepareTask(operation);
   return true;
 }
@@ -333,9 +465,18 @@ bool OperationExecutionEngine::CompileNextPending() {
 void OperationExecutionEngine::ProcessPrepareTask(OperationContext* operation) noexcept {
   auto* stream = operation->stream;
 
+  if (stream->IsFailed()) {
+    operation->MarkExecutionReady();
+    NotifyExecutionReady();
+    return;
+  }
+
   try {
     if (operation->RequiresCompilation()) {
-      if (!IsConcatenationEnabled()) {
+      // Concatenation merges the IR of each op, so only this path can skip the merges.
+      if (!IsConcatenationEnabled() &&
+          !c10_neuron::lazy::LazyTransformationManager::ApplyTransformationsWithoutMerge(
+              operation, *compilation_cache_)) {
         ProcessPreprocessingTask(operation);
       }
       ProcessCompilationTask(operation);
@@ -396,12 +537,20 @@ void OperationExecutionEngine::HandleCompilationComplete(OperationContext* opera
   auto* stream = operation->stream;
   const std::string& op_name = operation->GetOpName();
 
+  if (stream->IsFailed()) {
+    operation->MarkExecutionReady();
+    return;
+  }
+
   if (!operation->GetCompilableKernel().HasCachedNeff()) {
     RouteCompilationFailure(operation, operation->GetCompilableKernel().GetCompilationError());
     return;
   }
 
   operation->compile_end = std::chrono::steady_clock::now();
+  if (operation->IsConcatenatedOperation()) {
+    torch_neuronx::recordConcatenationEvent(operation, torch_neuronx::ConcatGroupEvent::Ready);
+  }
 
   // No execution stage; retire now to unblock IsStreamDrained.
   if (operation->EndsAtCompilation()) {
@@ -458,6 +607,11 @@ void OperationExecutionEngine::ProcessCompilationTask(OperationContext* operatio
     // Service active: async path with thread pool
     compilation_cache_->GetOrCompileNeffAsync(
         kernel, stream_id, [this, operation](bool success, const std::string& error) {
+          if (operation->stream->IsFailed()) {
+            operation->MarkExecutionReady();
+            NotifyExecutionReady();
+            return;
+          }
           if (success) {
             HandleCompilationComplete(operation);
           } else {
@@ -473,9 +627,77 @@ void OperationExecutionEngine::ProcessCompilationTask(OperationContext* operatio
   HandleCompilationComplete(operation);
 }
 
+void OperationExecutionEngine::RuntimeStandby() {
+  utils::MarkEnvironmentWorkerThread();
+  auto state = runtime_worker_state_;
+  std::unique_lock<std::mutex> lock(state->mutex);
+  while (!state->owner_exited) {
+    state->cv.wait_for(lock, std::chrono::milliseconds(100));
+    auto task = state->active_publish;
+    if (!task || task->worker_done.load(std::memory_order_acquire)) {
+      continue;
+    }
+    // A smaller stall timeout still caps worker replacement.
+    auto replacement_delay = healthy_publish_allowance_.load();
+    if (stall_timeout_ > std::chrono::milliseconds::zero()) {
+      replacement_delay = std::min(replacement_delay, stall_timeout_);
+    }
+    const bool stopping = shutdown_requested_.load(std::memory_order_acquire);
+    if (!stopping &&
+        std::chrono::steady_clock::now() - state->publish_started < replacement_delay) {
+      continue;
+    }
+
+    int completion_fd = -1;
+    std::thread successor;
+    if (!stopping) {
+      completion_fd = ::fcntl(completion_efd_, F_DUPFD_CLOEXEC, 0);
+      if (completion_fd < 0) {
+        TORCH_NEURONX_ERROR("The runtime wake-up duplicate failed. The worker will retry.",
+                            "error=", strerror(errno));
+        continue;
+      }
+      try {
+        StallObservation observation{{task->operation.get(), task->operation->stream,
+                                      StallPhase::kPreSequence, NRTA_XU_TYPE_NUM, -1, 0, task->id},
+                                     state->publish_started};
+        successor = std::thread([this, state, observation] {
+          utils::MarkEnvironmentWorkerThread();
+          // Wait until the old worker has relinquished the engine.
+          {
+            std::lock_guard<std::mutex> start_lock(state->mutex);
+            // Count the blocked call's time before replacement toward its timeout.
+            if (stall_timeout_ > std::chrono::milliseconds::zero()) {
+              stall_observations_.push_back(observation);
+            }
+          }
+          RuntimeWorker();
+        });
+      } catch (const std::exception& error) {
+        ::close(completion_fd);
+        TORCH_NEURONX_ERROR("The runtime worker replacement failed.", "error=", error.what());
+        continue;
+      }
+    }
+    task->completion_fd = completion_fd;
+    // The detached worker can still be inside NRT at exit, so exit must not close NRT.
+    torch_neuronx::mark_teardown_unsafe();
+    task->worker_retired = true;
+    state->active_publish.reset();
+    runtime_thread_.detach();
+    runtime_thread_ = std::move(successor);
+    if (stopping) {
+      state->owner_exited = true;
+    }
+  }
+}
+
 void OperationExecutionEngine::RuntimeWorker() {
-  TORCH_NEURONX_DEBUG("Runtime worker thread started");
-  auto devices = c10_neuron::get_visible_device_indices();
+  utils::MarkEnvironmentWorkerThread();
+  current_runtime_worker_ = this;
+  TORCH_NEURONX_DEBUG("Runtime worker thread started", "devices=", scheduled_devices_.size());
+  const auto& devices = scheduled_devices_;
+  const auto poll_interval = GetStallPollInterval(stall_timeout_);
 
   while (true) {
     // Check shutdown at top of loop
@@ -488,6 +710,16 @@ void OperationExecutionEngine::RuntimeWorker() {
       work_found = false;
 
       CheckCompletions();
+
+      // A finished publish task changes the queue state, so scan again before
+      // the sleep. Catch errors so that the worker stays alive.
+      try {
+        if (DrainSequencePublishTasks()) {
+          work_found = true;
+        }
+      } catch (const std::exception& e) {
+        TORCH_NEURONX_ERROR("The sequence publish drain failed.", "error=", e.what());
+      }
 
       // Drain kHost completions right after CheckCompletions() so they flow
       // through the same FIFO pass as device completions — a device op blocked
@@ -504,14 +736,42 @@ void OperationExecutionEngine::RuntimeWorker() {
         }
       }
 
+      const auto now = std::chrono::steady_clock::now();
+      if (poll_interval > std::chrono::milliseconds::zero() && now >= next_stall_poll_) {
+        next_stall_poll_ = now + poll_interval;
+        try {
+          const auto stalled = DetectStalledOwners(devices, now);
+          for (const auto& owner : stalled) {
+            HandleConfirmedStall(owner);
+          }
+        } catch (const std::exception& e) {
+          TORCH_NEURONX_ERROR("The stall detector poll failed.", "error=", e.what());
+        }
+      }
+
       for (auto device : devices) {
+        bool retired = false;
         ForEachStreamImpl(device, [&](StreamImpl* stream_impl) -> bool {
           OperationContext* operation = stream_impl->GetNextOperationToSchedule();
           if (operation != nullptr && DispatchAsyncExecutionTask(operation)) {
             work_found = true;
           }
+          // Publish after ScheduleOperation commits the inflight accounting.
+          if (inline_publish_task_) {
+            const bool still_owner = PublishInlineSequence();
+            if (!still_owner) {
+              // A successor replaced this worker while the call was blocked.
+              retired = true;
+              return true;  // Stop the stream walk.
+            }
+          }
           return false;
         });
+        if (retired) {
+          // A successor owns the engine now. Leave without a standby notice.
+          current_runtime_worker_ = nullptr;
+          return;
+        }
       }
 
       if (CompileNextPending()) {
@@ -527,14 +787,41 @@ void OperationExecutionEngine::RuntimeWorker() {
       RegisterCompletionEvents();
     }
 
-    // Block until NRT signals completion or new work arrives
+    // Use a timed poll(), not a blocking read(). A stalled device sends no
+    // completion, so the stall detector must also wake on a timeout.
     auto sleep_start = std::chrono::steady_clock::now();
-    uint64_t count;
-    while (::read(completion_efd_, &count, sizeof(count)) == -1) {
-      if (errno == EINTR) continue;
-      if (shutdown_requested_.load(std::memory_order_acquire)) break;
-      TORCH_NEURONX_ERROR("read from completion_efd_ failed: ", strerror(errno));
-      break;
+
+    int timeout_ms = -1;
+    if (poll_interval > std::chrono::milliseconds::zero()) {
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(next_stall_poll_ - sleep_start);
+      timeout_ms = remaining <= std::chrono::milliseconds::zero()
+                       ? 0
+                       : static_cast<int>(std::min<int64_t>(remaining.count(), INT_MAX));
+    }
+
+    pollfd completion_event{completion_efd_, POLLIN, 0};
+    int poll_status = ::poll(&completion_event, 1, timeout_ms);
+    if (poll_status == -1 && errno == EINTR) {
+      poll_status = 0;
+    }
+
+    if (poll_status > 0 && (completion_event.revents & POLLIN) != 0) {
+      // Read the eventfd to reset its counter. Otherwise poll() reports it
+      // readable forever.
+      uint64_t count;
+      while (::read(completion_efd_, &count, sizeof(count)) == -1) {
+        if (errno == EINTR) continue;
+        if (shutdown_requested_.load(std::memory_order_acquire)) break;
+        TORCH_NEURONX_ERROR("read from completion_efd_ failed: ", strerror(errno));
+        break;
+      }
+    } else if (poll_status == -1 && !shutdown_requested_.load(std::memory_order_acquire)) {
+      TORCH_NEURONX_ERROR("The runtime wait failed.", "error=", strerror(errno));
+    } else if (poll_status > 0 &&
+               (completion_event.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      TORCH_NEURONX_ERROR("The runtime wait returned an event error.",
+                          "events=", completion_event.revents);
     }
     if (auto* buffer = at::neuron::getActiveProfilerBuffer()) {
       at::neuron::RuntimeSleepEvent sleep_evt;
@@ -544,6 +831,12 @@ void OperationExecutionEngine::RuntimeWorker() {
     }
   }
   TORCH_NEURONX_DEBUG("Runtime worker thread terminated");
+  current_runtime_worker_ = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(runtime_worker_state_->mutex);
+    runtime_worker_state_->owner_exited = true;
+  }
+  runtime_worker_state_->cv.notify_one();
 }
 
 void OperationExecutionEngine::RegisterCompletionEvents() {
@@ -699,8 +992,14 @@ void OperationExecutionEngine::SubmitOperation(
 
   // A direct op with no execution stage resolves without entering the runtime queue.
   if (!operation_context->RequiresCompilation() && !operation_context->RequiresExecution()) {
-    operation_context->kernel_execution->CompleteWithoutExecution();
-    operation_context->promise.set_value(OperationContextResult::CreateSuccess());
+    auto* stream = operation_context->stream;
+    std::lock_guard<std::mutex> lock(stream->failure_mutex_);
+    if (stream->failed_.load(std::memory_order_relaxed)) {
+      CompleteRejectedOperation(operation_context.get(), stream->failure_);
+    } else if (operation_context->TryFinalize()) {
+      operation_context->kernel_execution->CompleteWithoutExecution();
+      operation_context->promise.set_value(OperationContextResult::CreateSuccess());
+    }
     return;
   }
 
@@ -740,6 +1039,7 @@ void OperationExecutionEngine::SubmitCompilationTask(OperationContext* operation
     return;
   }
 
+  operation->compile_enqueue = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(runtime_mutex_);
     compilation_queue_.push_back(operation);
@@ -750,11 +1050,24 @@ void OperationExecutionEngine::SubmitCompilationTask(OperationContext* operation
 void OperationExecutionEngine::EmitToRuntimeQueue(
     std::shared_ptr<OperationContext> operation_context) {
   StreamImpl* stream = operation_context->stream;
-  std::lock_guard<std::mutex> lock(stream->runtime_queue_mutex_);
-  bool was_empty = (stream->next_to_schedule_ == stream->runtime_queue_.end());
-  stream->runtime_queue_.push_back(std::move(operation_context));
-  if (was_empty) {
-    stream->next_to_schedule_ = std::prev(stream->runtime_queue_.end());
+  std::exception_ptr failure;
+  // After the unlock, the runtime worker can retire and free an operation of a
+  // failed stream. Keep a reference until the rejection completes.
+  std::shared_ptr<OperationContext> rejected;
+  {
+    std::scoped_lock lock(stream->failure_mutex_, stream->runtime_queue_mutex_);
+    bool was_empty = (stream->next_to_schedule_ == stream->runtime_queue_.end());
+    stream->runtime_queue_.push_back(std::move(operation_context));
+    if (was_empty) {
+      stream->next_to_schedule_ = std::prev(stream->runtime_queue_.end());
+    }
+    if (stream->failed_.load(std::memory_order_relaxed)) {
+      failure = stream->failure_;
+      rejected = stream->runtime_queue_.back();
+    }
+  }
+  if (rejected) {
+    CompleteRejectedOperation(rejected.get(), failure);
   }
 }
 
@@ -833,7 +1146,15 @@ std::vector<OperationContext*> OperationExecutionEngine::TestRuntimeQueueSnapsho
   return out;
 }
 
+bool OperationExecutionEngine::SchedulesDevice(c10::DeviceIndex device) const {
+  return std::find(scheduled_devices_.begin(), scheduled_devices_.end(), device) !=
+         scheduled_devices_.end();
+}
+
 bool OperationExecutionEngine::IsStreamDrained(const StreamImpl* stream) const {
+  if (stream->IsFailed()) {
+    return true;
+  }
   // drain_and_move holds dispatch_mutex_ across the pop + push, so the op is
   // visible in exactly one of these two scans.
   {
@@ -847,13 +1168,20 @@ bool OperationExecutionEngine::IsStreamDrained(const StreamImpl* stream) const {
 }
 
 void OperationExecutionEngine::ConcatenationWorker() {
+  utils::MarkEnvironmentWorkerThread();
   TORCH_NEURONX_DEBUG("Concatenation worker thread started");
 
   // op's shared_ptr lives in stream->runtime_queue_ for the duration of this
   // call; RuntimeWorker won't schedule it until MarkExecutionReady() below.
   auto submit_compile_or_ready = [this](OperationContext* op) {
+    if (op->stream->IsFailed()) {
+      op->MarkExecutionReady();
+      NotifyExecutionReady();
+      return;
+    }
     if (IsDeviceKernelType(op->GetKernelType())) {
       execution_queue_depth_.fetch_add(1);
+      op->MarkExecutionQueueDepthCounted();
     }
     if (op->RequiresCompilation()) {
       ProcessPrepareTask(op);
@@ -959,38 +1287,45 @@ void OperationExecutionEngine::ConcatenationWorker() {
                           "stream_id=", new_op->stream->stream_id, "op_name=", new_op->GetOpName(),
                           "pytorch_seq_nr=", new_op->pytorch_sequence_nr);
 
-      try {
-        ProcessPreprocessingTask(new_op);
-        if (depth_snapshot.ShouldBypassConcatenation(result_raws.size(), queue_low_threshold_)) {
-          // Skip concatenation when total queue depth is low — keep the
-          // device fed.
-          new_op->CompleteConcatenation();
-          result_raws.push_back(new_op);
-        } else {
-          auto concat_ops = concatenation_engine_->ProcessConcatenationTask(new_op);
-          result_raws.splice(result_raws.end(), concat_ops);
-        }
-      } catch (const std::exception& e) {
-        TORCH_NEURONX_ERROR("[CONCATENATION_WORKER] Exception during preprocessing",
-                            "error=", e.what());
-        error_path = true;
-        failed_what = e.what();
-
-        // Pull new_op out of dispatch_queue_ so RemoveActiveOperation can find
-        // it once HandleErrorWithCleanup runs.
-        {
-          std::lock_guard<std::mutex> dlock(dispatch_mutex_);
-          auto it = std::find_if(dispatch_queue_.begin(), dispatch_queue_.end(),
-                                 [new_op](const auto& sp) { return sp.get() == new_op; });
-          if (it != dispatch_queue_.end()) {
-            failed_owner = std::move(*it);
-            dispatch_queue_.erase(it);
-          }
-        }
-
-        // Drain anything the engine had buffered before new_op.
+      if (new_op->stream->IsFailed()) {
         auto flushed = concatenation_engine_->Flush(SIZE_MAX);
         result_raws.splice(result_raws.end(), flushed);
+        new_op->CompleteConcatenation();
+        result_raws.push_back(new_op);
+      } else {
+        try {
+          ProcessPreprocessingTask(new_op);
+          if (depth_snapshot.ShouldBypassConcatenation(result_raws.size(), queue_low_threshold_)) {
+            // Skip concatenation when total queue depth is low — keep the
+            // device fed.
+            new_op->CompleteConcatenation();
+            result_raws.push_back(new_op);
+          } else {
+            auto concat_ops = concatenation_engine_->ProcessConcatenationTask(new_op);
+            result_raws.splice(result_raws.end(), concat_ops);
+          }
+        } catch (const std::exception& e) {
+          TORCH_NEURONX_ERROR("[CONCATENATION_WORKER] Exception during preprocessing",
+                              "error=", e.what());
+          error_path = true;
+          failed_what = e.what();
+
+          // Pull new_op out of dispatch_queue_ so RemoveActiveOperation can find
+          // it once HandleErrorWithCleanup runs.
+          {
+            std::lock_guard<std::mutex> dlock(dispatch_mutex_);
+            auto it = std::find_if(dispatch_queue_.begin(), dispatch_queue_.end(),
+                                   [new_op](const auto& sp) { return sp.get() == new_op; });
+            if (it != dispatch_queue_.end()) {
+              failed_owner = std::move(*it);
+              dispatch_queue_.erase(it);
+            }
+          }
+
+          // Drain anything the engine had buffered before new_op.
+          auto flushed = concatenation_engine_->Flush(SIZE_MAX);
+          result_raws.splice(result_raws.end(), flushed);
+        }
       }
     }
 
@@ -1008,6 +1343,7 @@ void OperationExecutionEngine::ConcatenationWorker() {
       if (IsDeviceKernelType(op_ptr->GetKernelType())) {
         // Balances the DecrementExecutionQueueDepth in HandleErrorWithCleanup.
         execution_queue_depth_.fetch_add(1);
+        op_ptr->MarkExecutionQueueDepthCounted();
       }
       op_ptr->stream->HandleErrorWithCleanup(
           op_ptr, torch_neuronx::CompilationRuntimeException(failed_what));
@@ -1067,9 +1403,18 @@ bool OperationExecutionEngine::ScheduleAllocOperation(OperationContext* op, Stre
     op->neuron_stream_os_tid = getOsTid();
   }
 
+  const int device_id = op->kernel_execution->GetDeviceId();
+  // A failed NRT allocation takes much longer than a drain wait. The retry after the
+  // drain always calls NRT, so a wrong prediction costs only the drain.
+  if (!is_retry && alloc_kernel.PredictAllocFailure() && stream->TryDeferAlloc(alloc_kernel)) {
+    TORCH_NEURONX_DEBUG("TryDeferAlloc (predicted): requested_size=", alloc_kernel.GetSizeBytes());
+    metrics::RecordAllocDeferred(device_id, alloc_kernel.GetSizeBytes(), op->stream_id,
+                                 /*predicted=*/true);
+    return false;
+  }
+
   NRT_STATUS alloc_status = NRT_SUCCESS;
   op->kernel_execution->Schedule(&alloc_status, &op->nrt_async_state_.sequence_id, op->stream_id);
-  const int device_id = op->kernel_execution->GetDeviceId();
 
   if (alloc_status == NRT_RESOURCE) {
     const size_t alloc_size = alloc_kernel.GetSizeBytes();
@@ -1122,6 +1467,12 @@ bool OperationExecutionEngine::ScheduleOperation(OperationContext* op, StreamImp
     // retries next pass (woken by the NRT completion eventfd).
     if (stream->IsScheduleGatedByPriorOp(op, kernel_type, /*prior_ops_in_flight=*/false,
                                          /*refresh_completion=*/true)) {
+      return false;
+    }
+    // A confirmed stall holds the host worker, so this job can never start.
+    if (host_stall_failure_) {
+      stream->Fail(host_stall_failure_);
+      NotifyExecutionReady();
       return false;
     }
 
@@ -1205,13 +1556,70 @@ bool OperationExecutionEngine::ScheduleOperation(OperationContext* op, StreamImp
   EXECUTION_RUNTIME_CHECK(stream->device_index >= 0 && stream->device_index < kMaxDevices,
                           "device_index out of bounds: ", stream->device_index);
   size_t xu_idx = GetXUIndex(kernel_type);
+  // A confirmed stall holds this hardware queue, so this request can never run.
+  if (!stalled_queues_.empty()) {
+    const int queue = nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id);
+    for (const auto& stalled : stalled_queues_) {
+      if (stalled.device == stream->device_index && stalled.xu == xu_idx &&
+          stalled.queue == queue) {
+        stream->Fail(stalled.failure);
+        NotifyExecutionReady();
+        return false;
+      }
+    }
+  }
+  if (xu_idx == NRTA_XU_COMPUTE) {
+    bool blocked = false;
+    std::exception_ptr failure;
+    {
+      std::lock_guard<std::mutex> lock(sequence_publish_mutex_);
+      for (const auto& task : sequence_publish_tasks_) {
+        if (task->operation->stream->device_index == stream->device_index &&
+            !task->worker_done.load(std::memory_order_acquire)) {
+          blocked = true;
+          if (task->stall_failure) {
+            failure = task->stall_failure;
+            break;
+          }
+        }
+      }
+    }
+    if (blocked && !(op->RequiresCompilation() && op->GetCompilableKernel().HasCollectives())) {
+      // NRT holds the compute submission lock across the collective handshake.
+      // Keep this worker free to detect stalls while that lock may be held.
+      if (failure) {
+        stream->Fail(failure);
+        NotifyExecutionReady();
+      }
+      return false;
+    }
+  }
   auto& xu_inflight = xu_inflight_counts_[stream->device_index][xu_idx];
   if (static_cast<size_t>(xu_inflight) >= max_inflight_per_xu_) {
     return false;
   }
 
-  ScheduleResult result = stream->ScheduleDeviceOperation(op, kernel_type);
+  ScheduleResult result;
+  if (op->RequiresCompilation() && op->GetCompilableKernel().HasCollectives()) {
+    EXECUTION_RUNTIME_CHECK(model_handle_cache_ != nullptr,
+                            "A collective model requires a model cache.");
+    if (op->sequence_publish_pending_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (stream->IsScheduleGatedByPriorOp(op, kernel_type, false, true)) {
+      return false;
+    }
+    auto& kernel = op->GetCompilableKernel();
+    NRTHandler::ExecutionConfig config(op->kernel_execution->GetDeviceId(), 1);
+    auto model = NRTHandler::GetOrLoadModel(kernel, config, *model_handle_cache_);
+    StartSequencePublishTask(op, stream, std::move(model));
+    result = ScheduleResult::kScheduled;
+  } else {
+    result = stream->ScheduleDeviceOperation(op, kernel_type);
+  }
 
+  // For a publish task, DrainSequencePublishTasks() sets the sequence and
+  // advances the cursor.
   if (result == ScheduleResult::kScheduled) {
     xu_inflight_counts_[stream->device_index][xu_idx]++;
     pending_async_ops_count_.fetch_add(1);
@@ -1245,6 +1653,10 @@ bool OperationExecutionEngine::HandleFailedCompilation(OperationContext* operati
     return false;
   }
   auto& kernel = operation->GetCompilableKernel();
+  if (operation->IsConcatenatedOperation()) {
+    torch_neuronx::recordConcatenationEvent(operation,
+                                            torch_neuronx::ConcatGroupEvent::CompilationFailed);
+  }
   std::string error_msg =
       kernel.IsFailedCompilation()
           ? kernel.GetCompilationError()
@@ -1259,6 +1671,31 @@ bool OperationExecutionEngine::HandleFailedCompilation(OperationContext* operati
 bool OperationExecutionEngine::DispatchAsyncExecutionTask(OperationContext* operation) noexcept {
   auto* stream = operation->stream;
   const std::string operation_name = operation->GetOpName();
+  auto record_group_failure = [&] {
+    if (auto* merged = operation->GetConcatenatedOperation()) {
+      torch_neuronx::recordConcatenationEvent(merged,
+                                              torch_neuronx::ConcatGroupEvent::SubmissionFailed);
+    }
+  };
+
+  if (auto failure = stream->GetFailure()) {
+    CompleteRejectedOperation(operation, failure);
+    DecrementExecutionQueueDepth(operation);
+    const bool has_async_owner =
+        !operation->IsExecutionReady() ||
+        operation->sequence_publish_pending_.load(std::memory_order_acquire) ||
+        operation->nrt_async_state_.is_scheduled ||
+        // The merged operation keeps a raw pointer to each part until the device finishes.
+        (operation->HasConcatenatedOperation() &&
+         (!operation->GetConcatenatedOperation()->IsExecutionReady() ||
+          operation->GetConcatenatedOperation()->nrt_async_state_.is_scheduled));
+    if (has_async_owner) {
+      stream->AdvanceToNextOperation(operation);
+    } else {
+      stream->RemoveActiveOperation(operation);
+    }
+    return true;
+  }
 
   try {
     // Cascading ops own the merged op, which does not enter the runtime queue.
@@ -1300,6 +1737,7 @@ bool OperationExecutionEngine::DispatchAsyncExecutionTask(OperationContext* oper
     }
     return scheduled;
   } catch (const torch_neuronx::ExecutionRuntimeException& e) {
+    record_group_failure();
     if (operation->dispatch_slot >= 0 && operation->xu_type >= 0) {
       xu_slot_bitmask_[stream->device_index][operation->xu_type] &=
           ~(1u << operation->dispatch_slot);
@@ -1307,6 +1745,7 @@ bool OperationExecutionEngine::DispatchAsyncExecutionTask(OperationContext* oper
     stream->HandleErrorWithCleanup(operation, e);
     return true;
   } catch (...) {
+    record_group_failure();
     if (operation->dispatch_slot >= 0 && operation->xu_type >= 0) {
       xu_slot_bitmask_[stream->device_index][operation->xu_type] &=
           ~(1u << operation->dispatch_slot);
@@ -1316,17 +1755,94 @@ bool OperationExecutionEngine::DispatchAsyncExecutionTask(OperationContext* oper
   }
 }
 
+// Other streams on the device share the XU credits. Release the credit of
+// device work that finished, also on a failed stream.
+void OperationExecutionEngine::ReleaseXuCredit(StreamImpl* stream, OperationContext* device_op) {
+  size_t xu_idx = GetXUIndex(device_op->GetKernelType());
+  xu_inflight_counts_[stream->device_index][xu_idx]--;
+  if (device_op->dispatch_slot >= 0) {
+    xu_slot_bitmask_[stream->device_index][xu_idx] &= ~(1u << device_op->dispatch_slot);
+  }
+  pending_async_ops_count_.fetch_sub(1);
+}
+
+// Complete an operation of a failed stream after the device finished it.
+void OperationExecutionEngine::CompleteFinishedDeviceOperation(StreamImpl* stream,
+                                                               OperationContext* op) {
+  OperationContext* device_op = op;
+  if (op->HasConcatenatedOperation() && !op->IsConcatenatedOperation()) {
+    device_op = op->GetConcatenatedOperation();
+    if (device_op->TryFinalize()) {
+      device_op->promise.set_value(
+          device_op->HasNRTError()
+              ? OperationContextResult::CreateError(device_op->GetNRTError().what())
+              : OperationContextResult::CreateSuccess());
+    }
+  }
+  if (device_op->HasNRTError()) {
+    stream->HandleErrorWithCleanup(op, device_op->GetNRTError());
+  } else {
+    stream->CompleteOperation(op);
+  }
+}
+
 void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
                                                   const XUCompletionState& completed_seqs) {
-  // Queue is determined per-operation based on its XU type
-  std::vector<OperationContext*> ops_to_complete;
-
   auto IsSeqCompleted = [&](nrt::SequenceId seq_id, KernelTypeEnum kernel_type) {
     size_t xu_idx = GetXUIndex(kernel_type);
     int queue = nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id);
     nrt::SequenceId completed_seq = completed_seqs.Get(static_cast<nrta_xu_t>(xu_idx), queue);
     return NRTA_SEQ_GET_SEQ_NUM(seq_id) <= NRTA_SEQ_GET_SEQ_NUM(completed_seq);
   };
+
+  const auto stream_failure = stream->GetFailure();
+  if (stream_failure) {
+    std::vector<OperationContext*> pending_host_ops;
+    std::vector<OperationContext*> completed_ops;
+    // A merged operation holds one credit for all of its parts.
+    std::vector<OperationContext*> completed_device_ops;
+    {
+      std::lock_guard<std::mutex> qlock(stream->runtime_queue_mutex_);
+      for (auto& operation_context : stream->runtime_queue_) {
+        OperationContext* op_ptr = operation_context.get();
+        if (op_ptr->nrt_async_state_.is_pending_signal) {
+          pending_host_ops.push_back(op_ptr);
+          continue;
+        }
+        OperationContext* device_op =
+            op_ptr->HasConcatenatedOperation() && !op_ptr->IsConcatenatedOperation()
+                ? op_ptr->GetConcatenatedOperation()
+                : op_ptr;
+        if (device_op->nrt_async_state_.is_scheduled &&
+            IsSeqCompleted(device_op->nrt_async_state_.sequence_id, device_op->GetKernelType())) {
+          completed_ops.push_back(op_ptr);
+          if (std::find(completed_device_ops.begin(), completed_device_ops.end(), device_op) ==
+              completed_device_ops.end()) {
+            completed_device_ops.push_back(device_op);
+          }
+        }
+      }
+    }
+
+    for (auto* op : pending_host_ops) {
+      op->nrt_async_state_.is_pending_signal = false;
+      CompleteRejectedOperation(op, stream_failure);
+      stream->RemoveActiveOperation(op);
+      pending_async_ops_count_.fetch_sub(1);
+    }
+    // As DrainHostCompletions does for host work, complete the work that the
+    // device finished. Work that the device still runs stays in the queue.
+    for (auto* device_op : completed_device_ops) {
+      ReleaseXuCredit(stream, device_op);
+    }
+    for (auto* op : completed_ops) {
+      CompleteFinishedDeviceOperation(stream, op);
+    }
+    return;
+  }
+
+  // Queue is determined per-operation based on its XU type
+  std::vector<OperationContext*> ops_to_complete;
 
   // Walk runtime_queue_ in submission order with front-of-queue early exit.
   {
@@ -1397,7 +1913,26 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
       } catch (const torch_neuronx::ExecutionRuntimeException& e) {
         stream->HandleErrorWithCleanup(op, e);
       } catch (...) {
-        stream->HandleErrorWithExceptionPtr(op, std::current_exception());
+        auto error = std::current_exception();
+        // A kWait error means that the producer failed and the data never
+        // arrives. Fail the consumer stream, so the error surfaces at the next
+        // submit or Synchronize(). Callers such as FSDP never call
+        // work.wait(), so an error on this op alone can go unseen. Other
+        // kernel errors stay local to the operation.
+        if (kernel_type == KernelTypeEnum::kEvent &&
+            op->GetKernel<KernelTypeEnum::kEvent>().GetEventAction() ==
+                EventDirectKernelExecution::EventAction::kWait) {
+          // Retire the op before the break, or the next pass selects it
+          // again and decrements the pending count a second time.
+          op->nrt_async_state_.is_pending_signal = false;
+          stream->Fail(error);
+          CompleteRejectedOperation(op, stream->GetFailure());
+          stream->RemoveActiveOperation(op);
+          pending_async_ops_count_.fetch_sub(1);
+          break;
+        } else {
+          stream->HandleErrorWithExceptionPtr(op, error);
+        }
       }
       pending_async_ops_count_.fetch_sub(1);
     } else if (op->HasConcatenatedOperation() && !op->IsConcatenatedOperation()) {
@@ -1421,9 +1956,13 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
         concat_op->execute_end = std::chrono::steady_clock::now();
         // Check per-operation NRT status
         if (concat_op->HasNRTError()) {
+          torch_neuronx::recordConcatenationEvent(concat_op,
+                                                  torch_neuronx::ConcatGroupEvent::ExecutionFailed);
           concat_op->promise.set_value(
               OperationContextResult::CreateError(concat_op->GetNRTError().what()));
         } else {
+          torch_neuronx::recordConcatenationEvent(concat_op,
+                                                  torch_neuronx::ConcatGroupEvent::Completed);
           concat_op->promise.set_value(OperationContextResult::CreateSuccess());
         }
         pending_async_ops_count_.fetch_sub(1);
@@ -1482,6 +2021,10 @@ void OperationExecutionEngine::DecrementExecutionQueueDepth(OperationContext* op
   // Do not decrement for concatenated ops - they are not individually tracked in queue depth.
   // Only cascading (individual) operations are counted in execution_queue_depth_.
   if (operation->IsConcatenatedOperation()) {
+    return;
+  }
+
+  if (!operation->TryClearExecutionQueueDepthCounted()) {
     return;
   }
 

@@ -3529,7 +3529,7 @@ class TestAuditHardening:
             return value + 1
 
         monkeypatch.setattr(backend, "_create_autocompile_backend", create_backend)
-        monkeypatch.setattr(torch_neuronx, "synchronize", lambda: None)
+        monkeypatch.setattr(torch_neuronx, "_synchronize_streams", lambda: None)
         compiled = mac._compile_isolated_callable(function)
         attempt = getattr(compiled, mac._BACKEND_ATTEMPT_ATTR)
 
@@ -4381,13 +4381,16 @@ class TestRereviewRegressions:
             return dispatch_key
 
         monkeypatch.setattr(op, "_op_dk", record_dispatch)
+        monkeypatch.setattr(
+            loss, "_fused_cross_entropy_loss", lambda *_args: dispatch_keys.append("fused")
+        )
         monkeypatch.setattr(torch._C, "_get_dispatch_mode", lambda _key: object())
         logits = torch.randn(2, 4)
         targets = torch.tensor([0, 1])
 
         monkeypatch.setattr(mac, "_internal_module_compile_active", lambda: False)
         loss.cross_entropy_autograd_privateuse1(logits, targets)
-        assert dispatch_keys[-1] == torch._C.DispatchKey.PrivateUse1
+        assert dispatch_keys[-1] == "fused"
 
         monkeypatch.setattr(mac, "_internal_module_compile_active", lambda: True)
         loss.cross_entropy_autograd_privateuse1(logits, targets)

@@ -6,10 +6,10 @@ operand makes the SDPA decomposition reject the NKI flash kernel (see
 ``_can_use_nki_flash_attention``), so the call materializes the L x S scores.
 Passing is_causal=True instead expresses the same mask and keeps the kernel.
 
-The pass accepts a bool keep-mask and keeps every other mask, including an
-additive float mask. A float mask drops a position with a large negative
-sentinel, and reading a sentinel back depends on the float width, so the pass
-does not read one.
+The causal rewrite accepts a bool keep-mask and keeps every other mask,
+including an additive float mask. A float mask drops a position with a large
+negative sentinel, and reading a sentinel back depends on the float width, so
+the causal rewrite does not read one.
 
 The pass folds the mask's producers on the host and matches the folded value. It
 never matches on the producer ops: a sliding-window mask and a key-offset mask
@@ -21,19 +21,35 @@ mask and no SDPA node survives into the post-AOT graph.
 The pass keeps the mask when the query length and the key length differ. The
 nkilib backward kernel asserts that the two lengths match under a causal mask.
 
+A causal sliding-window mask (query i keeps key j if j <= i and i - j <= w) has no
+SDPA flag. If the nkilib kernels accept the operands and the window (see
+``sdpa_sliding_window.sliding_window_rejection``), the pass replaces the SDPA
+call with the custom op ``torch.ops.neuron.sliding_window_attention``, which
+gives the window to the kernels. Otherwise the pass keeps the mask. The window rewrite
+also accepts an additive float mask that holds only 0 and one masked value of
+-inf or at most ``finfo(dtype).min``. That comparison is exact for each float
+width. ``sdpa_sliding_window.window_of`` gives the window conventions, and the
+``sdpa_sliding_window`` module docstring gives the limits.
+
 The fold runs producers that the pass does not vet, which is safe for two
 reasons. The producers read no placeholder and no module attribute, so every
 value comes from a literal in the trace and nothing can read host or device
-state. The folded value must then equal tril over every cell. An op that the
-fold cannot run raises and the pass keeps the mask, so a new producer op costs
-coverage and never correctness.
+state. The folded value must then equal tril or a sliding-window band over
+every cell. An op that the fold cannot run raises and the pass keeps the mask,
+so a new producer op costs coverage and never correctness.
 
 Keep that comparison exact. A tolerance, a sampled subset, or an approximate
 match removes the second reason above, and the fold would then need a vetted set
 of producer ops to stay sound.
+
+The fold holds the mask on the host, which is L x L cells, and frees each
+intermediate after its last use. The checks after the fold compare blocks of rows
+(see ``is_band``), so they add only a bool keep plane and blocks of at most
+``_BLOCK_CELLS`` cells to that memory.
 """
 
 import inspect
+import itertools
 import logging
 import operator
 import types
@@ -59,6 +75,36 @@ _SDPA_POSITIONAL = tuple(
 
 # A folded mask and the cone that produced it, so the caller can erase the cone.
 _Folded = tuple[torch.Tensor, frozenset[torch.fx.Node]]
+
+# The mask checks compare blocks of rows of at most this many cells, so that their host
+# memory does not grow with L x L.
+_BLOCK_CELLS = 1 << 22
+
+
+def _row_blocks(plane: torch.Tensor):
+    """Yield ``(first_row, block)`` for the blocks of rows of a 2-D plane."""
+    rows = max(1, _BLOCK_CELLS // max(1, plane.shape[-1]))
+    for start in range(0, plane.shape[0], rows):
+        yield start, plane[start : start + rows]
+
+
+def is_band(keep: torch.Tensor, window: int) -> bool:
+    """Return True if ``keep[i, j]`` is ``j <= i and i - j <= window`` for every cell.
+
+    Args:
+        keep (torch.Tensor): A bool plane of shape ``(L, S)``.
+        window (int): The band width. ``window >= S - 1`` gives tril.
+
+    Returns:
+        bool: True if the plane equals the band over every cell.
+    """
+    with torch.device("cpu"):
+        cols = torch.arange(keep.shape[-1])
+        for start, block in _row_blocks(keep.cpu()):
+            rows = torch.arange(start, start + block.shape[0]).unsqueeze(-1)
+            if not torch.equal(block, (cols <= rows) & (cols >= rows - window)):
+                return False
+    return True
 
 
 def _example_value(node: torch.fx.Node):
@@ -159,8 +205,33 @@ def _storage_id(node: torch.fx.Node) -> int | None:
         return None
 
 
+# Higher-order ops whose first argument is a body graph that the pass can rewrite in
+# place. A torch.utils.checkpoint region is a tag_activation_checkpoint body.
+_BODY_OPS = (
+    torch.ops.higher_order.invoke_subgraph,
+    torch.ops.higher_order.tag_activation_checkpoint,
+)
+
+
+def _region_bodies(gm: torch.fx.GraphModule) -> list[torch.fx.GraphModule]:
+    """``gm`` and its invoke_subgraph and checkpoint bodies, nested ones included, each one time."""
+    modules = {id(gm): gm}
+    stack = [gm]
+    while stack:
+        module = stack.pop()
+        for target in _BODY_OPS:
+            for node in module.graph.find_nodes(op="call_function", target=target):
+                body = operator.attrgetter(node.args[0].target)(module)
+                if id(body) not in modules:
+                    modules[id(body)] = body
+                    stack.append(body)
+    return list(modules.values())
+
+
 class SdpaCausalMaskRewrite(NeuronFXPass):
     """Replace a provably causal attn_mask with is_causal=True.
+
+    Replace a provably causal sliding-window mask with ``neuron::sliding_window_attention``.
 
     Args:
         state (NeuronFXPassState, optional): Shared FX-pass state used for artifact dumping.
@@ -168,7 +239,7 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
     """
 
     def call(self, gm: torch.fx.GraphModule) -> PassResult:
-        """Replace provably causal SDPA masks with the causal flag.
+        """Replace provably causal SDPA masks with the causal flag or the window kernels.
 
         Args:
             gm (torch.fx.GraphModule): Graph module to transform in place.
@@ -177,8 +248,18 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
             PassResult: The graph module and whether any mask was replaced.
 
         Note:
-            Unexpected rewrite failures keep the original mask.
+            Unexpected rewrite failures keep the original mask. The nested_compile_region
+            and torch.utils.checkpoint bodies are also rewritten, in place. The rewrite is
+            the same for each call site of a body: it fires only if the body computes the
+            whole mask (see _cone). The backward recomputes a checkpoint body from the same
+            rewritten graph. Before AOT, the bodies belong to this Dynamo graph.
         """
+        modified = False
+        for module in _region_bodies(gm):
+            modified |= self._rewrite_graph(module)
+        return PassResult(gm, modified)
+
+    def _rewrite_graph(self, gm: torch.fx.GraphModule) -> bool:
         # The fold memo is scoped to one graph.
         self._folded: dict[torch.fx.Node, _Folded | None] = {}
         orphaned: set[torch.fx.Node] = set()
@@ -199,10 +280,10 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
             gm.graph.lint()
             gm.recompile()
 
-        return PassResult(gm, modified)
+        return modified
 
     def _rewrite(self, node: torch.fx.Node, orphaned: set[torch.fx.Node]) -> bool:
-        """Trade a causal mask for the flag on one SDPA node. Return True if it fired."""
+        """Trade a causal or sliding-window mask on one SDPA node. Return True if it fired."""
         args = _normalized_sdpa_kwargs(node)
         mask = args.get("attn_mask")
         if not isinstance(mask, torch.fx.Node):
@@ -218,8 +299,9 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
         value, cone = self._folded[mask]
 
         # The extents are this call's, so two calls sharing a mask can differ.
-        if not self._is_causal(mask.name, value, self._operand_extents(args)):
-            return False
+        extents = self._operand_extents(args)
+        if not self._is_causal(mask.name, value, extents):
+            return self._rewrite_window(node, args, value, extents, cone, orphaned)
 
         # Rebuild args and kwargs: a positional mask must go, a positional dropout_p
         # stays. Build both, then assign, so no raise can leave the node half-written.
@@ -232,61 +314,150 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
         logger.debug("%s: the mask is causal. The pass sets is_causal=True.", node.name)
         return True
 
+    def _rewrite_window(
+        self,
+        node: torch.fx.Node,
+        args: dict,
+        value: torch.Tensor,
+        extents: tuple[int, int, int, int] | None,
+        cone: frozenset[torch.fx.Node],
+        orphaned: set[torch.fx.Node],
+    ) -> bool:
+        """Replace an SDPA call under a sliding-window mask. Return True if it fired.
+
+        The replacement keeps the query, key, value and scale arguments. The
+        nkilib kernel gates must accept the traced operands. The backward gates
+        apply only if an operand requires grad.
+        """
+        # Import here: the module loads the NKI kernels and the decomposition table.
+        from torch_neuronx.neuron_dynamo_backend import sdpa_sliding_window as swa
+
+        keep = self._keep_plane(node.name, value, extents, additive=True)
+        if keep is None:
+            return False
+        window = swa.window_of(keep)
+        if window is None:
+            logger.debug("%s: the mask is not causal or a sliding window", node.name)
+            return False
+        operands = [_example_value(args.get(name)) for name in ("query", "key", "value")]
+        if not all(isinstance(operand, torch.Tensor) for operand in operands):
+            logger.debug("%s: an operand has no traced tensor", node.name)
+            return False
+        scale = args.get("scale")
+        # An inference graph needs only the gates of the forward kernel.
+        training = any(operand.requires_grad for operand in operands)
+        reason = swa.sliding_window_rejection(
+            *operands, scale, bool(args.get("enable_gqa", False)), window, training=training
+        )
+        if reason is not None:
+            logger.debug(
+                "%s: the window is %d, but %s. The pass keeps the mask.", node.name, window, reason
+            )
+            return False
+        node.target = swa.sliding_window_attention
+        node.args = (args["query"], args["key"], args["value"], window)
+        node.kwargs = {"scale": scale}
+        orphaned |= cone
+        logger.debug(
+            "%s: the mask is a sliding window of %d. The pass uses nkilib.", node.name, window
+        )
+        return True
+
     def _is_causal(
         self, name: str, value: torch.Tensor, extents: tuple[int, int, int, int] | None
     ) -> bool:
         """Return True if is_causal=True is equivalent to this mask value.
+
+        The gates are in ``_keep_plane``. The retained plane must then equal tril
+        over every cell.
+        """
+        keep = self._keep_plane(name, value, extents)
+        return keep is not None and is_band(keep, keep.shape[-1] - 1)
+
+    def _keep_plane(
+        self,
+        name: str,
+        value: torch.Tensor,
+        extents: tuple[int, int, int, int] | None,
+        additive: bool = False,
+    ) -> torch.Tensor | None:
+        """Return the bool (Lq, Skv) keep plane of a mask, or None.
+
+        If ``additive`` is True, also accept a float mask (see ``_additive_keep``).
 
         Every gate fails closed. SDPA broadcasts the mask, so a rank from 2 to 4
         is legal and a leading extent above the operands' widens the output. The
         code does not show these reasons:
 
         - A float mask drops a position with a sentinel. A read of that sentinel
-          depends on the float width.
+          depends on the float width, so only the window rewrite reads one.
         - tril of an (L, 1) mask is all-true. The extent gate is what rejects an
           all-true mask.
         - The nkilib backward kernel asserts that the query length and the key
           length match under a causal mask.
         - An empty mask holds no plane to compare.
 
-        The retained plane must then equal tril over every cell. Index the leading
+        The plane must be the same for every batch and head. Index the leading
         axes to reach the plane, because reshape copies a mask that an expand made
         wider.
         """
-        if value.dtype != torch.bool:
+        if value.dtype != torch.bool and not (additive and value.is_floating_point()):
             logger.debug("%s: the mask dtype is %s, not bool", name, value.dtype)
-            return False
+            return None
 
         if not 2 <= value.ndim <= 4:
             logger.debug("%s: mask rank %d is not broadcastable", name, value.ndim)
-            return False
+            return None
 
         if extents is None or tuple(value.shape[-2:]) != extents[-2:]:
             logger.debug("%s: mask extent %s is not (Lq, Skv)=%s", name, value.shape, extents)
-            return False
+            return None
 
         if extents[-2] != extents[-1]:
             logger.debug("%s: the extents %s are not square", name, extents)
-            return False
+            return None
 
         if not value.numel():
             logger.debug("%s: the mask %s is empty", name, value.shape)
-            return False
+            return None
 
         leading = zip(reversed(value.shape[:-2]), reversed(extents[:2]), strict=False)
         if any(mask_dim > operand_dim for mask_dim, operand_dim in leading):
             logger.debug("%s: the mask %s widens (B, H)", name, value.shape)
-            return False
+            return None
 
         keep = value[(0,) * (value.ndim - 2)]
-        if not torch.equal(value, keep.expand_as(value)):
+        # Compare plane by plane, because a compare of the whole mask can copy it. An expanded
+        # axis has a stride of 0 and holds one plane, so skip it.
+        axes = [
+            range(n) if s else range(1)
+            for n, s in zip(value.shape[:-2], value.stride()[:-2], strict=True)
+        ]
+        if not all(torch.equal(value[index], keep) for index in itertools.product(*axes)):
             logger.debug("%s: mask varies across batch or head", name)
-            return False
+            return None
 
-        q_len, k_len = keep.shape
-        with torch.device("cpu"):
-            causal = torch.ones(q_len, k_len, dtype=torch.bool).tril_()
-        return bool(torch.equal(keep, causal))
+        return keep if keep.dtype == torch.bool else self._additive_keep(name, keep)
+
+    @staticmethod
+    def _additive_keep(name: str, plane: torch.Tensor) -> torch.Tensor | None:
+        """Return the keep plane of an additive float mask, or None.
+
+        The plane must hold only 0 and one masked value. The masked value must be
+        -inf or at most ``finfo(dtype).min``, so that softmax gives it a weight of
+        exactly 0. A finite bias or a second negative value keeps the mask.
+        """
+        keep = plane == 0
+        masked = plane.min()
+        masked_cells = sum(
+            int(torch.count_nonzero(block == masked)) for _, block in _row_blocks(plane)
+        )
+        if not masked <= torch.finfo(plane.dtype).min or (
+            int(torch.count_nonzero(keep)) + masked_cells != plane.numel()
+        ):
+            logger.debug("%s: the float mask holds a value other than 0 and one masked value", name)
+            return None
+        return keep
 
     @staticmethod
     def _operand_extents(args: dict) -> tuple[int, int, int, int] | None:
@@ -323,6 +494,9 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
                 logger.debug("%s: an extent is symbolic. The fold needs static extents.", node.name)
                 return None
 
+        # Free each value after its last use. A mask producer can hold an L x L
+        # intermediate, for example an int64 row - col difference.
+        last_use = {producer: node for node in cone for producer in node.all_input_nodes}
         env: dict[torch.fx.Node, object] = {}
         try:
             # A producer without a device argument takes the ambient default device,
@@ -338,6 +512,10 @@ class SdpaCausalMaskRewrite(NeuronFXPass):
                         env[node] = node.target(*args, **kwargs)
                     else:
                         env[node] = getattr(args[0], node.target)(*args[1:], **kwargs)
+                    del args, kwargs
+                    for producer in node.all_input_nodes:
+                        if last_use[producer] is node and producer is not mask:
+                            del env[producer]
         except Exception:
             # The fold runs producers the pass has not vetted, so a raise is an
             # expected outcome rather than a defect. Keeping the mask is correct.

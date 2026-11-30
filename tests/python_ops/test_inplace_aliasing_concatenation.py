@@ -30,7 +30,7 @@ import torch
 
 import torch_neuronx
 import torch_neuronx.metrics as met
-from tests.utils.neuron_test_utils import get_executed_op_list, track_neuron_ops
+from tests.utils.neuron_test_utils import concat_metrics, get_executed_op_list, track_neuron_ops
 
 
 def is_aliasing_enabled():
@@ -53,13 +53,7 @@ DIM = 8192
 BATCH = 128
 
 
-@pytest.fixture(autouse=True)
-def setup_metrics():
-    """Enable metrics and clear state before each test."""
-    met.set_enabled(True)
-    met.clear_all()
-    torch_neuronx.clear_op_tracking()
-    yield
+pytestmark = pytest.mark.usefixtures("concat_metrics")
 
 
 def assert_no_hang(timeout_sec=120):

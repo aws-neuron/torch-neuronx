@@ -1,0 +1,53 @@
+name: Report PyTorch CRCR Result
+description: Prepare and report one aggregate result to the PyTorch CRCR HUD.
+
+inputs:
+  result-path:
+    description: Path to the aggregate CRCR result.
+    required: true
+  suite-result:
+    description: Result of the upstream test suite job.
+    required: true
+  aggregate-result:
+    description: Result of the aggregate job.
+    required: true
+  artifact-url:
+    description: Public URL for the complete test artifacts.
+    required: true
+  job-name:
+    description: Stable CRCR job name.
+    required: false
+    default: pytorch-upstream
+
+outputs:
+  conclusion:
+    description: Prepared callback conclusion.
+    value: ${{ steps.prepare.outputs.conclusion }}
+  test-results:
+    description: Aggregate test counts.
+    value: ${{ steps.prepare.outputs.test-results }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare the CRCR callback
+      id: prepare
+      shell: bash
+      run: >-
+        python3 "${{ github.workspace }}/tools/pytorch_crcr/prepare.py"
+        --result-path "${{ inputs.result-path }}"
+        --suite-result "${{ inputs.suite-result }}"
+        --aggregate-result "${{ inputs.aggregate-result }}"
+
+    - name: Report the completed result
+      uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+      with:
+        status: completed
+        conclusion: ${{ steps.prepare.outputs.conclusion }}
+        # This suite tests a fixed PyTorch release. Use the workflow run as the matrix key.
+        delivery-id: ${{ github.run_id }}
+        event-type: nightly
+        test-results: ${{ steps.prepare.outputs.test-results }}
+        failed-tests-detail: ${{ steps.prepare.outputs.failed-tests-detail }}
+        artifact-url: ${{ inputs.artifact-url }}
+        job-name: ${{ inputs.job-name }}

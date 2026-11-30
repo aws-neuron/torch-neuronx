@@ -148,9 +148,58 @@ def test_neuron_runtime_setup_with_env_vars(mock_lazy_init, mock_is_neuron_runti
     del os.environ["LOCAL_WORLD_SIZE"]
 
 
+def _topology_of_8_devices():
+    """Return a neuron-ls topology of 8 devices with 12 CPUs each, devices 0-3 on NUMA node 0."""
+    return {
+        device: {
+            "numa_node": device // 4,
+            "bdf": f"{device:02x}:00.0",
+            "cpu_affinity": f"{device * 12}-{device * 12 + 11}",
+            "neuroncore_ids": list(range(device * 8, device * 8 + 8)),
+        }
+        for device in range(8)
+    }
+
+
+@pytest.mark.parametrize(("local_rank", "device"), [(0, 4), (5, 5), (15, 7)])
+@patch("torch_neuronx.is_neuron_runtime_initialized", return_value=False)
+@patch("torch_neuronx._lazy_init")
+def test_runtime_setup_pins_to_the_device_of_the_visible_core(
+    mock_lazy_init, mock_is_neuron_runtime_initialized, monkeypatch, local_rank, device
+):
+    """A job on visible cores 16-31 (LNC 2) pins each rank to its own device, not to core 0."""
+    import torch_neuronx.numa as numa
+
+    monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "16")
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "16-31")
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    monkeypatch.setenv("NEURON_NUMA_PIN", "1")
+    monkeypatch.setattr(numa, "_discover_topology", _topology_of_8_devices)
+    monkeypatch.setattr(numa, "_run_neuron_ls", lambda: None)
+    monkeypatch.setattr(numa, "seed_topology", lambda output: None)
+    pinned = []
+    monkeypatch.setattr(numa, "_pin_all_threads", lambda cpus: pinned.append(cpus) or 1)
+    monkeypatch.setattr(numa._state, "numa_pinned", False)
+
+    with (
+        patch.object(torch_neuronx._C, "_nrt_barrier"),
+        patch.object(torch_neuronx._C, "_set_world_size"),
+        patch.object(torch_neuronx._C, "_set_rank"),
+        patch.object(torch_neuronx._C, "_set_local_world_size"),
+        patch.object(torch_neuronx._C, "_set_local_device_start_index"),
+        patch.object(torch_neuronx._C, "_vnc_count", return_value=1),
+    ):
+        _neuron_runtime_setup(rank=local_rank, size=16, store=MagicMock())
+
+    assert os.environ["NEURON_RT_VISIBLE_CORES"] == str(16 + local_rank)
+    assert pinned == [list(range(device * 12, device * 12 + 12))]
+
+
 @pytest.fixture(autouse=True)
 def reset_global_state():
     import torch_neuronx.distributed.backend as backend_module
+    from torch_neuronx import numa
 
     backend_module._WORLD_SIZE = None
 
@@ -170,6 +219,8 @@ def reset_global_state():
     yield
 
     backend_module._WORLD_SIZE = None
+    numa._seeded_neuron_ls_output = numa._UNSEEDED
+    numa._discover_topology.cache_clear()
     for var in env_vars_to_clean:
         if var in os.environ:
             del os.environ[var]

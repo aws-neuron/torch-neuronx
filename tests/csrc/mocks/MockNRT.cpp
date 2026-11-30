@@ -263,6 +263,22 @@ NRT_STATUS nrt_inspect_config_set_neff_cache_dir(nrt_inspect_config_t* config,
   return NRT_FAILURE;
 }
 
+NRT_STATUS nrt_inspect_config_set_live_export_enabled(nrt_inspect_config_t* config, bool enabled) {
+  if (g_mocks_initialized) {
+    return torch_neuronx::testing::MockNRT::GetInstance()
+        ->nrt_inspect_config_set_live_export_enabled(config, enabled);
+  }
+  return NRT_FAILURE;
+}
+
+NRT_STATUS nrt_inspect_config_set_staging_arena_mb(nrt_inspect_config_t* config, uint32_t size_mb) {
+  if (g_mocks_initialized) {
+    return torch_neuronx::testing::MockNRT::GetInstance()->nrt_inspect_config_set_staging_arena_mb(
+        config, size_mb);
+  }
+  return NRT_FAILURE;
+}
+
 NRT_STATUS nrt_inspect_begin_with_options(nrt_inspect_config_t* config) {
   if (g_mocks_initialized) {
     return torch_neuronx::testing::MockNRT::GetInstance()->nrt_inspect_begin_with_options(config);

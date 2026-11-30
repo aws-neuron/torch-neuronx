@@ -2,11 +2,13 @@
 Test event synchronization and timing functionality for multi-stream support.
 """
 
+import time
+
 import pytest
 import torch
 
 import torch_neuronx
-from tests.utils.neuron_test_utils import assert_raises
+from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, assert_raises, track_neuron_ops
 
 
 class TestEventSynchronization:
@@ -55,6 +57,29 @@ class TestEventSynchronization:
 
         # Should raise RuntimeError when timing is not enabled
         start_event.elapsed_time(end_event)
+
+    def test_generic_event_enable_timing_measures_time(self):
+        """torch.Event(device="neuron", enable_timing=True) creates a timing event (P555482990)."""
+        stream = torch.Stream(device="neuron")
+        start_event = torch.Event(device="neuron", enable_timing=True)
+        end_event = torch.Event(device="neuron", enable_timing=True)
+        x = torch.full((512, 512), 1e-3, device="neuron")
+        torch.neuron.synchronize()
+
+        with track_neuron_ops():
+            t0 = time.perf_counter()
+            start_event.record(stream)
+            with torch.neuron.stream(stream):
+                for _ in range(4):
+                    x = torch.mm(x, x)
+            end_event.record(stream)
+            end_event.synchronize()
+            wall_ms = 1e3 * (time.perf_counter() - t0)
+            assert_op_runs_on_neuron("aten::mm")
+
+        elapsed = start_event.elapsed_time(end_event)
+        assert isinstance(elapsed, float)
+        assert 0.0 < elapsed <= wall_ms + 1.0
 
     def test_event_elapsed_time_same_event(self):
         """Test elapsed time between same event (should be 0)."""

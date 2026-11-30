@@ -271,6 +271,35 @@ def torch_sin(x, out=None):
     return torch.sin(x)
 
 
+def _cosh_finite(x):
+    """cosh of finite float32 or float64 input, with the reduced exponential.
+
+    A plain helper, so the eager op and the compile reference use one formula. The
+    result is not defined for non-finite input; callers select ``torch.cosh`` there.
+    """
+    # cosh is even, so reduce |x|: that keeps k positive and leaves overflow as
+    # the only failure direction (2**k underflowing to 0 for very negative x
+    # would make the reciprocal term inf and the product nan).
+    quarter_e = _exp_reduced(x.abs(), exp_bias=-2)
+    return (quarter_e + 0.0625 / quarter_e) * 2.0
+
+
+def _sinh_finite(x):
+    """sinh of finite float32 or float64 input: a Taylor series below
+    ``_SINH_TAYLOR_LIMIT``, else the reduced exponential.
+
+    A plain helper, so the eager op and the compile reference use one formula. The
+    result is not defined for non-finite input; callers select ``torch.sinh`` there.
+    """
+    # sinh is odd, so take the magnitude from |x| and restore the sign, for the
+    # same reason as _cosh_finite. The series is already odd in x.
+    quarter_e = _exp_reduced(x.abs(), exp_bias=-2)
+    x2 = x * x
+    series = x * (1.0 + x2 * (1 / 6 + x2 * (1 / 120 + x2 * (1 / 5040 + x2 / 362880))))
+    large = torch.sign(x) * ((quarter_e - 0.0625 / quarter_e) * 2.0)
+    return torch.where(x.abs() < _SINH_TAYLOR_LIMIT, series, large)
+
+
 @register_aten(
     ["aten::cosh", "aten::cosh.out"],
     validate_static_inputs=_validate_float_promoting_out,
@@ -297,11 +326,7 @@ def torch_cosh(x, out=None):
         x = x.to(torch.get_default_dtype())
     if x.dtype not in (torch.float32, torch.float64):
         return torch.cosh(x)
-    # cosh is even, so reduce |x|: that keeps k positive and leaves overflow as
-    # the only failure direction (2**k underflowing to 0 for very negative x
-    # would make the reciprocal term inf and the product nan).
-    quarter_e = _exp_reduced(x.abs(), exp_bias=-2)
-    computed = (quarter_e + 0.0625 / quarter_e) * 2.0
+    computed = _cosh_finite(x)
     return torch.where(torch.isfinite(x), computed, torch.cosh(x))
 
 
@@ -331,13 +356,7 @@ def torch_sinh(x, out=None):
         x = x.to(torch.get_default_dtype())
     if x.dtype not in (torch.float32, torch.float64):
         return torch.sinh(x)
-    # sinh is odd, so take the magnitude from |x| and restore the sign, for the
-    # same reason as torch_cosh. The series is already odd in x.
-    quarter_e = _exp_reduced(x.abs(), exp_bias=-2)
-    x2 = x * x
-    series = x * (1.0 + x2 * (1 / 6 + x2 * (1 / 120 + x2 * (1 / 5040 + x2 / 362880))))
-    large = torch.sign(x) * ((quarter_e - 0.0625 / quarter_e) * 2.0)
-    computed = torch.where(x.abs() < _SINH_TAYLOR_LIMIT, series, large)
+    computed = _sinh_finite(x)
     return torch.where(torch.isfinite(x), computed, torch.sinh(x))
 
 

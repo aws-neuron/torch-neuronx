@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--seq_len", type=int, default=4096)
     parser.add_argument("--n_layers", type=int, default=4)
     parser.add_argument("--warmup_runs", type=int, default=1)
-    parser.add_argument("--benchmark_runs", type=int, default=3)
+    parser.add_argument("--benchmark_runs", type=int, default=5)
     parser.add_argument("--forward-only", action="store_true")
     parser.add_argument("--max_parallel", type=int, default=64, help="Max parallel tests")
     parser.add_argument("--start_core", type=int, default=0, help="Starting core ID")

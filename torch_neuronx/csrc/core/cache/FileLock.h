@@ -2,9 +2,20 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace at::neuron {
+
+// Thrown when a lock wait ends without the lock.
+//
+// The holder can still be alive and make progress, so this condition is temporary.
+// A caller must not record it as a permanent failure of the work under the lock.
+class LockTimeoutError : public std::runtime_error {
+ public:
+  explicit LockTimeoutError(const std::string& message) : std::runtime_error(message) {}
+};
 
 // RAII file lock for cross-process synchronization.
 //
@@ -12,14 +23,18 @@ namespace at::neuron {
 // coordinating compilation across multiple processes.
 class FileLock {
  public:
-  // Default lock timeout
-  static constexpr int kDefaultTimeoutSeconds = 1200;
+  // Default total time to wait for the lock.
+  //
+  // A waiter never breaks the lock, so this value must exceed the longest expected
+  // compile. A smaller value makes a waiter give up while the holder still works.
+  // The holder has no time limit of its own, so keep headroom here.
+  static constexpr int kDefaultTimeoutSeconds = 12000;
 
   // Constructs a FileLock for the given path.
   //
   // Args:
   //   lock_path: Path to the lock file (will be created if it doesn't exist)
-  //   timeout: Maximum time to wait for lock acquisition
+  //   timeout: Total time that one Acquire() call waits for the lock
   explicit FileLock(const std::filesystem::path& lock_path,
                     std::chrono::seconds timeout = std::chrono::seconds(kDefaultTimeoutSeconds));
 
@@ -34,15 +49,19 @@ class FileLock {
   FileLock(FileLock&& other) noexcept;
   FileLock& operator=(FileLock&& other) noexcept;
 
-  // Acquires the lock, blocking until acquired or timeout.
+  // Acquires the lock. Blocks until the lock is free or the timeout expires.
+  //
+  // Args:
+  //   ready: An optional predicate. Acquire calls it after each unsuccessful try. When it
+  //     returns true, Acquire stops the wait and returns true without the lock.
   //
   // Returns:
-  //   true if the lock was acquired successfully
-  //   false if the lock could not be acquired within the timeout
+  //   true if the lock was acquired, or if ready() returned true. IsHeld() tells which.
+  //   false if the lock was not free before the timeout
   //
   // Throws:
   //   std::runtime_error if there's an I/O error (not timeout)
-  bool Acquire();
+  bool Acquire(const std::function<bool()>& ready = {});
 
   // Releases the lock if held.
   void Release();
@@ -53,8 +72,9 @@ class FileLock {
   // Returns the lock file path.
   const std::filesystem::path& GetLockPath() const { return lock_path_; }
 
-  // Gets the lock timeout from environment variable.
+  // Gets the total lock timeout from the environment.
   // Uses TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT or defaults to kDefaultTimeoutSeconds.
+  // The value is the time until the wait gives up. It is not a retry interval.
   static std::chrono::seconds GetLockTimeoutFromEnv();
 
  private:
@@ -77,6 +97,17 @@ class FileLock {
   //   false if inodes differ or stat fails (lock is on orphaned inode)
   bool ValidateLockInode() const;
 
+  // Reports whether lock_path_ now names a file other than fd_.
+  //
+  // Another process can replace the lock file while this process waits for a busy inode.
+  // The wait must then move to the new file, because flock() locks an inode and not a
+  // pathname.
+  //
+  // A stat failure gives false. The path can be absent for a moment during a replacement.
+  // A new file at lock_path_ would let this process lock an inode that the holder of the
+  // old inode does not hold, which is the split-brain this class must prevent.
+  bool PathPointsToAnotherInode() const;
+
   std::filesystem::path lock_path_;
   std::chrono::seconds timeout_;
   int fd_{-1};
@@ -86,21 +117,23 @@ class FileLock {
 // RAII guard for automatic lock acquisition and release.
 class FileLockGuard {
  public:
-  // Default maximum number of retries for lock acquisition.
-  static constexpr int kDefaultMaxRetries = 10;
-
   // Constructs a guard and acquires the lock.
+  //
+  // The guard makes one acquisition. FileLock::Acquire() already waits for the whole
+  // timeout, and it recovers on its own when another process replaces the lock file.
+  // A second acquisition would only add another timeout to the wait.
   //
   // Args:
   //   lock_path: Path to the lock file
-  //   timeout: Maximum time to wait for lock acquisition
-  //   max_retries: Maximum number of acquisition retries
+  //   timeout: Total time to wait for the lock
+  //   ready: An optional predicate (refer to FileLock::Acquire). When it returns true, the
+  //     constructor returns without the lock. Then IsHeld() returns false.
   //
   // Throws:
-  //   std::runtime_error if lock cannot be acquired within timeout or max retries
+  //   LockTimeoutError if the lock is not free before the timeout
   explicit FileLockGuard(const std::filesystem::path& lock_path,
                          std::chrono::seconds timeout = FileLock::GetLockTimeoutFromEnv(),
-                         int max_retries = kDefaultMaxRetries);
+                         const std::function<bool()>& ready = {});
 
   // Destructor releases the lock.
   ~FileLockGuard() = default;

@@ -26,12 +26,14 @@ class CompilationServiceClient {
   // Synchronous compile: connects, sends HLO, blocks until NEFF returned, disconnects.
   // Thread-safe — each call uses its own connection.
   // On failure: returns empty vector, error message in out_error (if non-null).
+  // out_timing (if non-null) receives the service queue wait and the compiler time.
   std::vector<uint8_t> CompileSync(const std::vector<uint8_t>& hlo_bytes,
                                    const std::string& ir_type, const std::string& op_name,
                                    const std::string& cache_key,
                                    const std::string& optimization_level,
                                    const std::string& additional_args,
-                                   std::string* out_error = nullptr);
+                                   std::string* out_error = nullptr,
+                                   ServiceCompileTiming* out_timing = nullptr);
 
  private:
   std::string socket_path_;

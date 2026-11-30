@@ -232,6 +232,15 @@ NeuronResourceManager::~NeuronResourceManager() {
   // Engine workers no longer needed — producers are fenced off, queue is drained.
   if (operation_execution_engine_) {
     operation_execution_engine_->Shutdown();
+    // A stalled operation can still run. Keep its stream and its model alive. The
+    // operation does not hold its model, so nrt_unload() would run on a model in use.
+    if (torch_neuronx::is_teardown_unsafe()) {
+      TORCH_NEURONX_ERROR(
+          "An operation can still be running in the runtime. Skip the stream pool and model "
+          "cleanup.");
+      model_handle_cache_.release();
+      return;
+    }
   }
 
   CleanupStreamPools();

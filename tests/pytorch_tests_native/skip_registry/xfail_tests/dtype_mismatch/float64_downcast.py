@@ -14,10 +14,9 @@ DTYPE_MISMATCH_FLOAT64_DOWNCAST = [
     # test_comprehensive_addmm_neuron_float32 above fails with that same
     # "Object comparison failed" message and is filed here, so the grouping is
     # by root cause, not by message wording.
-    "test_decomp.py::TestDecompNEURON::test_comprehensive_nn_functional_nll_loss_neuron_float64",
     "test_decomp.py::TestDecompNEURON::test_quick__native_batch_norm_legit_neuron_float64",
-    "test_foreach.py::TestForeachNEURON::test_parity__foreach_sqrt_fastpath_outplace_neuron_float64",
-    "test_foreach.py::TestForeachNEURON::test_parity__foreach_sqrt_slowpath_outplace_neuron_float64",
+    "test_foreach.py::TestForeach*NEURON::test_parity__foreach_sqrt_fastpath_outplace_neuron_float64",
+    "test_foreach.py::TestForeach*NEURON::test_parity__foreach_sqrt_slowpath_outplace_neuron_float64",
     "test_ops.py::TestCommonNEURON::test_out__refs_allclose_neuron_float32",
     "test_ops.py::TestCommonNEURON::test_out_warning__refs_allclose_neuron",
     "test_ops.py::TestCommonNEURON::test_python_ref__refs_nn_functional_triplet_margin_loss_neuron_uint8",
@@ -38,8 +37,6 @@ DTYPE_MISMATCH_FLOAT64_DOWNCAST = [
     "test_ops_fwd_gradients.py::TestFwdGradientsNEURON::test_fn_fwgrad_bwgrad_exp2_neuron_float64",
     "test_ops_fwd_gradients.py::TestFwdGradientsNEURON::test_fn_fwgrad_bwgrad_ldexp_neuron_float64",
     "test_ops_fwd_gradients.py::TestFwdGradientsNEURON::test_fn_fwgrad_bwgrad_logit_neuron_float64",
-    "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_grad_ldexp_neuron_float64",
-    "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_gradgrad_exp2_neuron_float64",
     "test_ops_gradients.py::TestBwdGradientsNEURON::test_fn_gradgrad_ldexp_neuron_float64",
     "test_unary_ufuncs.py::TestUnaryUfuncsNEURON::test_reference_numerics_large__refs_frac_neuron_float64",
     "test_unary_ufuncs.py::TestUnaryUfuncsNEURON::test_reference_numerics_large_frac_neuron_float64",

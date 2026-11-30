@@ -22,10 +22,16 @@ class DynamicDimConstraints:
             scalar argument indices that provide their runtime values.
         tensor_dim_exprs (dict[int, dict[int, str]]): Tensor argument indices mapped
             to dynamic dimension indices and their SymPy expression strings.
+        symbol_lower_bounds (dict[str, int]): Symbol names mapped to their finite
+            lower bounds from the ``ShapeEnv``.
+        symbol_upper_bounds (dict[str, int]): Symbol names mapped to their finite
+            upper bounds from the ``ShapeEnv``.
     """
 
     symbol_to_arg_index: dict[str, int]
     tensor_dim_exprs: dict[int, dict[int, str]]
+    symbol_lower_bounds: dict[str, int]
+    symbol_upper_bounds: dict[str, int]
 
 
 def build_dynamic_dim_constraints(g: torch.fx.Graph) -> DynamicDimConstraints | None:
@@ -49,14 +55,23 @@ def build_dynamic_dim_constraints(g: torch.fx.Graph) -> DynamicDimConstraints | 
     """
     placeholders = [node for node in g.nodes if node.op == "placeholder"]
 
-    # Map sympy symbol name -> placeholder arg index for SymInt inputs
+    # Map sympy symbol name -> placeholder arg index and bounds for SymInt inputs
     symbol_to_arg_index: dict[str, int] = {}
+    symbol_lower_bounds: dict[str, int] = {}
+    symbol_upper_bounds: dict[str, int] = {}
     for idx, node in enumerate(placeholders):
         val = node.meta.get("val")
         if isinstance(val, torch.SymInt):
             expr: sympy.Expr = val.node.expr
             if expr.is_Symbol:
-                symbol_to_arg_index[str(expr)] = idx
+                name = str(expr)
+                symbol_to_arg_index[name] = idx
+                # An unbounded side is int_oo / -int_oo, which is not a sympy.Integer.
+                value_range = val.node.shape_env.bound_sympy(expr)
+                if isinstance(value_range.lower, sympy.Integer):
+                    symbol_lower_bounds[name] = int(value_range.lower)
+                if isinstance(value_range.upper, sympy.Integer):
+                    symbol_upper_bounds[name] = int(value_range.upper)
             else:
                 assert expr.is_Integer, (
                     f"SymInt input placeholder {node.name!r} has non-symbol, non-constant "
@@ -95,7 +110,9 @@ def build_dynamic_dim_constraints(g: torch.fx.Graph) -> DynamicDimConstraints | 
     if not tensor_dim_exprs:
         return None
 
-    return DynamicDimConstraints(symbol_to_arg_index, tensor_dim_exprs)
+    return DynamicDimConstraints(
+        symbol_to_arg_index, tensor_dim_exprs, symbol_lower_bounds, symbol_upper_bounds
+    )
 
 
 __all__ = ["DynamicDimConstraints", "build_dynamic_dim_constraints"]

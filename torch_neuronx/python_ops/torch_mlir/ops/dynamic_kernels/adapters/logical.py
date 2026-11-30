@@ -90,12 +90,12 @@ def _compile_fn(compile_key):
     width, in_dtype = (H // 2, torch.int16) if packed else (H, dtype)
     a = torch.empty(_TILE_M, width, dtype=in_dtype, device="meta")
     b = torch.empty(_TILE_M, width, dtype=in_dtype, device="meta")
-    ctrl = torch.empty(2, 1, dtype=torch.int32, device="meta")
+    ctrl = torch.empty(1, 3, dtype=torch.int32, device="meta")
     out = torch.empty(_TILE_M, width, dtype=in_dtype if packed else torch.bool, device="meta")
 
     wrapper = _logical_and_packed_nki if packed else _logical_and_float_nki
     kernel = TorchMlirKernel(torch_fn=wrapper, op_name=graph_name)
-    return _compile_or_load_neff(kernel, graph_name, (a, b, ctrl), out)
+    return _compile_or_load_neff(kernel, graph_name, (a, b, ctrl), out, barrier_free=True)
 
 
 def _prepare_io(input_a, input_b, *, dest=None, **_):

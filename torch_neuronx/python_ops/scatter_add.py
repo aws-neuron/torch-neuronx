@@ -2,6 +2,8 @@
 
 import torch
 
+from torch_neuronx.utils import get_logical_neuron_cores
+
 from .auto_registration import neuron_op
 from .base import ExecutionResult, Operation
 from .torch_mlir.op_impl import TorchMlirOpImpl
@@ -10,6 +12,9 @@ from .torch_mlir.ops.scatter_add import (
     ScatterAddMLIRImpl,
     ScatterAddOutMLIRImpl,
 )
+
+# The kernel compares row indices in fp32, which is exact up to 2**24.
+_MAX_KERNEL_ROWS = 2**24
 
 
 def _scatter_add_nki_traceable(
@@ -21,6 +26,9 @@ def _scatter_add_nki_traceable(
     index_1d = index[:, 0]
     from .nki_kernels.scatter_add import scatter_add_kernel
 
+    if input.dtype != torch.float32 and src.shape[0] > input.shape[0]:
+        # Accumulate in fp32 across tiles. A row that repeats is then rounded once.
+        return scatter_add_kernel(input.float(), dim, index_1d, src).to(input.dtype)
     return scatter_add_kernel(input, dim, index_1d, src)
 
 
@@ -34,7 +42,9 @@ def _can_handle_scatter_add(input, dim, index, src) -> bool:
         return False
     if input.dtype not in [torch.float32, torch.bfloat16, torch.float16]:
         return False
-    if index.ndim != 2:
+    if index.ndim != 2 or index.shape != src.shape or src.shape[1] != input.shape[1]:
+        return False
+    if input.shape[0] > _MAX_KERNEL_ROWS or input.shape[1] % int(get_logical_neuron_cores()):
         return False
     return index.stride(1) == 0
 
@@ -61,7 +71,9 @@ class ScatterAddNKIImpl(TorchMlirOpImpl):
 
         Returns:
             bool: ``True`` when inputs are two-dimensional, ``dim`` is zero, ``input``
-                is a supported Neuron floating dtype, and ``index.stride(1)`` is zero.
+                is a supported Neuron floating dtype with at most ``2**24`` rows and a width
+                that the logical cores divide, ``index`` has the shape of ``src``, ``src``
+                has the width of ``input``, and ``index.stride(1)`` is zero.
         """
         return _can_handle_scatter_add(input, dim, index, src)
 
@@ -78,12 +90,8 @@ class ScatterAddNKIImpl(TorchMlirOpImpl):
         try:
             from torch_neuronx.utils import convert_for_neuron
 
-            from .nki_kernels.scatter_add import scatter_add_kernel
-
             input, dim, index, src = args[0], args[1], args[2], args[3]
-            index = convert_for_neuron(index)
-            index_1d = index[:, 0]
-            result = scatter_add_kernel(input, dim, index_1d, src)
+            result = _scatter_add_nki_traceable(input, dim, convert_for_neuron(index), src)
             return ExecutionResult(success=True, output=result)
         except Exception as e:
             return ExecutionResult(success=False, error_msg=str(e))
@@ -111,7 +119,9 @@ class ScatterAddInplaceNKIImpl(TorchMlirOpImpl):
 
         Returns:
             bool: ``True`` when inputs are two-dimensional, ``dim`` is zero, ``input``
-                is a supported Neuron floating dtype, and ``index.stride(1)`` is zero.
+                is a supported Neuron floating dtype with at most ``2**24`` rows and a width
+                that the logical cores divide, ``index`` has the shape of ``src``, ``src``
+                has the width of ``input``, and ``index.stride(1)`` is zero.
         """
         return _can_handle_scatter_add(input, dim, index, src)
 
@@ -128,12 +138,8 @@ class ScatterAddInplaceNKIImpl(TorchMlirOpImpl):
         try:
             from torch_neuronx.utils import convert_for_neuron
 
-            from .nki_kernels.scatter_add import scatter_add_kernel
-
             input, dim, index, src = args[0], args[1], args[2], args[3]
-            index = convert_for_neuron(index)
-            index_1d = index[:, 0]
-            result = scatter_add_kernel(input, dim, index_1d, src)
+            result = _scatter_add_nki_traceable(input, dim, convert_for_neuron(index), src)
             input.copy_(result)
             return ExecutionResult(success=True, output=input)
         except Exception as e:

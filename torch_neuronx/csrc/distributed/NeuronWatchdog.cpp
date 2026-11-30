@@ -8,6 +8,7 @@
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
+#include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/allocator/ShelvesCleanup.h"
 
 namespace torch_neuronx {
@@ -192,18 +193,47 @@ void NeuronWatchdog::handleCompletion(c10::intrusive_ptr<NeuronWork>& work) {
     c10d::unregister_work(work);
   }
 
-  // Mark future complete
+  // Complete the future before the detach below resets it. NeuronP2PWork completes
+  // off-stream and leaves its future open for this thread, so its then() callbacks stay off
+  // the host worker. A Work that completed its future at submit ignores both calls.
+  if (work->exception()) {
+    work->markFutureWithError();
+  } else {
+    work->MarkFutureComplete(const_cast<at::neuron::NeuronStream&>(work->getStream()),
+                             /*async_op=*/true);
+  }
 
   // Move ownership of TensorShelf from work to watchdog.
   // After detach, work no longer holds reference to the shelf.
   auto shelf = work->detachStashedTensorShelf();
 
-  // Only shelve if valid and not empty
-  if (shelf && !shelf->empty()) {
-    std::lock_guard<std::mutex> lock(shelves_mutex_);
-    shelvesToUnstash_.push_back(std::move(shelf));
-    shelves_cv_.notify_all();
+  if (!shelf || shelf->empty()) {
+    return;
   }
+
+  // Release the tensors on this thread, so that their memory is free before the
+  // next collective. The device does not use them now. Do not hold a watchdog lock
+  // here: a tensor free can take the GIL. During stop() and allocator shutdown,
+  // keep the shelf for cleanupCompletedShelves().
+  if (!terminate_.load(std::memory_order_acquire) &&
+      !c10_neuron::NeuronCachingAllocator::IsShuttingDown()) {
+    try {
+      // The free of a lazy allocation also uses the current stream of the freeing
+      // thread. Use the stream of the work, not the default stream of this thread.
+      const auto& stream = work->getStream();
+      const auto prev_stream = at::neuron::getCurrentNeuronStream(stream.device_index());
+      at::neuron::setCurrentNeuronStream(stream);
+      shelf->unstash();
+      at::neuron::setCurrentNeuronStream(prev_stream);
+      return;
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Shelf release failed (seq=" << work->getSequenceNumber() << "): " << e.what();
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(shelves_mutex_);
+  shelvesToUnstash_.push_back(std::move(shelf));
+  shelves_cv_.notify_all();
 }
 
 void NeuronWatchdog::handleTimeout(c10::intrusive_ptr<NeuronWork>& work) {

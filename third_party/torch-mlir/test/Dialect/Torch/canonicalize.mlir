@@ -3270,11 +3270,139 @@ func.func @aten_tensor_scalar_lt() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // -----
 
+// CHECK-LABEL: @aten_tensor_scalar_lt_mixed
+func.func @aten_tensor_scalar_lt_mixed() -> (!torch.vtensor<[],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
+  // CHECK-DAG: %[[TRUE0D:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[MIXED:.+]] = torch.vtensor.literal(dense<[true, false, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK-DAG: %[[INT:.+]] = torch.vtensor.literal(dense<1> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
+  // CHECK: %[[UNFOLDED:.+]] = torch.aten.lt.Scalar %[[INT]]
+  // CHECK: return %[[TRUE0D]], %[[MIXED]], %[[UNFOLDED]]
+  %fp0d = torch.vtensor.literal(dense<-0.7> : tensor<f32>) : !torch.vtensor<[],f32>
+  %fpTensor = torch.vtensor.literal(dense<[-0.5, 0.0, 0.5, 2.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
+  %intTensor = torch.vtensor.literal(dense<1> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
+  %int0 = torch.constant.int 0
+  %fpScalar = torch.constant.float 1.5
+  %0 = torch.aten.lt.Scalar %fp0d, %int0 : !torch.vtensor<[],f32>, !torch.int -> !torch.vtensor<[],i1>
+  %1 = torch.aten.lt.Scalar %fpTensor, %int0 : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[4],i1>
+  %2 = torch.aten.lt.Scalar %intTensor, %fpScalar : !torch.vtensor<[4],si8>, !torch.float -> !torch.vtensor<[4],i1>
+  return %0, %1, %2 : !torch.vtensor<[],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_eq_rounded
+func.func @aten_tensor_scalar_eq_rounded() -> (!torch.vtensor<[],i1>, !torch.vtensor<[],i1>) {
+  // CHECK-DAG: %[[TRUE:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[FALSE:.+]] = torch.vtensor.literal(dense<false> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK: return %[[TRUE]], %[[FALSE]]
+  %fp0d = torch.vtensor.literal(dense<1.000000e-01> : tensor<f32>) : !torch.vtensor<[],f32>
+  %float = torch.constant.float 1.000000e-01
+  %0 = torch.aten.eq.Scalar %fp0d, %float : !torch.vtensor<[],f32>, !torch.float -> !torch.vtensor<[],i1>
+  %1 = torch.aten.ne.Scalar %fp0d, %float : !torch.vtensor<[],f32>, !torch.float -> !torch.vtensor<[],i1>
+  return %0, %1 : !torch.vtensor<[],i1>, !torch.vtensor<[],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_eq_rounded_narrow
+func.func @aten_tensor_scalar_eq_rounded_narrow() -> (!torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>) {
+  // CHECK-DAG: %[[TRUE:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[FALSE:.+]] = torch.vtensor.literal(dense<false> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK: return %[[TRUE]], %[[FALSE]], %[[TRUE]], %[[FALSE]]
+  %bf0d = torch.vtensor.literal(dense<1.000000e-01> : tensor<bf16>) : !torch.vtensor<[],bf16>
+  %hf0d = torch.vtensor.literal(dense<1.000000e-01> : tensor<f16>) : !torch.vtensor<[],f16>
+  %float = torch.constant.float 1.000000e-01
+  %0 = torch.aten.eq.Scalar %bf0d, %float : !torch.vtensor<[],bf16>, !torch.float -> !torch.vtensor<[],i1>
+  %1 = torch.aten.ne.Scalar %bf0d, %float : !torch.vtensor<[],bf16>, !torch.float -> !torch.vtensor<[],i1>
+  %2 = torch.aten.eq.Scalar %hf0d, %float : !torch.vtensor<[],f16>, !torch.float -> !torch.vtensor<[],i1>
+  %3 = torch.aten.ne.Scalar %hf0d, %float : !torch.vtensor<[],f16>, !torch.float -> !torch.vtensor<[],i1>
+  return %0, %1, %2, %3 : !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_eq_rounded_through_f32
+func.func @aten_tensor_scalar_eq_rounded_through_f32() -> (!torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>) {
+  // CHECK: %[[TRUE:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK: return %[[TRUE]], %[[TRUE]], %[[TRUE]]
+  %hf0d = torch.vtensor.literal(dense<1.000000e+00> : tensor<f16>) : !torch.vtensor<[],f16>
+  %bf0d = torch.vtensor.literal(dense<1.000000e+00> : tensor<bf16>) : !torch.vtensor<[],bf16>
+  %bfBig = torch.vtensor.literal(dense<1.073741824e+09> : tensor<bf16>) : !torch.vtensor<[],bf16>
+  %hfScalar = torch.constant.float 1.0004882812509095
+  %bfScalar = torch.constant.float 1.0039062500009095
+  %intScalar = torch.constant.int 1077936129
+  %0 = torch.aten.eq.Scalar %hf0d, %hfScalar : !torch.vtensor<[],f16>, !torch.float -> !torch.vtensor<[],i1>
+  %1 = torch.aten.eq.Scalar %bf0d, %bfScalar : !torch.vtensor<[],bf16>, !torch.float -> !torch.vtensor<[],i1>
+  %2 = torch.aten.eq.Scalar %bfBig, %intScalar : !torch.vtensor<[],bf16>, !torch.int -> !torch.vtensor<[],i1>
+  return %0, %1, %2 : !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_eq_complex
+func.func @aten_tensor_scalar_eq_complex() -> !torch.vtensor<[],i1> {
+  // CHECK: %[[UNFOLDED:.+]] = torch.aten.eq.Scalar
+  // CHECK: return %[[UNFOLDED]]
+  %c0d = torch.vtensor.literal(dense<(1.000000e+00,0.000000e+00)> : tensor<complex<f32>>) : !torch.vtensor<[],complex<f32>>
+  %int1 = torch.constant.int 1
+  %0 = torch.aten.eq.Scalar %c0d, %int1 : !torch.vtensor<[],complex<f32>>, !torch.int -> !torch.vtensor<[],i1>
+  return %0 : !torch.vtensor<[],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_bool_vs_int
+func.func @aten_tensor_scalar_bool_vs_int() -> (!torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[2],i1>) {
+  // CHECK-DAG: %[[TRUE:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[FALSE:.+]] = torch.vtensor.literal(dense<false> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[VEC:.+]] = torch.vtensor.literal(dense<[true, false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+  // CHECK: return %[[TRUE]], %[[TRUE]], %[[FALSE]], %[[TRUE]], %[[VEC]]
+  %b0d = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  %bVec = torch.vtensor.literal(dense<[true, false]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+  %int1 = torch.constant.int 1
+  %int0 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %intm1 = torch.constant.int -1
+  %0 = torch.aten.eq.Scalar %b0d, %int1 : !torch.vtensor<[],i1>, !torch.int -> !torch.vtensor<[],i1>
+  %1 = torch.aten.gt.Scalar %b0d, %int0 : !torch.vtensor<[],i1>, !torch.int -> !torch.vtensor<[],i1>
+  %2 = torch.aten.eq.Scalar %b0d, %int2 : !torch.vtensor<[],i1>, !torch.int -> !torch.vtensor<[],i1>
+  %3 = torch.aten.gt.Scalar %b0d, %intm1 : !torch.vtensor<[],i1>, !torch.int -> !torch.vtensor<[],i1>
+  %4 = torch.aten.eq.Scalar %bVec, %int1 : !torch.vtensor<[2],i1>, !torch.int -> !torch.vtensor<[2],i1>
+  return %0, %1, %2, %3, %4 : !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[2],i1>
+}
+
+// -----
+
+// CHECK-LABEL: @aten_tensor_scalar_int_wraps_scalar
+func.func @aten_tensor_scalar_int_wraps_scalar() -> (!torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[2],i1>) {
+  // CHECK-DAG: %[[TRUE:.+]] = torch.vtensor.literal(dense<true> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[FALSE:.+]] = torch.vtensor.literal(dense<false> : tensor<i1>) : !torch.vtensor<[],i1>
+  // CHECK-DAG: %[[VEC:.+]] = torch.vtensor.literal(dense<[false, true]> : tensor<2xi1>) : !torch.vtensor<[2],i1>
+  // CHECK: return %[[FALSE]], %[[TRUE]], %[[FALSE]], %[[FALSE]], %[[VEC]]
+  %si8 = torch.vtensor.literal(dense<50> : tensor<si8>) : !torch.vtensor<[],si8>
+  %ui8Max = torch.vtensor.literal(dense<255> : tensor<ui8>) : !torch.vtensor<[],ui8>
+  %ui8 = torch.vtensor.literal(dense<5> : tensor<ui8>) : !torch.vtensor<[],ui8>
+  %si32 = torch.vtensor.literal(dense<1> : tensor<si32>) : !torch.vtensor<[],si32>
+  %si8Vec = torch.vtensor.literal(dense<[50, 1]> : tensor<2xsi8>) : !torch.vtensor<[2],si8>
+  %int300 = torch.constant.int 300
+  %intm1 = torch.constant.int -1
+  %int259 = torch.constant.int 259
+  %int2p32 = torch.constant.int 4294967296
+  %0 = torch.aten.lt.Scalar %si8, %int300 : !torch.vtensor<[],si8>, !torch.int -> !torch.vtensor<[],i1>
+  %1 = torch.aten.eq.Scalar %ui8Max, %intm1 : !torch.vtensor<[],ui8>, !torch.int -> !torch.vtensor<[],i1>
+  %2 = torch.aten.lt.Scalar %ui8, %int259 : !torch.vtensor<[],ui8>, !torch.int -> !torch.vtensor<[],i1>
+  %3 = torch.aten.lt.Scalar %si32, %int2p32 : !torch.vtensor<[],si32>, !torch.int -> !torch.vtensor<[],i1>
+  %4 = torch.aten.lt.Scalar %si8Vec, %int300 : !torch.vtensor<[2],si8>, !torch.int -> !torch.vtensor<[2],i1>
+  return %0, %1, %2, %3, %4 : !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[],i1>, !torch.vtensor<[2],i1>
+}
+
+// -----
+
 // CHECK-LABEL: @aten_tensor_tensor_lt
 func.func @aten_tensor_tensor_lt() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<true> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[true, false, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK-DAG: %[[WRAPPED:.+]] = torch.vtensor.literal(dense<false> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK-DAG: %[[INRANGE:.+]] = torch.vtensor.literal(dense<[true, false, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[WRAPPED]], %[[INRANGE]], %[[INRANGE]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
@@ -3290,9 +3418,9 @@ func.func @aten_tensor_tensor_lt() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // CHECK-LABEL: @aten_tensor_tensor_le
 func.func @aten_tensor_tensor_le() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<true> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[true, true, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK-DAG: %[[WRAPPED:.+]] = torch.vtensor.literal(dense<[false, true, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK-DAG: %[[INRANGE:.+]] = torch.vtensor.literal(dense<[true, true, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[WRAPPED]], %[[INRANGE]], %[[INRANGE]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
@@ -3309,9 +3437,9 @@ func.func @aten_tensor_tensor_le() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // CHECK-LABEL: @aten_tensor_tensor_ge
 func.func @aten_tensor_tensor_ge() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<false> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[false, true, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK-DAG: %[[WRAPPED:.+]] = torch.vtensor.literal(dense<true> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK-DAG: %[[INRANGE:.+]] = torch.vtensor.literal(dense<[false, true, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[WRAPPED]], %[[INRANGE]], %[[INRANGE]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
@@ -3327,9 +3455,9 @@ func.func @aten_tensor_tensor_ge() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // CHECK-LABEL: @aten_tensor_tensor_gt
 func.func @aten_tensor_tensor_gt() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<false> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[false, false, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK-DAG: %[[WRAPPED:.+]] = torch.vtensor.literal(dense<[true, false, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK-DAG: %[[INRANGE:.+]] = torch.vtensor.literal(dense<[false, false, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[WRAPPED]], %[[INRANGE]], %[[INRANGE]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
@@ -3345,9 +3473,8 @@ func.func @aten_tensor_tensor_gt() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // CHECK-LABEL: @aten_tensor_tensor_eq
 func.func @aten_tensor_tensor_eq() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<false> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[false, true, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK: %[[CST:.+]] = torch.vtensor.literal(dense<[false, true, false, false]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[CST]], %[[CST]], %[[CST]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>
@@ -3363,9 +3490,8 @@ func.func @aten_tensor_tensor_eq() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4
 
 // CHECK-LABEL: @aten_tensor_tensor_ne
 func.func @aten_tensor_tensor_ne() -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
-  // CHECK: %[[UNSIGN:.+]] = torch.vtensor.literal(dense<true> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: %[[SIGNED:.+]] = torch.vtensor.literal(dense<[true, false, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
-  // CHECK: return %[[UNSIGN]], %[[SIGNED]], %[[SIGNED]]
+  // CHECK: %[[CST:.+]] = torch.vtensor.literal(dense<[true, false, true, true]> : tensor<4xi1>) : !torch.vtensor<[4],i1>
+  // CHECK: return %[[CST]], %[[CST]], %[[CST]]
   %intTensor = torch.vtensor.literal(dense<[127, -128, -127, -126]> : tensor<4xsi8>) : !torch.vtensor<[4],si8>
   %uintTensor = torch.vtensor.literal(dense<[127, 128, 129, 130]> : tensor<4xui8>) : !torch.vtensor<[4],ui8>
   %fpTensor = torch.vtensor.literal(dense<[127.0, 128.0, 129.0, 130.0]> : tensor<4xf32>) : !torch.vtensor<[4],f32>

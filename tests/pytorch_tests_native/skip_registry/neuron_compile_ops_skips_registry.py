@@ -20,13 +20,7 @@ SKIP_GROUPS: list[SkipGroup] = [
         ),
         tests=[
             "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_as_strided_scatter_neuron_int64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_special_polygamma_special_polygamma_n_0_neuron_float64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_polygamma_polygamma_n_4_neuron_float64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_polygamma_polygamma_n_3_neuron_float64",
             "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_index_copy_neuron_int64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_polygamma_polygamma_n_0_neuron_float64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_polygamma_polygamma_n_2_neuron_float64",
-            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_polygamma_polygamma_n_1_neuron_float64",
             "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_masked_softmin_neuron_float64",
         ],
     ),

@@ -1,7 +1,7 @@
 """Tests for dynamic-shape NKI kernel dispatch.
 
-With TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 and a supported shape, an op routes
-to its dynamic NKI kernel instead of the default lowering.
+With the dynamic NKI kernels on and a supported shape, an op routes to its
+dynamic NKI kernel instead of the default lowering.
 
 Each op is one ``OpSpec`` row (registry name, input+reference builder, invoke fn);
 generic tests fan out over ``_OP_SPECS`` via parametrize, so a new op is one table
@@ -10,11 +10,15 @@ fallback), and the result matches the CPU reference for each supported dtype.
 Plus sweeps: arbitrary-H (free-dim remainder tiling) and compile-once (one NEFF
 reused across M / the MoE-forward loop).
 
-Skipped unless the flag is EXPORTED before the process starts.
+Skipped unless TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST=0 is exported before the process starts.
 """
 
 import contextlib
 import os
+import shutil
+import subprocess
+import sys
+import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar
@@ -48,7 +52,29 @@ def _cast_tol(src_dtype, dst_dtype):
     return _TOL[dst_dtype]
 
 
-_FLAG_ON = os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS") == "1"
+# These tests cover every registered kernel, so they need the allow list off.
+_FLAG_ON = (
+    os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1") != "0"
+    and os.environ.get("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST") == "0"
+)
+_FLAG_OFF_REASON = "Needs TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST=0 and the dynamic NKI kernels on"
+
+# The row split and lane kernels are on the allow list, so their tests also run with it on.
+_DYN_ON = os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1") != "0"
+
+
+@pytest.fixture
+def shape_gate(monkeypatch):
+    """Set a shape threshold in an adapter module and in the C++ pre-check; restore both."""
+    saved = torch_neuronx._C._dynamic_nki_shape_gates()["thresholds"]
+
+    def set_gate(module, name, value):
+        monkeypatch.setattr(module, name, value)
+        torch_neuronx._C._set_dynamic_nki_shape_gate(name, value)
+
+    yield set_gate
+    for name, value in saved.items():
+        torch_neuronx._C._set_dynamic_nki_shape_gate(name, value)
 
 
 def _exact_src(rows, cols, dtype):
@@ -154,7 +180,7 @@ class OpSpec:
     dtypes: tuple = tuple(_DTYPES)
     arbitrary_h: bool = False  # in the free-dim remainder sweep
     compile_once: bool = False  # in the compile-once-per-shape sweep
-    non_128: bool = True  # in the non-128-count sweeps (False: op requires whole tiles)
+    non_128: bool = True  # in the non-128-count sweeps
     min_rows: int = 1  # smallest M the op accepts (in-place copy_ needs a whole tile)
     label: str | None = None  # test-id stem; defaults to name (set when name repeats)
     # (rtol, atol) override; None -> the per-dtype _TOL. Ops that are bit-exact by
@@ -240,7 +266,7 @@ def _compare_spec(name, fn, other=0.0, plant=False, **flags):
             x[..., ::3] = other
         return (x.to("neuron"),), fn(x.float(), other)
 
-    return OpSpec(name, build, lambda x: fn(x, other), tol=(0, 0), non_128=False, **flags)
+    return OpSpec(name, build, lambda x: fn(x, other), tol=(0, 0), min_rows=128, **flags)
 
 
 def _compare_tensor_spec(name, fn, **flags):
@@ -258,7 +284,6 @@ def _compare_tensor_spec(name, fn, **flags):
         build,
         lambda x, y: fn(x, y),
         tol=(0, 0),
-        non_128=False,
         min_rows=128,
         label=f"{name}_tensor",
         **flags,
@@ -359,7 +384,7 @@ def _copy_spec(**flags):
 
 
 def _mm_spec():
-    """mm is bf16-only; K=2048, N=4096 (both % 1024 == 0), M % 128 == 0."""
+    """mm is bf16-only; K=2048, N=4096 (both % 1024 == 0); any M > 0."""
 
     def build(dtype, *, rows=256, h=None):
         k, n = 2048, 4096
@@ -371,7 +396,7 @@ def _mm_spec():
 
 
 def _index_spec(**flags):
-    """x[idx] row-gather: source [T, H], 1-D index of n rows (n % 128 == 0, n <= T)."""
+    """x[idx] row-gather: source [T, H], 1-D index of n rows (any n, ceil(n / 128) * 128 <= T)."""
 
     def build(dtype, *, rows=512, h=2048):
         t = 2 * rows  # n < T exercises the index-padding path
@@ -380,6 +405,37 @@ def _index_spec(**flags):
         return (src.to("neuron"), idx.to("neuron")), src[idx]
 
     return OpSpec("index", build, lambda src, idx: src[idx], **flags)
+
+
+def _rope_gather_spec(index_dtype, **flags):
+    """x[idx] as the RoPE cache gather: n positions from a cache of 8 * n rows."""
+
+    def build(dtype, *, rows=512, h=2048):
+        src = torch.randn(8 * rows, h, dtype=dtype) / 8
+        idx = torch.randint(0, 8 * rows, (rows,)).to(index_dtype)
+        return (src.to("neuron"), idx.to("neuron")), src[idx.long()]
+
+    label = f"rope_gather_{'i64' if index_dtype == torch.int64 else 'i32'}"
+    return OpSpec("index", build, lambda src, idx: src[idx], label=label, tol=(0, 0), **flags)
+
+
+def _wide_gather_spec(**flags):
+    """gather(0, idx) with a broadcast index and n > T, as in the backward of the MoE combine."""
+
+    def build(dtype, *, rows=512, h=2048):
+        src = torch.randn(128, h, dtype=dtype) / 8
+        idx = torch.randint(0, 128, (rows,))
+        idx_n = idx.to("neuron").unsqueeze(1).expand(rows, h)
+        return (src.to("neuron"), idx_n), src[idx]
+
+    return OpSpec(
+        "gather",
+        build,
+        lambda src, idx: src.gather(0, idx),
+        label="gather_n_above_t",
+        tol=(0, 0),
+        **flags,
+    )
 
 
 def _gather_spec(**flags):
@@ -512,6 +568,9 @@ _OP_SPECS = [
     _mm_spec(),
     _index_spec(arbitrary_h=True),
     _gather_spec(arbitrary_h=True),
+    _rope_gather_spec(torch.int64, arbitrary_h=True),
+    _rope_gather_spec(torch.int32),
+    _wide_gather_spec(arbitrary_h=True),
     _scatter_add_spec(arbitrary_h=True),
     _index_put_spec(arbitrary_h=True),
 ]
@@ -521,16 +580,95 @@ _OP_DTYPE_CASES = [(s, dt) for s in _OP_SPECS for dt in s.dtypes]
 _OP_DTYPE_IDS = [f"{s.id}-{_DTYPE_ID[dt]}" for s, dt in _OP_DTYPE_CASES]
 _ARBITRARY_H_SPECS = [s for s in _OP_SPECS if s.arbitrary_h]
 _COMPILE_ONCE_SPECS = [s for s in _OP_SPECS if s.compile_once]
-# Non-128 sweeps skip the ops that require whole 128-row tiles; spec.min_rows drops
-# the sub-tile counts per op.
+# spec.min_rows drops the sub-tile counts per op in the non-128 sweeps.
 _NON_128_CASES = [(s, dt) for s, dt in _OP_DTYPE_CASES if s.non_128]
 _NON_128_IDS = [f"{s.id}-{_DTYPE_ID[dt]}" for s, dt in _NON_128_CASES]
 _NON_128_ONCE_SPECS = [s for s in _COMPILE_ONCE_SPECS if s.non_128]
+# Ops that use make_elementwise_entry: exact rows for M >= 128, one runtime-count tail.
+_EXACT_ROW_ELEMENTWISE_NAMES = {
+    "silu",
+    "exp",
+    "sin",
+    "cos",
+    "sigmoid",
+    "log",
+    "neg",
+    "ones_like",
+    "add",
+    "sub",
+    "mul",
+    "sigmoid_backward",
+}
+_EXACT_ROW_ELEMENTWISE_SPECS = [s for s in _OP_SPECS if s.name in _EXACT_ROW_ELEMENTWISE_NAMES]
+
+
+def _sweep_rand(rows, h=64):
+    return (torch.randn(rows, h, dtype=torch.bfloat16) / 8).to("neuron")
+
+
+def _sweep_mask(rows, h=64):
+    return (torch.rand(rows, h) > 0.5).to("neuron")
+
+
+def _sweep_half(rows):
+    """A strided ``.chunk(2, -1)`` view. The exact-row path makes it contiguous."""
+    return _sweep_rand(rows, 128).chunk(2, dim=-1)[0]
+
+
+# (registry name, fn(rows) -> result) for the no-recompile row sweep.
+_ROW_SWEEP_CASES = [
+    ("silu", lambda r: torch.nn.functional.silu(_sweep_rand(r))),
+    ("add", lambda r: torch.add(_sweep_rand(r), _sweep_rand(r))),
+    ("mul", lambda r: torch.mul(_sweep_rand(r), _sweep_rand(r))),
+    ("where", lambda r: torch.where(_sweep_mask(r), _sweep_rand(r), _sweep_rand(r))),
+    ("bitwise_or", lambda r: torch.bitwise_or(_sweep_mask(r), _sweep_mask(r))),
+    ("silu", lambda r: torch.nn.functional.silu(_sweep_half(r))),
+    ("mul", lambda r: torch.mul(_sweep_half(r), _sweep_half(r))),
+]
+_ROW_SWEEP_IDS = ["silu", "add", "mul", "where", "bitwise_or", "silu-strided", "mul-strided"]
+
+# Rows after the out= view. One full tile covers the largest overrun a tail store can make.
+_GUARD_ROWS = 128
+
+
+def _guarded_out(rows, width, dtype, fill):
+    """Return a ``[rows + _GUARD_ROWS, width]`` buffer filled with ``fill`` and its
+    ``[rows, width]`` front view. The view is contiguous, so the dynamic path writes it
+    in place, and the guard rows after it are directly after the output in memory."""
+    base = torch.full((rows + _GUARD_ROWS, width), fill, dtype=dtype, device="neuron")
+    return base, base[:rows]
+
+
+def _guarded_case(op, rows):
+    """(registry name, fn() -> result, cpu ref, base, view, fill, tol) for one guarded
+    out= case. Tail-tile rows past the row count hold zeros or stale SBUF data, so an
+    overrun almost certainly writes a value that differs from ``fill``."""
+    h = 1024
+    if op == "bitwise_or":
+        a = (torch.rand(rows, h) > 0.5).to("neuron")
+        b = (torch.rand(rows, h) > 0.5).to("neuron")
+        base, out = _guarded_out(rows, h, torch.bool, True)
+        return op, lambda: torch.bitwise_or(a, b, out=out), a.cpu() | b.cpu(), base, out, True, 0
+    if op == "cat":
+        a = (torch.randn(rows, h, dtype=torch.bfloat16) / 8).to("neuron")
+        b = (torch.randn(rows, h // 2, dtype=torch.bfloat16) / 8).to("neuron")
+        base, out = _guarded_out(rows, h + h // 2, torch.bfloat16, 7.0)
+        ref = torch.cat([a.cpu(), b.cpu()], dim=-1)
+        return op, lambda: torch.cat([a, b], dim=-1, out=out), ref, base, out, 7.0, 0
+    x = (torch.randn(rows, h, dtype=torch.bfloat16) / 8).to("neuron")
+    y = (torch.randn(rows, h, dtype=torch.bfloat16) / 8).to("neuron")
+    base, out = _guarded_out(rows, h, torch.bfloat16, 7.0)
+    if op == "where":
+        cond = (torch.rand(rows, h) > 0.5).to("neuron")
+        ref = torch.where(cond.cpu(), x.cpu(), y.cpu())
+        return op, lambda: torch.where(cond, x, y, out=out), ref, base, out, 7.0, 0
+    fn, tol = {"add": (torch.add, 1e-2), "sub": (torch.sub, 0)}[op]
+    return op, lambda: fn(x, y, out=out), fn(x.cpu(), y.cpu()), base, out, 7.0, tol
 
 
 @pytest.mark.skipif(
     not _FLAG_ON,
-    reason="dynamic NKI disabled — export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run",
+    reason=_FLAG_OFF_REASON,
 )
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
 class TestDynamicNkiKernels:
@@ -588,11 +726,12 @@ class TestDynamicNkiKernels:
             got = spec.run(*run_args).cpu()
         torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
 
-    # ── single-tile sweep: rows=128 -> num_m_tiles == 1 -> the runtime loop
-    # (nl.fori_loop) runs exactly once. Guards the count==1 boundary: body must
+    # ── single-tile sweep: rows=128 -> one tile of rows. The exact-row kernels run
+    # zero full-tile trips and one 128-row tail; tile-count kernels run the
+    # runtime loop (nl.fori_loop) exactly once. Guards the count==1 boundary: body must
     # execute once and cross-iteration state (m_tile_start / k_off) must be
-    # initialized correctly. rows=128 keeps mm (M % 128 == 0) and gather/scatter
-    # (n % 128 == 0) valid, so one case covers every dynamic kernel. ──
+    # initialized correctly. rows=128 is the one-tile boundary for every dynamic
+    # kernel, so one case covers them all. ──
     @pytest.mark.parametrize("spec,dtype", _OP_DTYPE_CASES, ids=_OP_DTYPE_IDS)
     def test_dynamic_nki_single_tile(self, spec, dtype):
         rtol, atol = _tol(spec, dtype)
@@ -601,11 +740,11 @@ class TestDynamicNkiKernels:
             got = spec.run(*run_args).cpu()
         torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
 
-    # ── non-128 count sweep: the dynamic dim (M / gather-scatter n) is padded up
-    # to the next 128-multiple inside prepare_io; the op still routes dynamically
-    # and stays correct after the padded rows are sliced off. 200->256, 129->256,
-    # 383->384 exercise the pad path (and 383 is just below a tile boundary). ──
-    @pytest.mark.parametrize("rows", [200, 129, 383])
+    # ── non-128 count sweep: exact-row kernels run without padding for M >= 128;
+    # gather/scatter and sub-128 compatibility paths still pad. 129 and 255 give a
+    # 1-row and a 127-row tail after one full tile; 256 gives one full tile and a
+    # full 128-row tail. ──
+    @pytest.mark.parametrize("rows", [200, 129, 383, 255, 256])
     @pytest.mark.parametrize("spec,dtype", _NON_128_CASES, ids=_NON_128_IDS)
     def test_dynamic_nki_non_128_count(self, spec, dtype, rows):
         rtol, atol = _tol(spec, dtype)
@@ -613,6 +752,214 @@ class TestDynamicNkiKernels:
         with _assert_dynamic_ran(spec.name):
             got = spec.run(*run_args).cpu()
         torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize("spec", _EXACT_ROW_ELEMENTWISE_SPECS, ids=lambda s: s.id)
+    def test_dynamic_nki_elementwise_prepare_io_does_not_pad(self, spec, monkeypatch):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import elementwise
+
+        def fail_padding(*_args, **_kwargs):
+            pytest.fail("exact-row elementwise prepare_io called the padding helper")
+
+        monkeypatch.setattr(elementwise, "_pad_or_contig", fail_padding)
+        run_args, _ = spec.build(torch.bfloat16, rows=129, h=64)
+        inputs, outputs, actual_m = _entry(spec.name).prepare_io(*run_args)
+        assert actual_m == 129
+        assert inputs[0].shape[0] == 129
+        assert outputs[0].shape[0] == 129
+        if spec.name == "ones_like":
+            assert inputs[0] is outputs[0]
+
+    def test_dynamic_nki_elementwise_prepare_io_pads_sub_tile(self):
+        spec = next(s for s in _OP_SPECS if s.name == "silu")
+        run_args, _ = spec.build(torch.bfloat16, rows=17, h=64)
+        inputs, outputs, actual_m = _entry("silu").prepare_io(*run_args)
+        assert actual_m == 17
+        assert inputs[0].shape[0] == 128
+        assert outputs[0].shape[0] == 128
+
+    def test_dynamic_nki_runtime_row_controls_do_not_recompile(self):
+        inputs = [
+            (torch.randn(rows, 64, dtype=torch.bfloat16) / 8).to("neuron")
+            for rows in (129, 200, 383)
+        ]
+        torch.nn.functional.silu(inputs[0]).cpu()
+        before = {entry["cache_key"] for entry in torch_neuronx._C._get_compilation_cache_entries()}
+        for x in inputs[1:]:
+            torch.nn.functional.silu(x).cpu()
+        after = {entry["cache_key"] for entry in torch_neuronx._C._get_compilation_cache_entries()}
+        assert after == before, f"runtime row controls compiled new NEFFs: {after - before}"
+
+    # ── unrolled stages: exp/log/neg/sigmoid/sub/mul (and ones_like) run several
+    # full tiles in each loop trip, split over stages by shift and mask of the
+    # full-tile count. 1024 -> 7 full tiles + a 128-row tail, 1025 -> 8 full tiles
+    # (the bulk stage only) + 1 row, 1153 -> 9 full tiles (bulk and scalar stages)
+    # + 1 row, 2047 -> 15 full tiles (every stage) + 127 rows. ──
+    @pytest.mark.parametrize("rows", [1024, 1025, 1153, 2047])
+    @pytest.mark.parametrize("spec", _EXACT_ROW_ELEMENTWISE_SPECS, ids=lambda s: s.id)
+    def test_dynamic_nki_elementwise_unrolled_stages(self, spec, rows):
+        rtol, atol = _tol(spec, torch.bfloat16)
+        run_args, ref = spec.build(torch.bfloat16, rows=rows, h=512)
+        with _assert_dynamic_ran(spec.name):
+            got = spec.run(*run_args).cpu()
+        torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize("name, fn", _ROW_SWEEP_CASES, ids=_ROW_SWEEP_IDS)
+    def test_dynamic_nki_row_sweep_does_not_recompile(self, name, fn):
+        """A new row count compiles no NEFF anywhere on the path. The check uses the
+        compilation cache, so it also sees a per-shape ``aten::contiguous`` on a
+        strided input."""
+        with _assert_dynamic_ran(name):
+            fn(129).cpu()
+        before = {entry["cache_key"] for entry in torch_neuronx._C._get_compilation_cache_entries()}
+        for rows in (200, 255, 383, 1025):
+            with _assert_dynamic_ran(name):
+                fn(rows).cpu()
+        after = {entry["cache_key"] for entry in torch_neuronx._C._get_compilation_cache_entries()}
+        assert after == before, f"{name}: a new row count compiled NEFFs: {after - before}"
+
+    # ── out= at a non-128 count: the exact-row path now hands the caller's buffer to
+    # the NEFF for any M >= 128, so the runtime-count tail writes it directly. ──
+    @pytest.mark.parametrize("rows", [129, 255])
+    def test_dynamic_nki_add_sub_out_non_128_count(self, rows):
+        x = (torch.randn(rows, 2048, dtype=torch.bfloat16) / 8).to("neuron")
+        y = (torch.randn(rows, 2048, dtype=torch.bfloat16) / 8).to("neuron")
+        # The NaN fill shows any row that the tail store misses.
+        for name, fn, tol in (("add", torch.add, 1e-2), ("sub", torch.sub, 0)):
+            buf = torch.full_like(x, float("nan"))
+            with _assert_dynamic_ran(name):
+                got = fn(x, y, out=buf)
+            assert got.data_ptr() == buf.data_ptr()
+            torch.testing.assert_close(buf.cpu(), fn(x.cpu(), y.cpu()), rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize("rows", [129, 255])
+    def test_dynamic_nki_where_out_non_128_count(self, rows):
+        cond = (torch.rand(rows, 2048) > 0.5).to("neuron")
+        a = (torch.randn(rows, 2048, dtype=torch.bfloat16) / 8).to("neuron")
+        b = (torch.randn(rows, 2048, dtype=torch.bfloat16) / 8).to("neuron")
+        buf = torch.full_like(a, float("nan"))
+        with _assert_dynamic_ran("where"):
+            torch.where(cond, a, b, out=buf)
+        torch.testing.assert_close(
+            buf.cpu(), torch.where(cond.cpu(), a.cpu(), b.cpu()), rtol=0, atol=0
+        )
+
+    @pytest.mark.parametrize("rows", [129, 255])
+    def test_dynamic_nki_bitwise_or_out_non_128_count(self, rows):
+        a = (torch.rand(rows, 2048) > 0.5).to("neuron")
+        b = (torch.rand(rows, 2048) > 0.5).to("neuron")
+        buf = torch.zeros_like(a)
+        with _assert_dynamic_ran("bitwise_or"):
+            torch.bitwise_or(a, b, out=buf)
+        torch.testing.assert_close(buf.cpu(), a.cpu() | b.cpu(), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("rows", [129, 255])
+    def test_dynamic_nki_cat_last_dim_out_non_128_count(self, rows):
+        a = (torch.randn(rows, 1024, dtype=torch.bfloat16) / 8).to("neuron")
+        b = (torch.randn(rows, 512, dtype=torch.bfloat16) / 8).to("neuron")
+        dest = torch.full((rows, 1536), float("nan"), dtype=torch.bfloat16, device="neuron")
+        with _assert_dynamic_ran("cat"):
+            got = torch.cat([a, b], dim=-1, out=dest)
+        assert got.data_ptr() == dest.data_ptr()
+        ref = torch.cat([a.cpu(), b.cpu()], dim=-1)
+        torch.testing.assert_close(dest.cpu(), ref, rtol=0, atol=0)
+
+    # ── stores stay inside the output: CI disables the DMA bound check, and an exact-row
+    # out= buffer has no padding after it, so a tail store that writes too many rows
+    # would silently overwrite the next allocation. The guard rows catch that. ──
+    @pytest.mark.parametrize("rows", [129, 255, 256, 383, 1025])
+    @pytest.mark.parametrize("op", ["add", "sub", "where", "bitwise_or", "cat"])
+    def test_dynamic_nki_out_store_stays_in_bounds(self, op, rows):
+        name, fn, ref, base, out, fill, tol = _guarded_case(op, rows)
+        with _assert_dynamic_ran(name):
+            got = fn()
+        # The NEFF must write the caller's storage, or the guard rows prove nothing.
+        assert got.data_ptr() == base.data_ptr(), f"{op}: out= was not written in place"
+        torch.testing.assert_close(out.cpu(), ref, rtol=tol, atol=tol)
+        guard = base[rows:].cpu()
+        bad = int((guard != fill).sum())
+        assert bad == 0, f"{op} at {rows} rows wrote {bad} elements past the end of out="
+
+    @pytest.mark.parametrize("rows", [1025, 1153])
+    def test_dynamic_nki_ones_like_unrolled_stages(self, rows):
+        # Eight full tiles use only the bulk stage; nine also use the scalar stage.
+        x = torch.empty(rows, 2048, dtype=torch.bfloat16, device="neuron")
+        with _assert_dynamic_ran("ones_like"):
+            got = torch.ones_like(x).cpu()
+        torch.testing.assert_close(got, torch.ones_like(got), rtol=0, atol=0)
+
+    def test_dynamic_nki_runtime_scalar_cache_is_lru_bounded(self, monkeypatch):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels import adapter_utils
+
+        cache = adapter_utils._RUNTIME_SCALAR_CACHE
+        original = cache.copy()
+        cache.clear()
+        monkeypatch.setattr(adapter_utils, "_RUNTIME_SCALAR_CACHE_MAX_SIZE", 2)
+        device = torch.device("cpu")
+        key1 = (1, "cpu", -1)
+        key2 = (2, "cpu", -1)
+
+        try:
+            one = adapter_utils._runtime_scalar_tensor(1, device)
+            adapter_utils._runtime_scalar_tensor(2, device)
+            assert adapter_utils._runtime_scalar_tensor(1, device) is one
+
+            adapter_utils._runtime_scalar_tensor(3, device)
+            assert list(cache) == [key1, (3, "cpu", -1)]
+            assert key2 not in cache
+        finally:
+            cache.clear()
+            cache.update(original)
+
+    def test_dynamic_nki_bespoke_prepare_io_does_not_pad(self, monkeypatch):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import (
+            bitwise,
+            concat,
+            matmul,
+            matmul_k,
+            reduction,
+            silu_bwd,
+            where,
+        )
+
+        def fail_padding(*_args, **_kwargs):
+            pytest.fail("exact-row prepare_io called the padding helper")
+
+        monkeypatch.setattr(concat, "_pad_or_contig", fail_padding)
+        monkeypatch.setattr(matmul, "_pad_rows_to", fail_padding)
+        monkeypatch.setattr(matmul_k, "_pad_rows_to", fail_padding)
+        monkeypatch.setattr(reduction, "_pad_or_contig", fail_padding)
+        monkeypatch.setattr(silu_bwd, "_pad_or_contig", fail_padding)
+        monkeypatch.setattr(where, "_pad_or_contig", fail_padding)
+        monkeypatch.setattr(bitwise, "_pad_or_contig", fail_padding)
+
+        a = torch.randn(129, 64, dtype=torch.bfloat16).to("neuron")
+        b = torch.randn(129, 32, dtype=torch.bfloat16).to("neuron")
+        cat_inputs, cat_outputs, _ = concat._prepare_cat_io([a, b], dim=-1)
+        assert cat_inputs[0].shape[0] == cat_outputs[0].shape[0] == 129
+
+        weight = torch.randn(64, 128, dtype=torch.bfloat16).to("neuron")
+        mm_inputs, mm_outputs, _ = matmul._prepare_mm_io(a, weight)
+        assert mm_inputs[0].shape[0] == mm_outputs[0].shape[0] == 129
+
+        lhs = torch.randn(128, 129, dtype=torch.bfloat16).to("neuron")
+        rhs = torch.randn(129, 128, dtype=torch.bfloat16).to("neuron")
+        mmk_inputs, _, _ = matmul_k._prepare_mm_k_io(lhs, rhs)
+        assert mmk_inputs[0].shape[0] == mmk_inputs[1].shape[0] == 129
+
+        grad = torch.randn(129, 64, dtype=torch.bfloat16).to("neuron")
+        sb_inputs, sb_outputs, _ = silu_bwd._prepare_silu_bwd_io(grad, a)
+        assert sb_inputs[0].shape[0] == sb_outputs[0].shape[0] == 129
+
+        sum_inputs, sum_outputs, _ = reduction._prepare_sum_io(a, dim=-1)
+        assert sum_inputs[0].shape[0] == sum_outputs[0].shape[0] == 129
+
+        condition = (torch.rand(129, 64) > 0.5).to("neuron")
+        where_inputs, where_outputs, _ = where._prepare_io(condition, a, grad)
+        assert where_inputs[0].shape[0] == where_outputs[0].shape[0] == 129
+
+        mask_b = (torch.rand(129, 64) > 0.5).to("neuron")
+        bit_inputs, bit_outputs, _ = bitwise._prepare_io(condition, mask_b)
+        assert bit_inputs[0].shape[0] == bit_outputs[0].shape[0] == 129
 
     # ── compile-once-per-shape sweep ──
     @pytest.mark.parametrize("spec", _COMPILE_ONCE_SPECS, ids=lambda s: s.id)
@@ -640,8 +987,8 @@ class TestDynamicNkiKernels:
         # ... but one (H, dtype) is one compile_key -> <=1 NEFF added.
         assert len(entry._compiled) - compiled_before <= 1, "recompiled across M values"
 
-    # ── non-128 counts don't recompile: the padded dim is not in the compile_key,
-    # so distinct non-128 counts (padding to distinct tiles) reuse one NEFF. This
+    # ── non-128 counts don't recompile: the row count is not in the compile_key,
+    # so distinct non-128 counts (distinct tile counts and tails) reuse one NEFF. This
     # is the recompile-avoidance guarantee for realistic (unfloored) routing. ──
     @pytest.mark.parametrize("spec", _NON_128_ONCE_SPECS, ids=lambda s: s.id)
     def test_dynamic_nki_non_128_no_recompile(self, spec):
@@ -662,7 +1009,7 @@ class TestDynamicNkiKernels:
         assert entry._exec_ms.issuperset(
             set(rows)
         ), f"expected exec at actual (unpadded) counts {set(rows)}, saw {entry._exec_ms}"
-        # padded dim not in compile_key -> one (H, dtype) is one NEFF, no recompile.
+        # Dynamic dim is not in compile_key -> one (H, dtype) is one NEFF.
         assert (
             len(entry._compiled) - compiled_before <= 1
         ), "recompiled across non-128 counts (padded dim leaked into compile_key?)"
@@ -694,7 +1041,7 @@ class TestDynamicNkiKernels:
         fn = self._CMP_FNS[name]
         entry = _entry(name)
         compiled_before = len(entry._compiled)
-        for m in (128, 129, 200, 255, 383, 1001):
+        for m in (128, 129, 200, 255, 256, 383, 512, 1001):
             x = (torch.randn(m, 2048, dtype=torch.bfloat16) / 8).to("neuron")
             with _assert_dynamic_ran(name):
                 got = fn(x, 0.0).cpu()
@@ -854,6 +1201,46 @@ class TestDynamicNkiKernels:
         torch.testing.assert_close(buf.cpu(), expected, rtol=0, atol=0)
         assert res.data_ptr() == buf.data_ptr(), "out= was not written in place"
 
+    def test_dynamic_nki_ctrl_tensor_layouts(self):
+        """The full tiles stop before the tail, except for an unroll of 4+ at a multiple of 512."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapter_utils import (
+            _ctrl_tensor,
+        )
+
+        cases = {128: [0, 0, 0], 300: [2, 2, 172], 512: [3, 4, 384], 2048: [15, 16, 1920]}
+        for m, want in cases.items():
+            assert _ctrl_tensor(m, torch.device("cpu")).flatten().tolist() == want, m
+
+    def test_dynamic_nki_barrier_free_flags_only_for_tested_kernels(self, monkeypatch):
+        """Only the kernels that are tested with the barrier-free flags compile with them."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapter_utils import (
+            _BARRIER_FREE_CC_FLAGS,
+        )
+
+        compile_graph = torch_neuronx._C.compile_graph
+        flags = []
+
+        def record(cache_key, hlo_bytes, has_collectives, **kwargs):
+            flags.append(kwargs.get("extra_args", ""))
+            return compile_graph(cache_key, hlo_bytes, has_collectives, **kwargs)
+
+        monkeypatch.setattr(torch_neuronx._C, "compile_graph", record)
+        x = (torch.randn(300, 512, dtype=torch.bfloat16) / 8).to("neuron")
+        mask = (torch.rand(300, 512) > 0.5).to("neuron")
+        cases = (
+            ("lt", lambda: torch.lt(x, 0.0), True),
+            ("div", lambda: torch.div(x, 3.0), True),
+            ("logical_and", lambda: torch.logical_and(mask, mask), True),
+            ("mul", lambda: x * x, False),
+        )
+        for name, fn, barrier_free in cases:
+            _entry(name)._compiled.clear()
+            flags.clear()
+            with _assert_dynamic_ran(name):
+                fn().cpu()
+            assert flags, f"{name} did not compile"
+            assert (_BARRIER_FREE_CC_FLAGS in flags[-1]) == barrier_free, name
+
     # ── add-specific declining / routing (not in the op table) ──
     # ── logical_and: two kernels behind one entry (bool packed / float mask) ──
     def test_dynamic_nki_logical_and_plan_shape(self):
@@ -973,6 +1360,28 @@ class TestDynamicNkiKernels:
         assert entry._exec_count == exec_before, "flag off but the dynamic kernel still ran"
         torch.testing.assert_close(dynamic, static, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("divisors", ["in_range", "with_pos_zero", "with_neg_zero", "special"])
+    def test_dynamic_nki_div_bf16_matches_torch(self, divisors):
+        """The fast bf16 path is exact for 2**-43 to 2**40 and +0.0. Other divisors take the
+        exact redo, so every normal divisor matches torch."""
+        low, high = (-126, 128) if divisors == "special" else (-40, 39)
+        k = torch.randint(low, high, (256, 512)).float()
+        sign = torch.where(torch.rand(256, 512) < 0.5, -1, 1)
+        y = (1 + torch.rand(256, 512)) * torch.exp2(k) * sign
+        if divisors == "with_pos_zero":
+            y[torch.rand(256, 512) < 0.01] = 0.0
+        elif divisors == "with_neg_zero":
+            y[torch.rand(256, 512) < 0.01] = -0.0
+        elif divisors == "special":
+            for i, v in enumerate((0.0, -0.0, float("inf"), float("-inf"), float("nan"))):
+                y[i::7] = v
+        x = torch.randn(256, 512) * 4
+        x[::5] = 0.0
+        xb, yb = x.to(torch.bfloat16), y.to(torch.bfloat16)
+        with _assert_dynamic_ran("div"):
+            got = torch.div(xb.to("neuron"), yb.to("neuron")).cpu()
+        torch.testing.assert_close(got, torch.div(xb, yb), rtol=0, atol=0, equal_nan=True)
+
     def test_dynamic_nki_div_by_zero_matches_torch(self):
         """The ALU produces inf / -inf / nan just as torch does, so a zero divisor needs no gate."""
         x = torch.tensor([[1.0, -2.0, 0.0, 3.0]] * 256, dtype=torch.float32)
@@ -1002,6 +1411,21 @@ class TestDynamicNkiKernels:
         assert res.data_ptr() == buf.data_ptr(), "out= was not written in place"
         ref = (x.cpu().float() * (1.0 / 3.5)).to(torch.bfloat16)
         torch.testing.assert_close(buf.cpu(), ref, rtol=0, atol=0)
+
+    def test_dynamic_nki_div_out_aliasing_an_operand_declines(self):
+        """The tail can divide a row two times, so an out= that shares memory with an operand
+        takes the static lowering."""
+        entry = _entry("div")
+        for m in (256, 300, 2048):
+            x = torch.randn(m, 512, dtype=torch.bfloat16) / 8
+            y = (torch.randn(m, 512, dtype=torch.bfloat16) / 8).abs() + 0.05
+            xn, yn = x.to("neuron"), y.to("neuron")
+            assert not entry.can_handle(xn, yn, out=xn)
+            assert not entry.can_handle(xn, yn, out=yn)
+            with _assert_dynamic_skipped("div"):
+                torch.div(xn, yn, out=xn)
+            ref = (x.float() * y.float().reciprocal()).to(torch.bfloat16)
+            torch.testing.assert_close(xn.cpu(), ref, rtol=0, atol=0, msg=f"M={m}")
 
     def test_dynamic_nki_div_scalar_tensor_dividend_declines(self):
         """A 0-d scalar dividend has no last dim; can_handle must decline it (not raise)
@@ -1083,6 +1507,18 @@ class TestDynamicNkiKernels:
         with _assert_dynamic_skipped("sum"):
             x.sum()
 
+    def test_dynamic_nki_sum_resizes_empty_out(self):
+        # logsumexp calls sum.IntList_out with an empty out= tensor.
+        x = torch.randn(2, 256, 2048) / 8
+        with _assert_dynamic_ran("sum"):
+            got = torch.logsumexp(x.to("neuron"), dim=-1).cpu()
+        torch.testing.assert_close(got, torch.logsumexp(x, dim=-1), rtol=1e-4, atol=1e-4)
+        out = torch.empty(0, device="neuron")
+        with _assert_dynamic_ran("sum"):
+            torch.sum(x.to("neuron"), dim=-1, out=out)
+        assert out.shape == (2, 256)
+        torch.testing.assert_close(out.cpu(), x.sum(dim=-1), rtol=1e-4, atol=1e-4)
+
     # ── cat-specific, two shapes. FREE DIM: 2-input last-dim concat (backward of
     # .chunk(2, -1)) on one NEFF; N-D flattens leading dims; unequal widths OK; >2
     # tensors and dtype-or-lead mismatch decline. ROW DIM: K-input dim-0 concat
@@ -1109,7 +1545,7 @@ class TestDynamicNkiKernels:
 
     @pytest.mark.parametrize("rows", [256, 129, 383])
     def test_dynamic_nki_cat_non_128_count(self, rows):
-        # M padded to a 128-multiple inside prepare_io, sliced back after.
+        # M >= 128 goes to the kernel unpadded; the runtime-count tail covers the ragged rows.
         a = torch.randn(rows, 1024, dtype=torch.bfloat16) / 8
         b = torch.randn(rows, 1024, dtype=torch.bfloat16) / 8
         ref = torch.cat([a, b], dim=-1)
@@ -1439,8 +1875,7 @@ class TestDynamicNkiKernels:
         ), "_to_copy recompiled between [512,256] and [4096,256]"
 
     def test_dynamic_nki_to_copy_1d_no_recompile(self):
-        """1-D [seq] flattens to [numel, 1] — H = 1 baked, length dynamic -> one NEFF
-        across a seq change."""
+        """Change the 1-D seq length. Check that _to_copy keeps one NEFF."""
         entry = _entry("_to_copy")
         compiled_before = len(entry._compiled)
         exec_before = entry._exec_count
@@ -1456,6 +1891,47 @@ class TestDynamicNkiKernels:
         assert (
             len(entry._compiled) - compiled_before <= 1
         ), "_to_copy recompiled across the 1-D length change"
+
+    @pytest.mark.parametrize("n", [4097, 262145, 1000003])
+    @pytest.mark.parametrize("src_dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("dst_dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    def test_dynamic_nki_copy_rank1_wide(self, n, src_dtype, dst_dtype):
+        """Copy a ragged [n] into a slice of a larger buffer. Check the slice and its borders."""
+        src = torch.randn(n, dtype=src_dtype) / 8
+        src_n = src.to("neuron")
+        pad = 1000
+        buf = torch.full((n + 2 * pad,), 7, dtype=dst_dtype).to("neuron")
+        with _assert_dynamic_ran("copy_", min_execs=2):
+            buf.narrow(0, pad, n).copy_(src_n)
+        got = buf.cpu()
+        rtol, atol = _cast_tol(src_dtype, dst_dtype)
+        torch.testing.assert_close(got[pad:-pad], src.to(dst_dtype), rtol=rtol, atol=atol)
+        assert torch.all(got[:pad] == 7) and torch.all(got[-pad:] == 7), "wrote outside the slice"
+
+    def test_dynamic_nki_copy_rank1_wide_no_recompile(self):
+        """Copy two lengths that use the same width. Check that they share one NEFF."""
+        entry = _entry("copy_")
+        src = (torch.randn(1000003, dtype=torch.bfloat16) / 8).to("neuron")
+        dst = torch.empty_like(src)
+        dst[:262145].copy_(src[:262145])
+        wide_key = ("contig", 2048, torch.bfloat16, torch.bfloat16)
+        assert wide_key in entry._compiled, "The rank-1 copy did not use the wide layout."
+        compiled = len(entry._compiled)
+        with _assert_dynamic_ran("copy_", min_execs=2):
+            dst.copy_(src)
+        assert len(entry._compiled) == compiled, "copy_ recompiled across a rank-1 length change"
+        torch.testing.assert_close(dst.cpu(), src.cpu(), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("n", [4097, 1000003])
+    def test_dynamic_nki_to_copy_rank1_wide(self, n):
+        """Cast a ragged [n] with x.to(dtype). Compare the result with the CPU result."""
+        x = torch.randn(n, dtype=torch.float32) / 8
+        x_n = x.to("neuron")
+        with _assert_dynamic_ran("_to_copy"):
+            got = x_n.to(torch.bfloat16).cpu()
+        assert got.shape == (n,)
+        rtol, atol = _cast_tol(torch.float32, torch.bfloat16)
+        torch.testing.assert_close(got, x.to(torch.bfloat16), rtol=rtol, atol=atol)
 
     def test_dynamic_nki_to_copy_unsupported_dtype_declines(self):
         # fp64 is not a kernel dtype -> fallback (NRT/CPU-bounce path), still correct.
@@ -1732,6 +2208,50 @@ class TestDynamicNkiKernels:
             len(entry._compiled) - compiled_before <= 1
         ), "recompiled across n (did n leak into the compile_key?)"
 
+    def test_dynamic_nki_wide_gather_no_recompile_across_n(self):
+        """One NEFF while n varies above T (n = T * top_k). All of these n select the same m."""
+        T, H = 1024, 2048  # noqa: N806
+        entry = _entry("gather")
+        compiled_before = len(entry._compiled)
+        exec_before = entry._exec_count
+        src = torch.randn(T, H, dtype=torch.bfloat16) / 8
+        src_n = src.to("neuron")
+        ns = (8192, 9000, 12345, 16384)
+        for n in ns:
+            idx = torch.randint(0, T, (n,))
+            idx_n = idx.to("neuron").unsqueeze(1).expand(n, H)
+            torch.testing.assert_close(src_n.gather(0, idx_n).cpu(), src[idx], rtol=0, atol=0)
+        assert entry._exec_count - exec_before == len(ns), "gather did not run for every n"
+        assert len(entry._compiled) - compiled_before <= 1, "recompiled across n"
+
+    def test_dynamic_nki_index_above_source_rows_declines(self):
+        """x[idx] with n > T uses the default lowering, and the result stays exact."""
+        src = torch.randn(256, 2048, dtype=torch.bfloat16) / 8
+        idx = torch.randint(0, 256, (2048,))
+        with _assert_dynamic_skipped("index"):
+            out = src.to("neuron")[idx.to("neuron")]
+        torch.testing.assert_close(out.cpu(), src[idx], rtol=0, atol=0)
+
+    def test_dynamic_nki_rope_gather_int64_runs_no_narrowing(self, monkeypatch):
+        """An int64 index reaches the kernel without a narrowing cast to int32."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels import packed_int64_gather
+
+        narrowed = []
+        original = packed_int64_gather.try_run_dynamic_packed_int64_gather
+
+        def counting(grouped, out, numel):
+            narrowed.append(numel)
+            return original(grouped, out, numel)
+
+        monkeypatch.setattr(packed_int64_gather, "try_run_dynamic_packed_int64_gather", counting)
+        src = torch.randn(40960, 256, dtype=torch.float32)
+        idx = torch.arange(4096) % 1000
+        src_n, idx_n = src.to("neuron"), idx.to("neuron")
+        with _assert_dynamic_ran("index"):
+            out = src_n[idx_n]
+        torch.testing.assert_close(out.cpu(), src[idx], rtol=0, atol=0)
+        assert narrowed == [], f"the int64 index was narrowed first: {narrowed}"
+
     def test_dynamic_nki_index_put_no_recompile_across_n(self):
         """One NEFF per (T, H, dtype) while the scattered row count n varies — the
         MoE-combine guarantee for aten::_index_put_impl_ (accumulate=True). n is the
@@ -1760,6 +2280,83 @@ class TestDynamicNkiKernels:
         assert (
             len(entry._compiled) - compiled_before <= 1
         ), "recompiled across n (did n leak into the compile_key?)"
+
+    # ── row scatter-add (n <= T): no padding to T, and an int64 index is read without a cast ──
+
+    @pytest.mark.parametrize("n", [1, 100, 128, 129, 383, 512])
+    @pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64], ids=["i32", "i64"])
+    @pytest.mark.parametrize("op", ["scatter_add_", "scatter_add", "index_put_"])
+    def test_dynamic_nki_scatter_rows_match_cpu(self, op, idx_dtype, n):
+        """n unique target rows of [512, 640], with a partial last tile and n < 128. Each target
+        gets one add, so the result is exact; out-of-place scatter_add leaves self unchanged."""
+        T, H = 512, 640  # noqa: N806
+        idx = torch.randperm(T)[:n].to(idx_dtype)
+        src = torch.randn(n, H, dtype=torch.bfloat16) / 8
+        base = torch.randn(T, H, dtype=torch.bfloat16) / 8
+        ref = base.clone()
+        ref.index_add_(0, idx.to(torch.int64), src)
+        self_n, idx_n, src_n = base.to("neuron"), idx.to("neuron"), src.to("neuron")
+        with _assert_dynamic_ran("_index_put_impl_" if op == "index_put_" else op):
+            if op == "index_put_":
+                out = self_n.index_put_((idx_n,), src_n, accumulate=True)
+            else:
+                out = getattr(self_n, op)(0, idx_n.unsqueeze(1).expand(n, H), src_n)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+        if op == "scatter_add":
+            torch.testing.assert_close(self_n.cpu(), base, rtol=0, atol=0)
+
+    def test_dynamic_nki_index_put_negative_index(self):
+        """index_put counts a negative index from the end of self."""
+        T, H, n = 512, 256, 300  # noqa: N806
+        idx = torch.randperm(T)[:n]
+        idx[:100] -= T
+        src = torch.randn(n, H, dtype=torch.bfloat16) / 8
+        base = torch.randn(T, H, dtype=torch.bfloat16) / 8
+        ref = base.clone()
+        ref.index_put_((idx,), src, accumulate=True)
+        out = base.to("neuron")
+        with _assert_dynamic_ran("_index_put_impl_"):
+            out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+    def test_dynamic_nki_scatter_add_element_index_declines(self):
+        """A per-element index is not a row scatter; the default lowering serves it."""
+        T, H, n = 256, 128, 64  # noqa: N806
+        idx = torch.stack([torch.randperm(T)[:n] for _ in range(H)], dim=1)
+        src = torch.randn(n, H, dtype=torch.bfloat16) / 8
+        base = torch.randn(T, H, dtype=torch.bfloat16) / 8
+        out = base.to("neuron")
+        with _assert_dynamic_skipped("scatter_add_"):
+            out.scatter_add_(0, idx.to("neuron"), src.to("neuron"))
+        torch.testing.assert_close(out.cpu(), base.scatter_add(0, idx, src), rtol=0, atol=0)
+
+    def test_dynamic_nki_scatter_add_non_contiguous_self_declines(self):
+        """The row kernel updates a contiguous self in place; a transposed self declines."""
+        T, H, n = 256, 128, 64  # noqa: N806
+        idx = torch.randperm(T)[:n]
+        src = torch.randn(n, H, dtype=torch.bfloat16) / 8
+        base = torch.randn(H, T, dtype=torch.bfloat16) / 8
+        out = base.to("neuron").t()
+        with _assert_dynamic_skipped("scatter_add_"):
+            out.scatter_add_(0, idx.to("neuron").unsqueeze(1).expand(n, H), src.to("neuron"))
+        ref = base.t().scatter_add(0, idx.unsqueeze(1).expand(n, H), src)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+    def test_dynamic_nki_scatter_rows_no_recompile_across_n(self):
+        """One NEFF for each index width while n varies, including n < 128."""
+        T, H = 512, 640  # noqa: N806
+        entry = _entry("scatter_add_")
+        compiled_before = len(entry._compiled)
+        base = torch.zeros(T, H, dtype=torch.bfloat16)
+        for idx_dtype in (torch.int32, torch.int64):
+            for n in (100, 128, 200, 383, 512):
+                idx = torch.randperm(T)[:n].to(idx_dtype)
+                src = torch.randn(n, H, dtype=torch.bfloat16) / 8
+                out = base.to("neuron")
+                out.scatter_add_(0, idx.to("neuron").unsqueeze(1).expand(n, H), src.to("neuron"))
+                ref = base.clone().index_add_(0, idx.to(torch.int64), src)
+                torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+        assert len(entry._compiled) - compiled_before <= 2, "n or the routing entered the key"
 
     # ── MoE combine: many-to-one scatter_add (N = T*top_k) via gather-reduce ──
 
@@ -1820,6 +2417,532 @@ class TestDynamicNkiKernels:
         assert (
             len(entry._compiled) - compiled_before <= 1
         ), "combine recompiled across routing (did the index values leak into the key?)"
+
+    # Row scatter-add with any duplicate pattern.
+
+    _ROW_SCATTER_OPS: ClassVar = {
+        "scatter_add_": lambda b, i, s: b.scatter_add_(0, i.unsqueeze(1).expand_as(s), s),
+        "scatter_add": lambda b, i, s: b.scatter_add(0, i.unsqueeze(1).expand_as(s), s),
+        "_index_put_impl_": lambda b, i, s: b.index_put_((i,), s, accumulate=True),
+        "index_add_": lambda b, i, s: b.index_add_(0, i, s),
+        "index_add": lambda b, i, s: torch.index_add(b, 0, i, s),
+    }
+
+    @staticmethod
+    def _row_index(pattern, T, g):  # noqa: N803
+        if pattern == "dup_in_tile":
+            return torch.arange(T) // 2
+        if pattern == "partial_tile":
+            return torch.arange(T - 24).flip(0)
+        if pattern == "dup_partial_tile":
+            return torch.arange(T - 24).flip(0) // 2
+        if pattern == "skewed":
+            idx = torch.cat([torch.arange(T), torch.arange(T // 2), torch.arange(T // 4)])
+            return idx[torch.randperm(idx.numel(), generator=g)]
+        if pattern == "negative":
+            idx = torch.arange(T).repeat(2)
+            return torch.where(torch.rand(2 * T, generator=g) < 0.5, idx - T, idx)
+        if pattern == "negative_rows_le_t":
+            return torch.randint(-T, T, (T,), generator=g)
+        return torch.arange(T).repeat(3)[torch.randperm(3 * T, generator=g)]
+
+    # Only index_put accepts a negative index. index_add runs only for n > T.
+    _ROW_SCATTER_CASES: ClassVar = [
+        (op, pattern)
+        for op in _ROW_SCATTER_OPS
+        for pattern in ("dup_in_tile", "partial_tile", "dup_partial_tile", "skewed", "uniform")
+        if not (op.startswith("index_add") and "tile" in pattern)
+    ] + [("_index_put_impl_", "negative"), ("_index_put_impl_", "negative_rows_le_t")]
+
+    @pytest.mark.parametrize("op,pattern", _ROW_SCATTER_CASES)
+    def test_dynamic_nki_row_scatter_duplicates(self, op, pattern):
+        """Duplicate targets inside one tile, a partial last tile that targets row 0, uneven
+        counts and negative indices match CPU. n <= T runs the in-order scatter kernel. n > T
+        runs the host-sorted gather-reduce."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        idx = self._row_index(pattern, T, g)
+        src = torch.randn(idx.numel(), H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.clone(), idx if pattern != "negative" else idx % T, src)
+        with _assert_dynamic_ran(op):
+            got = fn(base.to("neuron"), idx.to("neuron"), src.to("neuron"))
+        torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("op", ["scatter_add_", "_index_put_impl_"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+    def test_dynamic_nki_row_scatter_cross_tile_duplicates(self, op, dtype, index_dtype):
+        """n <= T: a target that two 128-row tiles share gets both updates."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        idx = torch.arange(T // 2).repeat(2)[torch.randperm(T, generator=g)].to(index_dtype)
+        src = torch.randn(T, H, generator=g).to(dtype)
+        base = torch.randn(T, H, generator=g).to(dtype)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.float().clone(), idx.long(), src.float())
+        with _assert_dynamic_ran(op):
+            got = fn(base.to("neuron"), idx.to("neuron"), src.to("neuron"))
+        tol = 1e-4 if dtype == torch.float32 else 2e-2
+        torch.testing.assert_close(got.cpu().float(), ref, rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize("op", ["scatter_add_", "_index_put_impl_", "scatter_add"])
+    def test_dynamic_nki_row_scatter_one_target_many_tiles(self, op):
+        """n <= T: one target row in each of 8 tiles, run 20 times. Each logical core program
+        updates only its own columns, so no update is lost or counted twice."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        idx = torch.randperm(T, generator=g)
+        idx[torch.arange(8) * 128 + 5] = 7
+        src = torch.randn(T, H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.clone(), idx, src)
+        args = (idx.to("neuron"), src.to("neuron"))
+        for _ in range(20):
+            with _assert_dynamic_ran(op):
+                got = fn(base.to("neuron"), *args)
+            torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.skipif(
+        "--disable-internal-gather-scatter-bound-check" in os.environ.get("NEURON_CC_FLAGS", ""),
+        reason="NEURON_CC_FLAGS removes the device bound check",
+    )
+    @pytest.mark.parametrize("op", ["scatter_add_", "scatter_add", "_index_put_impl_"])
+    @pytest.mark.parametrize("bad", [1024, -1025, (1 << 32) + 3])
+    def test_dynamic_nki_row_scatter_out_of_range_raises(self, op, bad):
+        """n <= T: an index out of range raises, also one whose int64 high word is set. No update
+        lands in the tensors around self."""
+        T, H, n = 1024, 1024, 700  # noqa: N806
+        idx = torch.randperm(T)[:n]
+        src = torch.ones(n, H).to("neuron")
+        fn = self._ROW_SCATTER_OPS[op]
+        # A valid call first, so the call below does not sync before the row kernel runs.
+        fn(torch.zeros(T, H).to("neuron"), idx.to("neuron"), src)
+        idx[n - 1] = bad
+        near = [torch.zeros(T, H).to("neuron") for _ in range(4)]
+        base = torch.zeros(T, H).to("neuron")
+        near += [torch.zeros(T, H).to("neuron") for _ in range(4)]
+        with _assert_dynamic_ran(op), pytest.raises((IndexError, RuntimeError)):
+            fn(base, idx.to("neuron"), src).cpu()
+        assert not any(t.cpu().any() for t in near)
+
+    @pytest.mark.parametrize("op", ["scatter_add_", "scatter_add", "_index_put_impl_"])
+    def test_dynamic_nki_row_scatter_unchecked_out_of_range_stays_in_self(self, op, monkeypatch):
+        """n <= T: with the index check off, the kernel still keeps every update inside self."""
+        monkeypatch.setenv("TORCH_NEURONX_SKIP_OP_PRECONDITIONS", "1")
+        T, H, n = 1024, 1024, 700  # noqa: N806
+        idx = torch.randperm(T)[:n]
+        idx[:8] = torch.arange(T, T + 8)
+        near = [torch.zeros(T, H).to("neuron") for _ in range(4)]
+        base = torch.zeros(T, H).to("neuron")
+        near += [torch.zeros(T, H).to("neuron") for _ in range(4)]
+        with _assert_dynamic_ran(op):
+            self._ROW_SCATTER_OPS[op](base, idx.to("neuron"), torch.ones(n, H).to("neuron")).cpu()
+        assert not any(t.cpu().any() for t in near)
+
+    # 1-D index_put(accumulate) with unique targets: the VECTOR form.
+
+    @staticmethod
+    def _vector_case(t, n, dtype, index_dtype, seed, wrap=False):
+        g = torch.Generator().manual_seed(seed)
+        idx = torch.randperm(t, generator=g)[:n]
+        if wrap:
+            idx = torch.where(torch.rand(n, generator=g) < 0.5, idx - t, idx)
+        x = torch.randn(t, generator=g).to(dtype)
+        src = torch.randn(n, generator=g).to(dtype)
+        return x, idx.to(index_dtype), src
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_dynamic_nki_vector_index_put_bitwise(self, dtype, index_dtype, wrap):
+        """Unique 1-D targets: one add each, bitwise equal to CPU, in place."""
+        x, idx, src = self._vector_case(1 << 18, 1 << 17, dtype, index_dtype, 0, wrap)
+        ref = x.clone().index_put_((idx.long(),), src, accumulate=True)
+        out = x.to("neuron")
+        with _assert_dynamic_ran("_index_put_impl_"):
+            got = out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(
+            got.cpu().view(torch.int16 if dtype == torch.bfloat16 else torch.int32),
+            ref.view(torch.int16 if dtype == torch.bfloat16 else torch.int32),
+        )
+
+    def test_dynamic_nki_vector_index_put_compiles_two_graphs(self):
+        """The VECTOR form compiles one graph to check and mark the targets and one to add, and
+        a new index of the same shape compiles nothing."""
+        import torch_neuronx._C as _C
+
+        def keys():
+            return {e["cache_key"] for e in _C._get_compilation_cache_entries()}
+
+        t, n = (1 << 18) + 384, (1 << 17) + 256
+        x, idx, src = self._vector_case(t, n, torch.float32, torch.int64, 1)
+        before = keys()
+        with _assert_dynamic_ran("_index_put_impl_"):
+            x.to("neuron").index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True).cpu()
+        first = keys()
+        assert len(first - before) <= 2, sorted(first - before)
+        x, idx, src = self._vector_case(t, n, torch.float32, torch.int64, 2)
+        got = x.to("neuron").index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        torch.testing.assert_close(
+            got.cpu(), x.index_put((idx,), src, accumulate=True), rtol=0, atol=0
+        )
+        assert keys() == first
+
+    def test_dynamic_nki_vector_index_put_repeated_target(self):
+        """A repeated target keeps the default index_put, which sums both values."""
+        x, idx, src = self._vector_case(1 << 18, 1 << 17, torch.float32, torch.int64, 3)
+        idx[7] = idx[8]
+        ref = x.clone().index_put_((idx,), src, accumulate=True)
+        got = x.to("neuron").index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        torch.testing.assert_close(got.cpu(), ref, rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.skipif(
+        "--disable-internal-gather-scatter-bound-check" in os.environ.get("NEURON_CC_FLAGS", ""),
+        reason="NEURON_CC_FLAGS removes the device bound check",
+    )
+    @pytest.mark.parametrize("bad", [1 << 18, -(1 << 18) - 1, (1 << 32) + 3])
+    def test_dynamic_nki_vector_index_put_out_of_range_raises(self, bad):
+        x, idx, src = self._vector_case(1 << 18, 1 << 17, torch.float32, torch.int64, 4)
+        idx[5] = bad
+        with pytest.raises((IndexError, RuntimeError)):
+            x.to("neuron").index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True).cpu()
+
+    @staticmethod
+    def _odd_width(lnc_multiple_plus):
+        from torch_neuronx.utils import get_logical_neuron_cores
+
+        lnc = int(get_logical_neuron_cores())
+        if lnc == 1:
+            pytest.skip("One logical core program splits any width.")
+        return lnc * lnc_multiple_plus[0] + lnc_multiple_plus[1]
+
+    @pytest.mark.parametrize("width", [(0, 1), (128, 1)], ids=["h1", "h_lnc128p1"])
+    @pytest.mark.parametrize("n", [100, 256, 300])
+    @pytest.mark.parametrize(
+        "op,neg_dtype",
+        [
+            ("scatter_add_", None),
+            ("scatter_add", None),
+            ("_index_put_impl_", None),
+            ("_index_put_impl_", torch.int32),
+            ("_index_put_impl_", torch.int64),
+        ],
+        ids=["scatter_add_", "scatter_add", "_index_put_impl_", "neg_i32", "neg_i64"],
+    )
+    def test_dynamic_nki_row_scatter_odd_width(self, op, neg_dtype, n, width):
+        """n <= T with a width the programs cannot split: each program updates its own copy of
+        self. Duplicates within and across tiles, negative indices, 10 runs, out-of-place leaves
+        self unchanged."""
+        T, H = 512, self._odd_width(width)  # noqa: N806
+        g = torch.Generator().manual_seed(n)
+        if neg_dtype is None:
+            idx = torch.randint(0, T // 2, (n,), generator=g)
+        else:
+            idx = torch.randint(-T, T, (n,), generator=g).to(neg_dtype)
+        src = torch.randn(n, H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.clone(), idx, src)
+        args = (idx.to("neuron"), src.to("neuron"))
+        for _ in range(10):
+            self_n = base.to("neuron")
+            with _assert_dynamic_ran(op):
+                got = fn(self_n, *args)
+            torch.testing.assert_close(got.cpu(), ref, rtol=1e-5, atol=1e-5)
+            if op == "scatter_add":
+                torch.testing.assert_close(self_n.cpu(), base, rtol=0, atol=0)
+            else:
+                assert got.data_ptr() == self_n.data_ptr()
+
+    @pytest.mark.parametrize("allow_list", ["0", "1"], ids=["all", "allowlist"])
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+    def test_dynamic_nki_row_scatter_odd_width_no_recompile_across_n(
+        self, monkeypatch, index_dtype, allow_list
+    ):
+        """The MoE router-weight gradient: index_put(accumulate) into fp32 [512, 1] with a new
+        per-expert count each step compiles no new NEFF after the first, and matches CPU. Also
+        under the allowlist, where the ops the adapter runs internally are not on it."""
+        import torch_neuronx._C as _C
+
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", allow_list)
+
+        def keys():
+            return {e["cache_key"] for e in _C._get_compilation_cache_entries()}
+
+        T, H = 512, self._odd_width((0, 1))  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+
+        def step(n):
+            idx = torch.randperm(T, generator=g)[:n].to(index_dtype)
+            src = torch.randn(n, H, generator=g)
+            ref = torch.zeros(T, H).index_put_((idx.long(),), src, accumulate=True)
+            out = torch.zeros(T, H).to("neuron")
+            with _assert_dynamic_ran("_index_put_impl_"):
+                out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+            torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+        # One n per bound-check window size (64, 128, 256 and 512).
+        for n in (300, 64, 130, 512):
+            step(n)
+        before = keys()
+        for n in (221, 232, 278, 293, 100, 129, 512):
+            step(n)
+        assert keys() == before, sorted(keys() - before)
+
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("H", [1, 262145], ids=["lifted", "past_exact_cursor"])
+    def test_dynamic_nki_row_scatter_allowlist_helpers(self, monkeypatch, index_dtype, H):  # noqa: N803
+        """Under the allowlist, the rows path pads n < 128 rows with the dynamic copy_ only while
+        its fp32 element cursor stays exact (below 2^24). 127 rows of width 262145 start rows at
+        odd offsets past 2^24, so the pad takes the default lowering, and the result matches CPU."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import _registry
+
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "1")
+        T, n = 256, 127  # noqa: N806
+        g = torch.Generator().manual_seed(H)
+        idx = torch.randperm(T, generator=g)[:n].to(index_dtype)
+        src = torch.randn(n, H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        ref = base.clone().index_put_((idx.long(),), src, accumulate=True)
+        out = base.to("neuron")
+        copies = _registry["copy_"]._exec_count
+        with _assert_dynamic_ran("_index_put_impl_"):
+            out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        assert (_registry["copy_"]._exec_count > copies) == (H == 1)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("op", ["scatter_add_", "_index_put_impl_"])
+    @pytest.mark.parametrize("pattern", ["unique", "dup_in_tile"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_dynamic_nki_row_scatter_non_finite(self, op, pattern, dtype):
+        """n <= T: an inf or a NaN in src changes only its own target row, as on CPU, also with
+        a duplicate target in the tile. +inf and -inf into one cell give NaN."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        idx = torch.randperm(T, generator=g)
+        if pattern == "dup_in_tile":
+            idx = idx // 2
+        src = torch.randn(T - 24, H, generator=g)
+        idx = idx[: T - 24]
+        src[3, 5], src[200, 7], src[T - 25, 9] = float("inf"), float("-inf"), float("nan")
+        if pattern == "dup_in_tile":
+            mate = int((idx == idx[10]).nonzero()[-1])
+            src[10, 11], src[mate, 11] = float("inf"), float("-inf")
+        base = torch.randn(T, H, generator=g)
+        src, base = src.to(dtype), base.to(dtype)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.float().clone(), idx, src.float())
+        with _assert_dynamic_ran(op):
+            got = fn(base.to("neuron"), idx.to("neuron"), src.to("neuron")).cpu().float()
+        tol = 1e-4 if dtype == torch.float32 else 2e-2
+        torch.testing.assert_close(got, ref, rtol=tol, atol=tol, equal_nan=True)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    def test_dynamic_nki_scatter_rows_exact_dtypes(self, dtype):
+        """n <= T unique targets in fp32 and fp16 match CPU exactly."""
+        T, H, n = 512, 640, 383  # noqa: N806
+        idx = torch.randperm(T)[:n]
+        src = (torch.randn(n, H) / 8).to(dtype)
+        base = (torch.randn(T, H) / 8).to(dtype)
+        ref = base.clone().index_add_(0, idx, src)
+        out = base.to("neuron")
+        with _assert_dynamic_ran("_index_put_impl_"):
+            out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+    def test_dynamic_nki_row_scatter_inference_mode(self):
+        """n > T under inference_mode runs the gather-reduce, and a new index gets a new plan."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        src = torch.randn(2 * T, H, generator=g)
+        with torch.inference_mode():
+            s = src.to("neuron")
+            for _ in range(2):
+                idx = torch.arange(T).repeat(2)[torch.randperm(2 * T, generator=g)]
+                ref = torch.zeros(T, H).index_put_((idx,), src, accumulate=True)
+                out = torch.zeros(T, H, device="neuron")
+                with _assert_dynamic_ran("_index_put_impl_"):
+                    out.index_put_((idx.to("neuron"),), s, accumulate=True)
+                torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_nki_row_scatter_row_limit(self):
+        """The row kernels compare target rows in fp32, so T >= 2**24 declines."""
+        T, H = 1 << 24, 2  # noqa: N806
+        put = _entry("_index_put_impl_")
+        src = torch.randn(4, H).to("neuron")
+        idx = torch.arange(4).to("neuron")
+        assert put.can_handle(torch.zeros(T - 1, H).to("neuron"), (idx,), src, True)
+        assert not put.can_handle(torch.zeros(T, H).to("neuron"), (idx,), src, True)
+
+    @pytest.mark.parametrize("n", [512, 2048])
+    @pytest.mark.parametrize("op", ["scatter_add", "index_add"])
+    def test_dynamic_nki_row_scatter_out_of_place_keeps_base(self, op, n):
+        """Out-of-place scatter_add and index_add leave self unchanged, for n <= T and n > T."""
+        T, H = 1024, 1024  # noqa: N806
+        g = torch.Generator().manual_seed(0)
+        idx = torch.randint(0, T, (n,), generator=g)
+        src = torch.randn(n, H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.clone(), idx, src)
+        base_n = base.to("neuron")
+        # index_add takes only the n > T gather.
+        runs = n > T or op == "scatter_add"
+        with _assert_dynamic_ran(op) if runs else _assert_dynamic_skipped(op):
+            got = fn(base_n, idx.to("neuron"), src.to("neuron"))
+        torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(base_n.cpu(), base, rtol=0, atol=0)
+
+    def test_dynamic_nki_row_scatter_inplace_padded_rows(self):
+        """In-place on T rows that the kernel pads (T not a row-group multiple) updates self."""
+        T, H = 1000, 1024  # noqa: N806
+        idx = torch.arange(T).repeat(2)[torch.randperm(2 * T)]
+        src = torch.randn(2 * T, H)
+        ref = torch.zeros(T, H).index_put_((idx,), src, accumulate=True)
+        out = torch.zeros(T, H).to("neuron")
+        ptr = out.data_ptr()
+        with _assert_dynamic_ran("_index_put_impl_"):
+            out.index_put_((idx.to("neuron"),), src.to("neuron"), accumulate=True)
+        assert out.data_ptr() == ptr
+        torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_nki_row_scatter_noncontiguous_self(self):
+        T, H = 1024, 1024  # noqa: N806
+        idx = torch.arange(T).repeat(2)[torch.randperm(2 * T)]
+        src = torch.randn(2 * T, H)
+        base = torch.randn(T, H)
+        ref = base.clone().index_add_(0, idx, src)
+        out = base.t().contiguous().to("neuron").t()
+        with _assert_dynamic_ran("index_add_"):
+            out.index_add_(0, idx.to("neuron"), src.to("neuron"))
+        torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_nki_index_select_backward(self):
+        """The backward of a row index_select with duplicate indices runs the gather-reduce."""
+        T, H = 1024, 256  # noqa: N806
+        idx = torch.arange(T).repeat(4)[torch.randperm(4 * T)]
+        grad = torch.randn(4 * T, H)
+        x = torch.randn(T, H)
+        ref = torch.zeros(T, H).index_add_(0, idx, grad)
+        xn = x.to("neuron").requires_grad_()
+        with _assert_dynamic_ran("index_select_backward"):
+            xn.index_select(0, idx.to("neuron")).backward(grad.to("neuron"))
+        torch.testing.assert_close(xn.grad.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_nki_row_scatter_declines(self):
+        """alpha != 1, a CPU index and a per-element index decline. index_add and
+        index_select_backward decline n <= T. For n > T, an out-of-range index and a table
+        with too many slots also decline."""
+        T, H = 1024, 1024  # noqa: N806
+        base = torch.zeros(T, H).to("neuron")
+        src = torch.randn(2 * T, H).to("neuron")
+        idx = torch.arange(T).repeat(2).to("neuron")
+        add = _entry("index_add_")
+        assert add.can_handle(base, 0, idx, src)
+        assert not add.can_handle(base, 0, idx, src, alpha=2)
+        rows = torch.arange(T).to("neuron")
+        assert not add.can_handle(base, 0, rows, src[:T])
+        assert not _entry("index_add").can_handle(base, 0, rows, src[:T])
+        assert not _entry("index_select_backward").can_handle(src[:T], [T, H], 0, rows)
+        assert _entry("index_select_backward").can_handle(src, [T, H], 0, idx)
+        assert not add.can_handle(base, 0, idx.cpu(), src)
+        oob = idx.clone()
+        oob[3] = T
+        assert not add.can_handle(base, 0, oob, src)
+        assert not add.can_handle(base, 0, idx - T, src)
+        assert not add.can_handle(base, 0, torch.zeros(2 * T, dtype=torch.int64).to("neuron"), src)
+        elem = torch.randint(0, T, (256, H)).to("neuron")
+        assert not _entry("scatter_add_").can_handle(base, 0, elem, src[:256])
+
+    @pytest.mark.skipif(
+        "--disable-internal-gather-scatter-bound-check" in os.environ.get("NEURON_CC_FLAGS", ""),
+        reason="The global bound-check flag turns off the index check of the default lowering.",
+    )
+    @pytest.mark.parametrize("bad", [1024, -1])
+    def test_dynamic_nki_index_select_backward_rows_le_t_out_of_range(self, bad):
+        """n <= T: an out-of-range index_select_backward index raises IndexError."""
+        T, H = 1024, 1024  # noqa: N806
+        idx = torch.arange(T)
+        idx[5] = bad
+        with _assert_dynamic_skipped("index_select_backward"), pytest.raises(IndexError):
+            torch.ops.aten.index_select_backward(
+                torch.randn(T, H).to("neuron"), [T, H], 0, idx.to("neuron")
+            ).cpu()
+
+    @staticmethod
+    def _bound_index(case, T):  # noqa: N803
+        rows2 = torch.arange(T).repeat(2)
+        if case.startswith("ratio"):
+            idx = rows2.clone()
+            # A count of 9 rounds up to 16 slots, so it hits the same limit as a count of 16.
+            idx[: 8 if case.startswith("ratio-rounded") else 15] = 0
+            return idx if case.endswith("at-limit") else idx[:-1]
+        if case == "uint64-keys":
+            return torch.cat([rows2, torch.arange(5)])
+        if case.startswith("slots"):
+            # 16 per row, and row 0 gets 64 or 65: 65 rounds up to 128 slots.
+            idx = torch.arange(T).repeat(16)
+            idx[T : T + (49 if case.endswith("at-limit") else 50)] = 0
+            return idx
+        return rows2
+
+    # (case, op, T, H, runs): n * H >= 2**20 for the gather and for index_add, T * slots <= 8 * n,
+    # and a sort key wider than 32 bits.
+    _ROW_BOUND_CASES: ClassVar = [
+        ("gather-at-limit", "scatter_add_", 1024, 512, True),
+        ("gather-below-limit", "scatter_add_", 1024, 511, False),
+        ("index-add-at-limit", "index_add_", 1024, 512, True),
+        ("index-add-below-limit", "index_add_", 1024, 511, False),
+        ("ratio-at-limit", "index_add_", 1024, 1024, True),
+        ("ratio-above-limit", "index_add_", 1024, 1024, False),
+        ("ratio-rounded-at-limit", "index_add_", 1024, 1024, True),
+        ("ratio-rounded-above-limit", "index_add_", 1024, 1024, False),
+        ("uint64-keys", "index_add_", 1 << 16, 8, True),
+        ("slots-at-limit", "index_add_", 1024, 64, True),
+        ("slots-above-limit", "index_add_", 1024, 64, False),
+    ]
+
+    @pytest.mark.parametrize("case,op,T,H,runs", _ROW_BOUND_CASES, ids=str)
+    def test_dynamic_nki_row_scatter_bounds(self, case, op, T, H, runs):  # noqa: N803
+        """Each size limit of the row adapter runs at the limit and declines past it. Both
+        stay correct."""
+        g = torch.Generator().manual_seed(0)
+        idx = self._bound_index(case, T)
+        idx = idx[torch.randperm(idx.numel(), generator=g)]
+        src = torch.randn(idx.numel(), H, generator=g)
+        base = torch.randn(T, H, generator=g)
+        fn = self._ROW_SCATTER_OPS[op]
+        ref = fn(base.clone(), idx, src)
+        args = (base.to("neuron"), idx.to("neuron"), src.to("neuron"))
+        index = args[1].unsqueeze(1).expand(-1, H) if op.startswith("scatter") else args[1]
+        assert _entry(op).can_handle(args[0], 0, index, args[2]) == runs
+        if runs:
+            with _assert_dynamic_ran(op):
+                got = fn(*args)
+        else:
+            got = fn(*args)
+        torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+    def test_dynamic_nki_row_scatter_slots_bucketed(self):
+        """n > T: a ragged index rounds the slot count up to a power of two. A uniform index
+        keeps the exact count."""
+        T, H = 1024, 1024  # noqa: N806
+        base = torch.zeros(T, H).to("neuron")
+        add = _entry("index_add_")
+        uniform = torch.arange(T).repeat(3)
+        for idx, slots in ((uniform, 3), (torch.cat([uniform, torch.arange(5).repeat(2)]), 8)):
+            src = torch.randn(idx.numel(), H)
+            ref = base.cpu().index_add(0, idx, src)
+            idx, src = idx.to("neuron"), src.to("neuron")
+            assert add.can_handle(base, 0, idx, src)
+            assert add.compile_key_fn(base, 0, idx, src)[2] == slots
+            with _assert_dynamic_ran("index_add"):
+                got = torch.index_add(base, 0, idx, src)
+            torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-4)
 
     def test_dynamic_nki_gather_non_row_index_declines(self):
         """Only a free-dim-constant index on dim 0 is a row gather. A per-element
@@ -1982,9 +3105,7 @@ class TestDynamicNkiKernels:
 
     @pytest.mark.parametrize("n", [200, 129, 383])
     def test_dynamic_nki_mm_backward_non_128_count(self, n):
-        """fwd+bwd with a non-128 token count: grad_input (mm, M-pad), grad_weight
-        (mm_k, K-pad), and silu_backward (M-pad) all route dynamically and grads
-        match CPU after the padded rows are sliced/zero-contributed."""
+        """Forward and backward use exact non-128 token counts and match CPU."""
         H, H4 = 2048, 4096  # noqa: N806
         mm, mm_k, sb = _entry("mm"), _entry("mm_k"), _entry("silu_backward")
 
@@ -2090,6 +3211,21 @@ class TestDynamicNkiKernels:
         """grad_weight = x_e.T @ dout for a ragged M and N, at a K of 2 contraction tiles."""
         K = 200  # noqa: N806  (K_ceil = 256)
         g = torch.Generator().manual_seed(M + N)
+        x = torch.randn(K, M, dtype=torch.bfloat16, generator=g) / 8
+        d = torch.randn(K, N, dtype=torch.bfloat16, generator=g) / 8
+        ref = x.float().t() @ d.float()
+        mat1 = x.to("neuron").t()  # stride (1, M) -> _resolve_entry routes to mm_k
+        with _assert_dynamic_ran("mm_k"):
+            got = torch.mm(mat1, d.to("neuron")).cpu().float()
+        torch.testing.assert_close(got, ref, rtol=3e-2, atol=3e-2)
+
+    # The K tail (1..128 rows at a runtime count) runs through the same ragged-M/N
+    # tile helpers as the full K tiles. 129 -> 1 full K tile + 1 row, 255 -> + 127
+    # rows, 256 -> + a full 128-row tail, 128 -> 0 full K tiles + 128 rows.
+    @pytest.mark.parametrize("K", [128, 129, 255, 256, 383])
+    @pytest.mark.parametrize("M, N", [(2048, 352), (352, 352), (129, 513), (96, 130)])
+    def test_dynamic_nki_mm_k_k_tail_with_ragged_m_n(self, M, N, K):  # noqa: N803
+        g = torch.Generator().manual_seed(M * 7 + N * 3 + K)
         x = torch.randn(K, M, dtype=torch.bfloat16, generator=g) / 8
         d = torch.randn(K, N, dtype=torch.bfloat16, generator=g) / 8
         ref = x.float().t() @ d.float()
@@ -2292,12 +3428,323 @@ class TestDynamicNkiKernels:
         )
 
 
+_BOUND_CHECK_FLAG = "--disable-internal-gather-scatter-bound-check"
+
+
+def _cc_flags_env(global_flag):
+    env = os.environ.copy()
+    flags = [f for f in env.pop("NEURON_CC_FLAGS", "").split() if f != _BOUND_CHECK_FLAG]
+    if global_flag:
+        flags.append(_BOUND_CHECK_FLAG)
+    if flags:
+        env["NEURON_CC_FLAGS"] = " ".join(flags)
+    return env
+
+
+def _subprocess_core():
+    visible = os.environ.get("NEURON_RT_VISIBLE_CORES")
+    if visible:
+        cores = []
+        for part in visible.split(","):
+            first, _, last = part.partition("-")
+            cores.extend(range(int(first), int(last or first) + 1))
+    else:
+        cores = list(range(int(os.environ.get("TOTAL_DEVICE_COUNT", torch_neuronx.device_count()))))
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+    # Count down from the last core: the test workers take free cores from the first core up.
+    return cores[-1 - worker % len(cores)]
+
+
+def _run_snippet(snippet, env, *argv):
+    env = {**env, "NEURON_RT_VISIBLE_CORES": str(_subprocess_core())}
+    env.pop("NEURON_RT_NUM_CORES", None)
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(snippet), *argv],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=1200,
+    )
+    assert result.returncode == 0 and "PASS" in result.stdout, (
+        f"rc={result.returncode}\nSTDOUT:\n{result.stdout[-2000:]}\n"
+        f"STDERR:\n{result.stderr[-2000:]}"
+    )
+
+
+@pytest.mark.skipif(not _FLAG_ON, reason=_FLAG_OFF_REASON)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+@pytest.mark.needs_process_isolation(reason="Starts a Neuron subprocess that needs its own core.")
+# multi_device stops the root conftest from taking the core of this process.
+@pytest.mark.multi_device
+class TestDynamicKernelBoundCheck:
+    """Adapter NEFFs run without the gather/scatter bound-check flag in NEURON_CC_FLAGS."""
+
+    def test_adapters_run_without_global_flag(self):
+        snippet = """
+            import torch
+            import torch_neuronx
+            from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import (
+                get_dynamic_nki_entry,
+            )
+
+            for numel in (2, 64, 127, 128, 129, 255, 1000, 4097, 131072, 131073):
+                values = torch.randint(-(2**40), 2**40, (numel,), dtype=torch.int64)
+                device_values = values.to("neuron")
+                torch_neuronx.clear_op_tracking()
+                low = device_values.to(torch.int32)
+                torch_neuronx.synchronize()
+                executed = torch_neuronx.get_executed_ops()
+                assert any(op.startswith("dynamic_packed_int64_gather") for op in executed), numel
+                assert torch.equal(low.cpu(), values.to(torch.int32)), numel
+                print("ok int64_to_int32", numel, flush=True)
+
+            mul = get_dynamic_nki_entry("mul")
+            count = mul._exec_count
+            a = torch.randn(1, 512, 2048, dtype=torch.bfloat16)
+            b = torch.randn(1, 512, 2048, dtype=torch.bfloat16)
+            torch.testing.assert_close((a.to("neuron") * b.to("neuron")).cpu(), a * b)
+            assert mul._exec_count > count, "mul did not run the dynamic kernel"
+            print("PASS")
+        """
+        env = _cc_flags_env(global_flag=False)
+        env["PYTHONFAULTHANDLER"] = "1"
+        _run_snippet(snippet, env)
+
+    @pytest.mark.parametrize("global_flag", [False, True])
+    def test_compiler_command_has_no_repeated_flags(self, tmp_path, global_flag):
+        log = tmp_path / "neuronx-cc.log"
+        shim = tmp_path / "bin" / "neuronx-cc"
+        shim.parent.mkdir()
+        shim.write_text(
+            f'#!/bin/bash\necho "$*" >> {log}\nexec {shutil.which("neuronx-cc")} "$@"\n'
+        )
+        shim.chmod(0o755)
+        snippet = """
+            import sys
+            import torch
+            import torch_neuronx
+
+            def step(name):
+                with open(sys.argv[1], "a") as f:
+                    f.write(f"# {name}\\n")
+
+            a = torch.randn(64, 96)
+            idx = torch.tensor([0, 5, 63])
+            step("xla")
+            out = torch.index_select(a.to("neuron"), 0, idx.to("neuron"))
+            torch.testing.assert_close(out.cpu(), a[idx])
+            step("compile")
+            fn = torch.compile(lambda x: torch.sin(x) * 2, backend="neuron")
+            torch.testing.assert_close(fn(a.to("neuron")).cpu(), torch.sin(a) * 2)
+            step("adapter")
+            values = torch.randint(-(2**40), 2**40, (1000,), dtype=torch.int64)
+            assert torch.equal(values.to("neuron").to(torch.int32).cpu(), values.to(torch.int32))
+            print("PASS")
+        """
+        env = _cc_flags_env(global_flag)
+        env["PATH"] = f"{shim.parent}:{env['PATH']}"
+        for name in ("NEFF_CACHE_DIR", "NEFF_LOCAL_CACHE_DIR", "HLO_CACHE_DIR"):
+            env[f"TORCH_NEURONX_{name}"] = str(tmp_path / name)
+        _run_snippet(snippet, env, str(log))
+
+        commands = {}
+        step = None
+        for line in log.read_text().splitlines():
+            if line.startswith("# "):
+                step = line[2:]
+            elif line.startswith("compile "):
+                commands.setdefault(step, []).append(line.split())
+        assert set(commands) == {"xla", "compile", "adapter"}, commands
+        for step, cmds in commands.items():
+            for cmd in cmds:
+                names = [arg.split("=")[0] for arg in cmd if arg.startswith("-")]
+                assert len(names) == len(set(names)), f"{step}: {' '.join(cmd)}"
+                if global_flag:
+                    assert _BOUND_CHECK_FLAG in cmd, f"{step}: {' '.join(cmd)}"
+                elif step != "adapter":
+                    assert _BOUND_CHECK_FLAG not in cmd, f"{step}: {' '.join(cmd)}"
+        assert any(_BOUND_CHECK_FLAG in cmd for cmd in commands["adapter"]), commands["adapter"]
+
+
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+@pytest.mark.needs_process_isolation(reason="Starts a Neuron subprocess that needs its own core.")
+@pytest.mark.multi_device
+class TestRowScatterBoundCheck:
+    """n <= T: the row scatter-add checks its index in a NEFF of its own, which keeps the compiler
+    gather/scatter bound check that the row kernel NEFF turns off."""
+
+    @pytest.mark.skipif(
+        _BOUND_CHECK_FLAG in os.environ.get("NEURON_CC_FLAGS", ""),
+        reason="NEURON_CC_FLAGS removes the device bound check",
+    )
+    @pytest.mark.parametrize("dynamic", [False, True], ids=["default", "dynamic"])
+    def test_out_of_range_index_stays_in_self(self, dynamic):
+        """n <= T, out-of-range index: the call raises and no update lands in the tensors around
+        self, with and without dynamic NKI kernels. A valid call first keeps the bad call from
+        syncing before the kernel runs."""
+        snippet = """
+            import torch
+            import torch_neuronx
+
+            T, H, n = 1024, 256, 512
+            src = torch.ones(n, H).to("neuron")
+            for op in ("scatter_add_", "index_put_"):
+                def call(base, idx):
+                    if op == "scatter_add_":
+                        return base.scatter_add_(0, idx.unsqueeze(1).expand(n, H), src)
+                    return base.index_put_((idx,), src, accumulate=True)
+
+                idx = torch.randperm(T)[:n]
+                call(torch.zeros(T, H).to("neuron"), idx.to("neuron"))
+                torch_neuronx.synchronize()
+                idx[:8] = torch.arange(T, T + 8)
+                near = [torch.zeros(T, H).to("neuron") for _ in range(4)]
+                base = torch.zeros(T, H).to("neuron")
+                near += [torch.zeros(T, H).to("neuron") for _ in range(4)]
+                try:
+                    call(base, idx.to("neuron"))
+                    base.cpu()
+                    raise AssertionError(f"{op}: no error")
+                except (IndexError, RuntimeError):
+                    pass
+                torch_neuronx.synchronize()
+                assert not any(t.cpu().any() for t in near), op
+            print("PASS")
+        """
+        env = _cc_flags_env(global_flag=False)
+        env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1" if dynamic else "0"
+        _run_snippet(snippet, env)
+
+    def test_bound_check_neff_keeps_compiler_check(self, tmp_path):
+        log = tmp_path / "neuronx-cc.log"
+        shim = tmp_path / "bin" / "neuronx-cc"
+        shim.parent.mkdir()
+        shim.write_text(
+            f'#!/bin/bash\necho "$*" >> {log}\nexec {shutil.which("neuronx-cc")} "$@"\n'
+        )
+        shim.chmod(0o755)
+        snippet = """
+            import sys
+            import torch
+            import torch_neuronx
+            from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import (
+                get_dynamic_nki_entry,
+            )
+
+            def step(name):
+                with open(sys.argv[1], "a") as f:
+                    f.write(f"# {name}\\n")
+
+            T, H, n = 1024, 256, 512
+            base = torch.zeros(T, H).to("neuron")
+            src = torch.ones(n, H).to("neuron")
+            entry = get_dynamic_nki_entry("scatter_add_")
+            idx = torch.randperm(T)[:n].to(torch.int32)
+            step("rows")
+            base.scatter_add_(0, idx.to("neuron").unsqueeze(1).expand(n, H), src)
+            torch_neuronx.synchronize()
+            assert entry._exec_count == 1, entry._exec_count
+            ref = torch.zeros(T, H).index_add(0, idx.long(), torch.ones(n, H))
+            assert torch.equal(base.cpu(), ref)
+            step("out_of_range")
+            idx[7] = T
+            try:
+                base.scatter_add_(0, idx.to("neuron").unsqueeze(1).expand(n, H), src)
+                base.cpu()
+            except (IndexError, RuntimeError):
+                print("PASS")
+        """
+        env = _cc_flags_env(global_flag=False)
+        env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1"
+        env["PATH"] = f"{shim.parent}:{env['PATH']}"
+        for name in ("NEFF_CACHE_DIR", "NEFF_LOCAL_CACHE_DIR", "HLO_CACHE_DIR"):
+            env[f"TORCH_NEURONX_{name}"] = str(tmp_path / name)
+        _run_snippet(snippet, env, str(log))
+
+        commands = {}
+        step = None
+        for line in log.read_text().splitlines():
+            if line.startswith("# "):
+                step = line[2:]
+            elif line.startswith("compile "):
+                commands.setdefault(step, []).append(line.split())
+        rows = commands["rows"]
+        # The row kernel compiles as an adapter NEFF with the flag. The check compiles on the eager
+        # path, whose commands carry --internal-disable-fma-on-ios.
+        adapter = [cmd for cmd in rows if _BOUND_CHECK_FLAG in cmd]
+        checks = [cmd for cmd in rows if "--internal-disable-fma-on-ios" in cmd]
+        assert len(adapter) == 1, rows
+        assert len(checks) == 1, rows
+        assert _BOUND_CHECK_FLAG not in checks[0], checks[0]
+        assert "out_of_range" not in commands, commands["out_of_range"]
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Dynamic block-strided gather (column-slice copy without recompilation)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@pytest.mark.skipif(not _FLAG_ON, reason="TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS != 1")
+@pytest.mark.skipif(not _DYN_ON, reason="dynamic NKI kernels are off")
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+@pytest.mark.needs_process_isolation(reason="Starts a Neuron subprocess that needs its own core.")
+@pytest.mark.multi_device
+class TestDynamicKernelInCompiledFrame:
+    def test_eager_op_in_compiled_frame(self):
+        """An op that runs eagerly in a torch.compile frame runs its dynamic kernel, with strict
+        fallback on. A fresh process makes the kernel compile cold, as in a model run."""
+        snippet = """
+            import torch
+            import torch_neuronx
+            from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import (
+                get_dynamic_nki_entry,
+            )
+
+            def execs(name):
+                return get_dynamic_nki_entry(name)._exec_count
+
+            @torch.compile(backend="neuron")
+            def masked_rows(x, mask):
+                return (x * 2)[mask] + 1
+
+            x = torch.randn(256, 64)
+            mask = torch.arange(256) % 6 == 0
+            before = execs("index")
+            got = masked_rows(x.to("neuron"), mask.to("neuron"))
+            torch.testing.assert_close(got.cpu(), (x * 2)[mask] + 1)
+            assert execs("index") > before, "x[mask] did not run the dynamic kernel"
+
+            @torch.compiler.disable(recursive=False)
+            def gather_scatter(x, idx, base, rows, src):
+                return x[idx], base.index_add_(0, rows, src)
+
+            @torch.compile(backend="neuron")
+            def step(x, idx, base, rows, src):
+                gathered, added = gather_scatter(x * 2, idx, base, rows, src)
+                return gathered + 1, added * 2
+
+            x2 = torch.randn(512, 32)
+            idx = torch.randperm(512)[:100]
+            T, H = 1024, 1024
+            rows = torch.arange(T).repeat(2)[torch.randperm(2 * T)]
+            src = torch.randn(2 * T, H)
+            base = torch.randn(T, H)
+            ref_added = base.clone().index_add_(0, rows, src) * 2
+            index_before, add_before = execs("index"), execs("index_add_")
+            args = (x2.to("neuron"), idx.to("neuron"), base.to("neuron"), rows.to("neuron"))
+            gathered, added = step(*args, src.to("neuron"))
+            torch.testing.assert_close(gathered.cpu(), x2[idx] * 2 + 1)
+            torch.testing.assert_close(added.cpu(), ref_added, rtol=1e-4, atol=1e-4)
+            assert execs("index") > index_before, "x[idx] did not run the dynamic kernel"
+            assert execs("index_add_") > add_before, "index_add_ did not run the dynamic kernel"
+            print("PASS")
+        """
+        env = os.environ.copy()
+        env["TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS"] = "1"
+        _run_snippet(snippet, env)
+
+
+@pytest.mark.skipif(not _FLAG_ON, reason=_FLAG_OFF_REASON)
 class TestDynamicBlockStridedGather:
     """Tests for the dynamic block-strided gather kernel.
 
@@ -2433,14 +3880,35 @@ def _gmm_ragged_offs(total, g, kind, seed=0):
 
 @pytest.mark.skipif(
     not _FLAG_ON,
-    reason="dynamic NKI disabled — export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run",
+    reason=_FLAG_OFF_REASON,
 )
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
 class TestGroupedMMRagged:
     """Pad-free grouped_mm: arbitrary offs, no alignment requirement.
 
-    The aligned path is covered by test_grouped_mm.py, which runs with the flag off.
+    The aligned path is covered by test_grouped_mm.py.
     """
+
+    @pytest.mark.parametrize("form", ["2d3d", "2d2d"])
+    def test_declined_shape_runs_on_the_padded_lowering(self, form):
+        """A shape that the ragged kernels decline must run on the padded lowering: 2Dx3D with
+        fewer rows than one tile, 2Dx2D with one group."""
+        from torch_neuronx.python_ops.grouped_mm import ragged_grouped_mm_supported
+
+        torch.manual_seed(0)
+        if form == "2d3d":
+            offs = torch.tensor([32, 64], dtype=torch.int32)
+            a, b = torch.randn(64, 128), torch.randn(2, 128, 256)
+        else:
+            offs = torch.tensor([256], dtype=torch.int32)
+            a, b = torch.randn(128, 256), torch.randn(256, 512)
+        a, b = a.to(torch.bfloat16), b.to(torch.bfloat16)
+        assert not ragged_grouped_mm_supported(a, b, offs)
+        ref = torch._grouped_mm(a.float(), b.float(), offs)
+        with track_neuron_ops():
+            got = torch._grouped_mm(a.to("neuron"), b.to("neuron"), offs.to("neuron"))
+            assert_op_runs_on_neuron("aten::_grouped_mm")
+        torch.testing.assert_close(got.float().cpu(), ref, rtol=1.6e-2, atol=1e-2)
 
     @pytest.mark.parametrize("kind", _GMM_RAGGED_KINDS)
     @pytest.mark.parametrize("r, d1, d2, g", _GMM_RAGGED_CASES)
@@ -2634,3 +4102,1193 @@ class TestGroupedMMRagged:
 
         got = _recompiling_ops(step, warm_seed=1, probe_seeds=(5, 9, 13))
         assert not got, f"routing change must not recompile, got {sorted(got)}"
+
+
+@pytest.mark.skipif(
+    not _DYN_ON,
+    reason=_FLAG_OFF_REASON,
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestRowSplitPow2:
+    """Power-of-two-numel add / sub / mul / last-dim sum run as two row parts; results match CPU."""
+
+    @pytest.fixture(autouse=True)
+    def _small_threshold(self, shape_gate):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import row_split
+
+        shape_gate(row_split, "POW2_SPLIT_MIN", 1 << 16)
+        torch.manual_seed(0)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            "mul_same",
+            "mul_rows",
+            "mul_rows_swapped",
+            "add",
+            "add_alpha",
+            "sub_alpha",
+            "mul_out",
+            "mul_3d",
+        ],
+    )
+    def test_binary(self, dtype, form):
+        shape = (64, 32, 64) if form == "mul_3d" else (512, 256)
+        x = torch.randn(shape).to(dtype)
+        y = torch.randn(shape).to(dtype)
+        s = torch.rand(*shape[:-1], 1).to(dtype)
+        fns = {
+            "mul_same": (lambda a, b, c: a * b, "mul"),
+            "mul_rows": (lambda a, b, c: a * c, "mul"),
+            "mul_rows_swapped": (lambda a, b, c: c * a, "mul"),
+            "add": (lambda a, b, c: a + b, "add"),
+            "add_alpha": (lambda a, b, c: torch.add(a, b, alpha=2), "add"),
+            "sub_alpha": (lambda a, b, c: torch.sub(a, b, alpha=0.5), "sub"),
+            "mul_out": (lambda a, b, c: torch.mul(a, b, out=torch.empty_like(a)), "mul"),
+            "mul_3d": (lambda a, b, c: a * c, "mul"),
+        }
+        fn, op = fns[form]
+        ref = fn(x, y, s)
+        dev = [t.to("neuron") for t in (x, y, s)]
+        with _assert_dynamic_ran(f"{op}_row_split"):
+            got = fn(*dev).cpu()
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("keepdim", [True, False])
+    def test_sum_last_dim(self, dtype, keepdim):
+        x = torch.randn(512, 256).to(dtype)
+        with _assert_dynamic_ran("sum_row_split"):
+            got = x.to("neuron").sum(-1, keepdim=keepdim).cpu()
+        ref = x.float().sum(-1, keepdim=keepdim)
+        rtol, atol = _TOL[dtype]
+        torch.testing.assert_close(got.float(), ref, rtol=rtol, atol=atol * 16)
+
+    def test_declines(self):
+        cases = [
+            (torch.randn(512, 255), torch.randn(512, 255)),  # numel not a power of two
+            (torch.randn(4, 128, 128), torch.randn(4, 128, 128)),  # dim 0 too short to split
+            (torch.randn(512, 256), torch.randn(1, 256)),  # dim-0 broadcast
+            (torch.randn(512, 256), torch.randn(512, 256).bfloat16()),  # mixed dtypes promote
+            (torch.randn(256, 512).t(), torch.randn(512, 256)),  # non-contiguous operand
+        ]
+        for a, b in cases:
+            with _assert_dynamic_skipped("mul_row_split"):
+                got = (a.to("neuron") * b.to("neuron")).cpu()
+            torch.testing.assert_close(got, a * b)
+        a, b = torch.randn(512, 256), torch.randn(512, 256)
+        out = torch.empty(256, 512, device="neuron").t()
+        with _assert_dynamic_skipped("mul_row_split"):
+            torch.mul(a.to("neuron"), b.to("neuron"), out=out)
+        torch.testing.assert_close(out.cpu(), a * b)
+        x = torch.randn(512, 256)
+        with _assert_dynamic_skipped("sum_row_split"):
+            torch.testing.assert_close(x.to("neuron").sum(0).cpu(), x.sum(0), rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "shape,split",
+        [
+            ((256, 256), True),
+            ((512, 256), True),
+            ((32, 2048), True),
+            ((128, 256), False),
+            ((256, 255), False),
+            ((65536,), False),
+        ],
+        ids=["at_min", "past_min", "dim0_32", "below_min", "not_pow2", "rank1"],
+    )
+    def test_threshold(self, shape, split):
+        x, s = torch.randn(shape), torch.rand(*shape[:-1], 1)
+        check = _assert_dynamic_ran if split else _assert_dynamic_skipped
+        with check("mul_row_split"):
+            got = (x.to("neuron") * s.to("neuron")).cpu()
+        torch.testing.assert_close(got, x * s, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("rows,execs", [(512, 1), (1024, 2)], ids=["one_split", "nested"])
+    def test_short_part_on_the_cliff_splits_again(self, rows, execs):
+        x, s = torch.randn(rows, 1024), torch.rand(rows, 1)
+        with _assert_dynamic_ran("mul_row_split") as e:
+            before = e._exec_count
+            got = (x.to("neuron") * s.to("neuron")).cpu()
+            assert e._exec_count - before == execs
+        torch.testing.assert_close(got, x * s, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "op,fn",
+        [
+            ("mul", lambda x, s: (x * 8).int() * (s * 8).int()),
+            ("mul", lambda x, s: x * x[0]),
+            ("mul", lambda x, s: x * x.t().contiguous().t()),
+            ("add", lambda x, s: s + x),
+            ("sum", lambda x, s: x.sum(-1, dtype=torch.float32)),
+            ("sum", lambda x, s: x.sum()),
+        ],
+        ids=["int32", "rank1_operand", "strided_second", "add_small_first", "sum_dtype", "sum_all"],
+    )
+    def test_gate_declines(self, op, fn):
+        x, s = torch.randn(512, 256), torch.rand(512, 1)
+        with _assert_dynamic_skipped(f"{op}_row_split"):
+            got = fn(x.to("neuron"), s.to("neuron")).cpu()
+        torch.testing.assert_close(got, fn(x, s), rtol=1e-4, atol=1e-4)
+
+    def test_combine_autograd(self):
+        """The MoE combine ``(x.float() * s[:, None]).to(x.dtype)``, forward and backward."""
+        x = torch.randn(512, 256).bfloat16()
+        s = torch.rand(512)
+        go = torch.randn(512, 256).bfloat16()
+        res = {}
+        for dev in ("cpu", "neuron"):
+            xr = x.clone().to(dev).requires_grad_(True)
+            sr = s.clone().to(dev).requires_grad_(True)
+            y = (xr.to(torch.float32) * sr.reshape(-1, 1)).to(torch.bfloat16)
+            y.backward(go.to(dev))
+            res[dev] = (y.detach().cpu(), xr.grad.cpu(), sr.grad.cpu())
+        torch.testing.assert_close(res["neuron"][0], res["cpu"][0], rtol=0, atol=0)
+        torch.testing.assert_close(res["neuron"][1], res["cpu"][1], rtol=0, atol=0)
+        torch.testing.assert_close(res["neuron"][2], res["cpu"][2], rtol=1e-5, atol=1e-4)
+
+    def test_in_place_and_resized_out_decline(self, monkeypatch):
+        a, b = torch.randn(512, 256), torch.randn(512, 256)
+        x = a.to("neuron")
+        with _assert_dynamic_skipped("mul_row_split"):
+            x.mul_(b.to("neuron"))
+        torch.testing.assert_close(x.cpu(), a * b)
+        # Keep the plain dynamic add off: it cannot resize out= either.
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "1")
+        out = torch.empty(0, device="neuron")
+        with _assert_dynamic_skipped("add_row_split"):
+            torch.add(a.to("neuron"), b.to("neuron"), out=out)
+        assert out.shape == (512, 256)
+        torch.testing.assert_close(out.cpu(), a + b)
+
+    @pytest.mark.parametrize(
+        "op,shape,fn",
+        [
+            ("mul", (16, 4096), lambda x, y: x * y),
+            ("sum", (64, 32, 64), lambda x, y: x.sum(-1)),
+        ],
+        ids=["mul_short_dim0", "sum_rank3"],
+    )
+    def test_decline_falls_through_to_plain_entry(self, monkeypatch, op, shape, fn):
+        """A cliff call the split declines runs the plain dynamic entry, as without the split."""
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "0")
+        x, y = torch.randn(shape), torch.randn(shape)
+        with _assert_dynamic_skipped(f"{op}_row_split"), _assert_dynamic_ran(op):
+            got = fn(x.to("neuron"), y.to("neuron")).cpu()
+        torch.testing.assert_close(got, fn(x, y), rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "form",
+        ["mul_rows", "mul_same", "add_alpha", "sub", "sum_keepdim"],
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=lambda d: _DTYPE_ID[d])
+    def test_bitwise_equal_to_unsplit(self, dtype, form):
+        x = torch.randn(512, 256)
+        x[0, :4] = torch.tensor([float("inf"), float("-inf"), float("nan"), -0.0])
+        x, y, s = x.to(dtype), torch.randn(512, 256).to(dtype), torch.rand(512, 1).to(dtype)
+        s[1] = float("inf")
+        fns = {
+            "mul_rows": (lambda a, b, c: a * c, "mul"),
+            "mul_same": (lambda a, b, c: a * b, "mul"),
+            "add_alpha": (lambda a, b, c: torch.add(a, b, alpha=0.5), "add"),
+            "sub": (lambda a, b, c: a - b, "sub"),
+            "sum_keepdim": (lambda a, b, c: a.sum(-1, keepdim=True), "sum"),
+        }
+        fn, op = fns[form]
+        dev = [t.to("neuron") for t in (x, y, s)]
+        with _static_lowering():
+            ref = fn(*dev).cpu()
+        with _assert_dynamic_ran(f"{op}_row_split"):
+            got = fn(*dev).cpu()
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        bits = torch.int32 if dtype == torch.float32 else torch.int16
+        assert torch.equal(got.view(bits), ref.view(bits))
+
+
+@pytest.mark.skipif(
+    not _DYN_ON,
+    reason="dynamic NKI is disabled. Export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run.",
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestRowSplitGate:
+    """The row split takes exactly the power-of-two cliff shapes at the real threshold."""
+
+    @staticmethod
+    def _empty(*shape, dtype=torch.float32):
+        return torch.empty(shape, dtype=dtype, device="neuron")
+
+    def test_is_pow2_cliff(self):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters.row_split import (
+            POW2_SPLIT_MIN,
+            is_pow2_cliff,
+        )
+
+        assert POW2_SPLIT_MIN == 1 << 27
+        e = self._empty
+        assert is_pow2_cliff(e(65536, 2048))
+        assert is_pow2_cliff(e(131072, 2048, dtype=torch.bfloat16))
+        assert is_pow2_cliff(e(65536, 2048, dtype=torch.float16))
+        assert is_pow2_cliff(e(64, 1024, 2048))
+        assert not is_pow2_cliff(e(32768, 2048))  # 2^26
+        assert not is_pow2_cliff(e(65535, 2048))
+        assert not is_pow2_cliff(e(131072, 2040))
+        assert not is_pow2_cliff(e(1 << 27))  # rank 1
+        assert not is_pow2_cliff(e(65536, 2048, dtype=torch.int32))
+        assert not is_pow2_cliff(e(2048, 65536).t())
+        assert not is_pow2_cliff(torch.empty(65536, 2048))
+
+    def test_binary_gate(self):
+        e = self._empty
+        x = e(65536, 2048)
+        mul, add = _entry("mul_row_split"), _entry("add_row_split")
+        assert mul.can_handle(x, e(65536, 2048))
+        assert mul.can_handle(x, e(65536, 1))
+        assert mul.can_handle(e(65536, 1), x)
+        assert add.can_handle(x, e(65536, 1), alpha=2)
+        assert not add.can_handle(e(65536, 1), x)
+        assert not mul.can_handle(x, e(1, 2048))
+        assert not mul.can_handle(x, e(2048))
+        assert not mul.can_handle(x, e(65536, 1, dtype=torch.bfloat16))
+        assert not mul.can_handle(x, 2.0)
+        assert not mul.can_handle(x, e(2048, 65536).t())
+        assert mul.can_handle(x, x, out=e(65536, 2048))
+        assert not mul.can_handle(x, x, out=e(0))
+        assert not mul.can_handle(x, x, out=e(2048, 65536).t())
+
+    def test_sum_gate(self):
+        e = self._empty
+        x = e(65536, 2048)
+        s = _entry("sum_row_split")
+        assert s.can_handle(x, [-1])
+        assert s.can_handle(x, [1], True)
+        assert s.can_handle(x, [1], True, out=e(65536, 1))
+        assert not s.can_handle(x, [0])
+        assert not s.can_handle(x, [-1], dtype=torch.float32)
+        assert not s.can_handle(x, None)
+        assert not s.can_handle(e(64, 1024, 2048), [-1])
+        assert not s.can_handle(x, [-1], out=e(65536, 1))
+
+    def test_cliff_shape_bitwise_equal_to_unsplit(self):
+        x = torch.randn(65536, 2048).bfloat16().to("neuron")
+        s = torch.rand(65536, 1).bfloat16().to("neuron")
+        with _static_lowering():
+            ref = (x * s).cpu()
+        with _assert_dynamic_ran("mul_row_split"):
+            got = (x * s).cpu()
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not _DYN_ON,
+    reason="dynamic NKI is disabled. Export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run.",
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestAlignedCliff:
+    """Byte-aligned cliff shapes (not a power-of-two numel): mul / add / sub split, in-place add_
+    splits, and a row index runs as index_select. Thresholds are lowered so the shapes are small;
+    the power-of-two branch is switched off so only the aligned branch can fire."""
+
+    @pytest.fixture(autouse=True)
+    def _small_thresholds(self, shape_gate):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import row_split
+
+        shape_gate(row_split, "POW2_SPLIT_MIN", 1 << 40)
+        shape_gate(row_split, "CLIFF_MIN_BYTES", 1 << 19)
+        shape_gate(row_split, "CLIFF_ALIGN_BYTES", 1 << 18)
+        torch.manual_seed(0)
+
+    @staticmethod
+    def _rows(dtype):
+        # 3 * 2^18 bytes in either dtype width
+        return 192 if dtype == torch.float32 else 384
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize(
+        "form", ["mul_rows", "mul_rows_swapped", "mul_same", "add_alpha", "sub"]
+    )
+    def test_binary_bitwise(self, dtype, form):
+        m = self._rows(dtype)
+        x = torch.randn(m, 1024)
+        x[0, :4] = torch.tensor([float("inf"), float("-inf"), float("nan"), -0.0])
+        x, y, s = x.to(dtype), torch.randn(m, 1024).to(dtype), torch.rand(m, 1).to(dtype)
+        fns = {
+            "mul_rows": (lambda a, b, c: a * c, "mul"),
+            "mul_rows_swapped": (lambda a, b, c: c * a, "mul"),
+            "mul_same": (lambda a, b, c: a * b, "mul"),
+            "add_alpha": (lambda a, b, c: torch.add(a, b, alpha=0.5), "add"),
+            "sub": (lambda a, b, c: a - b, "sub"),
+        }
+        fn, op = fns[form]
+        dev = [t.to("neuron") for t in (x, y, s)]
+        with _static_lowering():
+            ref = fn(*dev).cpu()
+        with _assert_dynamic_ran(f"{op}_row_split"):
+            got = fn(*dev).cpu()
+        bits = torch.int32 if dtype == torch.float32 else torch.int16
+        assert got.shape == ref.shape and torch.equal(got.view(bits), ref.view(bits))
+        torch.testing.assert_close(got, fn(x, y, s), rtol=0, atol=0, equal_nan=True)
+
+    def test_sum_stays_unsplit(self):
+        """A split fp32 sum is not bitwise equal to the unsplit one, so sum keeps the power-of-two
+        rule only."""
+        x = torch.randn(self._rows(torch.float32), 1024)
+        with _assert_dynamic_skipped("sum_row_split"):
+            got = x.to("neuron").sum(-1, keepdim=True).cpu()
+        torch.testing.assert_close(got, x.sum(-1, keepdim=True), rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "rows,split",
+        [(128, True), (320, True), (64, False), (160, False), (200, False)],
+        ids=["at_min_2^19", "aligned_5x2^18", "below_min", "unaligned_5x2^17", "unaligned_rows"],
+    )
+    def test_threshold(self, rows, split):
+        x, s = torch.randn(rows, 1024), torch.rand(rows, 1)
+        check = _assert_dynamic_ran if split else _assert_dynamic_skipped
+        with check("mul_row_split"):
+            got = (x.to("neuron") * s.to("neuron")).cpu()
+        torch.testing.assert_close(got, x * s, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("rows", [24, 40], ids=["under_32_rows", "rows_not_multiple_of_16"])
+    def test_aligned_rows_without_cut_decline(self, rows):
+        """An aligned byte size whose row count cannot split keeps the default lowering."""
+        x, s = torch.randn(rows, 16384), torch.rand(rows, 1)
+        with _assert_dynamic_skipped("mul_row_split"):
+            got = (x.to("neuron") * s.to("neuron")).cpu()
+        torch.testing.assert_close(got, x * s, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("rows,split", [(128, True), (64, False)], ids=["at_min", "below_min"])
+    def test_add_inplace_threshold(self, rows, split):
+        a, b = torch.randn(rows, 1024), torch.randn(rows, 1024)
+        x = a.to("neuron")
+        check = _assert_dynamic_ran if split else _assert_dynamic_skipped
+        with check("add_inplace_row_split"):
+            x.add_(b.to("neuron"))
+        torch.testing.assert_close(x.cpu(), a + b, rtol=0, atol=0)
+
+    def test_add_inplace_partial_overlap_declines(self):
+        """other in the same storage at another offset is a partial overlap with self."""
+        m = self._rows(torch.float32)
+        buf = torch.randn(m + 16, 1024).to("neuron")
+        x, y = buf[:m], buf[16 : m + 16]
+        assert x.is_contiguous() and y.is_contiguous()
+        with _assert_dynamic_skipped("add_inplace_row_split"), contextlib.suppress(RuntimeError):
+            x.add_(y)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("form", ["same", "rows", "alpha", "self"])
+    def test_add_inplace(self, dtype, form):
+        m = self._rows(dtype)
+        a, b, s = (
+            torch.randn(m, 1024).to(dtype),
+            torch.randn(m, 1024).to(dtype),
+            torch.rand(m, 1).to(dtype),
+        )
+        fns = {
+            "same": lambda x, y, z: x.add_(y),
+            "rows": lambda x, y, z: x.add_(z),
+            "alpha": lambda x, y, z: x.add_(y, alpha=-2),
+            "self": lambda x, y, z: x.add_(x),
+        }
+        fn = fns[form]
+        with _static_lowering():
+            ref = fn(a.to("neuron"), b.to("neuron"), s.to("neuron")).cpu()
+        x = a.to("neuron")
+        ptr = x.data_ptr()
+        with _assert_dynamic_ran("add_inplace_row_split"):
+            ret = fn(x, b.to("neuron"), s.to("neuron"))
+        assert ret.data_ptr() == ptr and x.data_ptr() == ptr
+        bits = torch.int32 if dtype == torch.float32 else torch.int16
+        assert torch.equal(x.cpu().view(bits), ref.view(bits))
+        torch.testing.assert_close(x.cpu(), fn(a.clone(), b, s), rtol=0, atol=0)
+
+    def test_add_inplace_declines(self):
+        m = self._rows(torch.float32)
+        a, b = torch.randn(m, 1024), torch.randn(m, 1024)
+        cases = [
+            (lambda: torch.randn(1024, m).to("neuron").t(), lambda: b.to("neuron")),  # strided self
+            (
+                lambda: torch.randn(160, 1024).to("neuron"),
+                lambda: torch.randn(160, 1024).to("neuron"),
+            ),  # off the cliff
+            (lambda: a.to("neuron"), lambda: b.bfloat16().to("neuron")),  # mixed dtype
+        ]
+        for mk_x, mk_y in cases:
+            x, y = mk_x(), mk_y()
+            ref = x.cpu() + y.cpu()
+            with _assert_dynamic_skipped("add_inplace_row_split"):
+                x.add_(y)
+            torch.testing.assert_close(x.cpu(), ref, rtol=1e-2, atol=1e-2)
+        x = a.to("neuron")
+        with _assert_dynamic_skipped("add_inplace_row_split"):
+            x.add_(1.5)
+        torch.testing.assert_close(x.cpu(), a + 1.5)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("idx_dtype", [torch.int64, torch.int32], ids=["i64", "i32"])
+    def test_index_select_route(self, dtype, idx_dtype):
+        T, H = 64, 1024  # noqa: N806
+        n = self._rows(dtype)
+        x = torch.randn(T, H).to(dtype)
+        x[3, :3] = torch.tensor([float("inf"), float("nan"), -0.0]).to(dtype)
+        idx = torch.randint(0, T, (n,)).to(idx_dtype)
+        with _assert_dynamic_ran("index_select_cliff"):
+            got = x.to("neuron")[idx.to("neuron")].cpu()
+        assert got.dtype == dtype and got.shape == (n, H)
+        torch.testing.assert_close(got, x[idx], rtol=0, atol=0, equal_nan=True)
+
+    def test_index_select_route_at_min(self):
+        """128 rows of fp32 [*, 1024] = 2^19 bytes, the smallest aligned cliff size."""
+        x, idx = torch.randn(64, 1024), torch.randint(0, 64, (128,))
+        with _assert_dynamic_ran("index_select_cliff"):
+            got = x.to("neuron")[idx.to("neuron")].cpu()
+        torch.testing.assert_close(got, x[idx], rtol=0, atol=0)
+
+    def test_index_select_route_negative_and_rank3(self):
+        T = 64  # noqa: N806
+        x = torch.randn(T, 4, 256)
+        idx = torch.randint(-T, T, (192,))
+        with _assert_dynamic_ran("index_select_cliff"):
+            got = x.to("neuron")[idx.to("neuron")].cpu()
+        torch.testing.assert_close(got, x[idx], rtol=0, atol=0)
+
+    @pytest.mark.parametrize("bad", ["below_minus_rows", "at_rows"])
+    def test_index_select_route_out_of_range_raises(self, bad):
+        """An index outside [-T, T) raises IndexError, as on the default lowering."""
+        T = 64  # noqa: N806
+        x = torch.randn(T, 4, 256)
+        idx = torch.randint(0, T, (192,))
+        idx[7] = -T - 1 if bad == "below_minus_rows" else T
+        assert _entry("index_select_cliff").can_handle(x.to("neuron"), [idx.to("neuron")])
+        with pytest.raises(IndexError):
+            x.to("neuron")[idx.to("neuron")].cpu()
+
+    def test_binary_out_partial_overlap_declines(self):
+        """An out= in the storage of an input at another offset declines; out=input still splits."""
+        m = self._rows(torch.float32)
+        a, b = torch.randn(m + 16, 1024), torch.randn(m, 1024)
+        buf, bd = a.to("neuron"), b.to("neuron")
+        with _assert_dynamic_skipped("mul_row_split"), contextlib.suppress(RuntimeError):
+            torch.mul(buf[:m], bd, out=buf[16 : m + 16])
+        x = a[:m].clone().to("neuron")
+        with _assert_dynamic_ran("mul_row_split"):
+            torch.mul(x, bd, out=x)
+        torch.testing.assert_close(x.cpu(), a[:m] * b, rtol=0, atol=0)
+
+    def test_index_select_route_autograd(self):
+        x = torch.randn(64, 512)
+        idx = torch.randint(0, 64, (384,))  # 3 * 2^18 bytes, a shape no other case traces
+        go = torch.randn(384, 512)
+        xd = x.to("neuron").requires_grad_(True)
+        with _assert_dynamic_ran("index_select_cliff"):
+            y = xd[idx.to("neuron")]
+        y.backward(go.to("neuron"))
+        xc = x.clone().requires_grad_(True)
+        xc[idx].backward(go)
+        torch.testing.assert_close(y.detach().cpu(), x[idx], rtol=0, atol=0)
+        torch.testing.assert_close(xd.grad.cpu(), xc.grad, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.parametrize(
+        "form",
+        [
+            "unaligned",
+            "below_min",
+            "dim1",
+            "two_indices",
+            "bool_mask",
+            "rank1_self",
+            "int_self",
+            "empty_index",
+            "empty_self",
+        ],
+    )
+    def test_index_declines(self, form):
+        x = torch.randn(64, 1024)
+        i = torch.randint(0, 64, (192,))
+        fns = {
+            "unaligned": lambda t, j: t[j[:160]],
+            "below_min": lambda t, j: t[j[:64]],  # 2^18 bytes: aligned, below CLIFF_MIN_BYTES
+            "empty_index": lambda t, j: t[j[:0]],
+            "empty_self": lambda t, j: t[:0][j[:0]],
+            "dim1": lambda t, j: t[:, j % 1024],
+            "two_indices": lambda t, j: t[j, j],
+            "bool_mask": lambda t, j: t[t[:, 0] > 0],
+            "rank1_self": lambda t, j: t.reshape(-1)[j],
+            "int_self": lambda t, j: (t * 8).int()[j],
+        }
+        fn = fns[form]
+        with _assert_dynamic_skipped("index_select_cliff"):
+            got = fn(x.to("neuron"), i.to("neuron")).cpu()
+        torch.testing.assert_close(got, fn(x, i), rtol=0, atol=0)
+
+    def test_index_gate_declines_cpu_index(self):
+        """aten.index moves a CPU index to the device before dispatch, so test the gate itself."""
+        x = torch.empty(192, 1024, device="neuron")
+        i = torch.randint(0, 192, (192,))
+        can = _entry("index_select_cliff").can_handle
+        assert can(x, [i.to("neuron")])
+        assert not can(x, [i])
+
+    def test_index_pow2_branch(self, shape_gate):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import row_split
+
+        shape_gate(row_split, "POW2_SPLIT_MIN", 1 << 16)
+        shape_gate(row_split, "CLIFF_MIN_BYTES", 1 << 40)
+        x, idx = torch.randn(64, 256), torch.randint(0, 64, (256,))  # 2^16 elements
+        with _assert_dynamic_ran("index_select_cliff"):
+            got = x.to("neuron")[idx.to("neuron")].cpu()
+        torch.testing.assert_close(got, x[idx], rtol=0, atol=0)
+        with _assert_dynamic_skipped("index_select_cliff"):
+            got = x.to("neuron")[idx[:255].to("neuron")].cpu()
+        torch.testing.assert_close(got, x[idx[:255]], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not _DYN_ON,
+    reason="dynamic NKI is disabled. Export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run.",
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestAlignedCliffReal:
+    """The real thresholds: the gate on model shapes, and one model-size run per new branch."""
+
+    @staticmethod
+    def _empty(*shape, dtype=torch.float32):
+        return torch.empty(shape, dtype=dtype, device="neuron")
+
+    def test_is_cliff(self):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters.row_split import (
+            CLIFF_ALIGN_BYTES,
+            CLIFF_MIN_BYTES,
+            is_cliff,
+        )
+
+        assert (CLIFF_MIN_BYTES, CLIFF_ALIGN_BYTES) == (1 << 29, 1 << 28)
+        e = self._empty
+        bf = torch.bfloat16
+        assert is_cliff(e(98304, 2048))  # 3 * 2^28 B, DeepSeek-V3 combine
+        assert is_cliff(e(163840, 2048))  # 5 * 2^28 B
+        assert is_cliff(e(196608, 2048, dtype=bf))  # 3 * 2^28 B
+        assert is_cliff(e(24576, 8192))
+        assert is_cliff(e(131072, 2048, dtype=bf))  # power of two
+        assert not is_cliff(e(98304, 2048, dtype=bf))  # 3 * 2^27 B
+        assert not is_cliff(e(81920, 2048))  # 5 * 2^27 B
+        assert not is_cliff(e(49152, 2048))  # 3 * 2^27 B
+        assert not is_cliff(e(98303, 2048))
+        assert not is_cliff(e(98304, 2048, dtype=torch.int32))
+        assert not is_cliff(e(2048, 98304).t())
+        assert not is_cliff(torch.empty(98304, 2048))
+
+    def test_index_gate(self):
+        form = _entry("index_select_cliff").can_handle
+        e = self._empty
+        x = e(16384, 2048, dtype=torch.bfloat16)
+        assert form(x, [e(131072, dtype=torch.int64)])  # Qwen3 dispatch, 2^29 B
+        assert form(e(16384, 2048), [e(98304, dtype=torch.int32)])  # fp32, 3 * 2^28 B
+        assert form(e(16384, 1024), [e(131072, dtype=torch.int64)])  # 2^27 elements
+        assert not form(x, [e(98304, dtype=torch.int64)])  # DeepSeek-V3 bf16, 3 * 2^27 B
+        assert not form(e(16384, 2880, dtype=torch.bfloat16), [e(65536, dtype=torch.int64)])
+        assert not form(x, [None, e(2048, dtype=torch.int64)])
+        assert not form(x, [e(131072, 1, dtype=torch.int64)])
+        assert not form(e(16384, 2048, dtype=torch.int32), [e(131072, dtype=torch.int64)])
+        assert not form(
+            x, [e(131072, dtype=torch.int64)], out=e(131072, 2048, dtype=torch.bfloat16)
+        )
+
+    def test_dsv3_combine_mul(self):
+        x = torch.randn(98304, 2048)
+        s = torch.rand(98304, 1)
+        with _assert_dynamic_ran("mul_row_split"):
+            got = (x.to("neuron") * s.to("neuron")).cpu()
+        assert torch.equal(got, x * s)
+
+    def test_qwen3_dispatch_index(self):
+        x = torch.randn(16384, 2048).bfloat16()
+        idx = torch.arange(16384).repeat_interleave(8)[torch.randperm(131072)]
+        with _assert_dynamic_ran("index_select_cliff"):
+            got = x.to("neuron")[idx.to("neuron")].cpu()
+        assert torch.equal(got, x[idx])
+
+    def test_aligned_add_inplace(self):
+        a, b = torch.randn(98304, 2048), torch.randn(98304, 2048)
+        x = a.to("neuron")
+        with _assert_dynamic_ran("add_inplace_row_split"):
+            x.add_(b.to("neuron"))
+        assert torch.equal(x.cpu(), a + b)
+
+    def test_pow2_add_inplace(self):
+        a, b = torch.randn(131072, 2048).bfloat16(), torch.randn(131072, 2048).bfloat16()
+        x = a.to("neuron")
+        with _assert_dynamic_ran("add_inplace_row_split"):
+            x.add_(b.to("neuron"))
+        assert torch.equal(x.cpu(), a + b)
+
+
+@pytest.mark.skipif(not _DYN_ON, reason="dynamic NKI kernels are off")
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestStridedLane:
+    """clamp and lt / gt / le / ge with a scalar on x[..., ::2] run the lane kernel, bitwise
+    equal to the default lowering and to CPU."""
+
+    _OPS: ClassVar[dict] = {
+        "clamp_max": (lambda v: v.clamp(min=None, max=7.0), "clamp"),
+        "clamp_min": (lambda v: v.clamp(min=-7.0), "clamp"),
+        "clamp_both": (lambda v: v.clamp(min=-7.0, max=7.0), "clamp"),
+        "clamp_inverted": (lambda v: v.clamp(min=3.0, max=-2.0), "clamp"),
+        "clamp_tensor_bounds": (lambda v: torch.clamp(v, max=torch.tensor(7.0)), "clamp"),
+        "clamp_out": (lambda v: torch.clamp(v, max=7.0, out=torch.empty_like(v)), "clamp"),
+        "lt": (lambda v: torch.lt(v, 7.0), "lt"),
+        "gt": (lambda v: torch.gt(v, -7.0), "gt"),
+        "le": (lambda v: torch.le(v, 7.0), "le"),
+        "ge": (lambda v: torch.ge(v, -7.0), "ge"),
+        "lt_out": (
+            lambda v: torch.lt(v, 7.0, out=torch.empty(v.shape, dtype=torch.bool, device=v.device)),
+            "lt",
+        ),
+    }
+
+    @staticmethod
+    def _src(shape, dtype):
+        x = (torch.randn(shape) * 6).to(dtype)
+        x.view(-1)[::97] = 7.0
+        x.view(-1)[1::97] = -7.0
+        x.view(-1)[2::97] = float("inf")
+        x.view(-1)[3::97] = -float("inf")
+        x.view(-1)[4::97] = -0.0
+        return x
+
+    def _check(self, x, view, fn, op):
+        ref_cpu = fn(view(x))
+        xd = x.to("neuron")
+        with _static_lowering():
+            ref_dev = fn(view(xd)).cpu()
+        with _assert_dynamic_ran(f"{op}_lane"):
+            got = fn(view(xd)).cpu()
+        assert got.shape == ref_cpu.shape and got.dtype == ref_cpu.dtype
+        as_int = {torch.bool: torch.uint8, torch.float32: torch.int32}.get(got.dtype, torch.int16)
+        assert torch.equal(got.view(as_int), ref_dev.view(as_int))
+        assert torch.equal(got.view(as_int), ref_cpu.view(as_int))
+
+    @pytest.fixture(autouse=True)
+    def _seed(self, shape_gate, request):
+        torch.manual_seed(0)
+        if not request.node.name.startswith("test_clamp_min_numel"):
+            from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import (
+                strided_lane,
+            )
+
+            shape_gate(strided_lane, "LANE_CLAMP_MIN_NUMEL", strided_lane.LANE_MIN_NUMEL)
+
+    @pytest.mark.parametrize("rows,runs", [(16383, False), (16384, True), (16385, True)])
+    def test_clamp_min_numel(self, rows, runs):
+        """clamp takes the lane kernel only from 2**24 view elements; lt keeps the lower limit."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import strided_lane
+
+        assert strided_lane.LANE_CLAMP_MIN_NUMEL == 1 << 24
+        x = self._src((rows, 2048), torch.bfloat16)  # H = 1024, so numel = 1024 * rows
+        self._run_or_decline(x, lambda t: t[..., ::2], "clamp_both", runs)
+        self._run_or_decline(x, lambda t: t[..., ::2], "lt", True)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("name", list(_OPS))
+    @pytest.mark.parametrize("lane", [0, 1])
+    def test_ops(self, dtype, name, lane):
+        fn, op = self._OPS[name]
+        self._check(self._src((256, 192), dtype), lambda t: t[..., lane::2], fn, op)
+
+    @pytest.mark.parametrize(
+        "layout",
+        ["rank1", "rank3", "size1_dim", "row_offset", "row_offset_odd", "tail", "multi_tile"],
+    )
+    def test_layouts(self, layout):
+        views = {
+            "rank1": ((65536,), lambda t: t[1::2]),
+            "rank3": ((4, 64, 192), lambda t: t[..., ::2]),
+            "size1_dim": ((1, 256, 192), lambda t: t[:, :, 1::2]),
+            "row_offset": ((300, 192), lambda t: t[44:, ::2]),
+            "row_offset_odd": ((300, 192), lambda t: t[44:, 1::2]),
+            # 24605 elements: the last tile overlaps the full tiles.
+            "tail": ((259, 190), lambda t: t[..., 1::2]),
+            # Many trips of the widest tile.
+            "multi_tile": ((2048, 8640), lambda t: t[..., ::2]),
+        }
+        shape, view = views[layout]
+        for name in ("clamp_both", "lt"):
+            fn, op = self._OPS[name]
+            self._check(self._src(shape, torch.bfloat16), view, fn, op)
+
+    def _run_or_decline(self, x, view, name, runs):
+        fn, op = self._OPS[name]
+        if runs:
+            self._check(x, view, fn, op)
+            return
+        with _assert_dynamic_skipped(f"{op}_lane"):
+            got = fn(view(x.to("neuron"))).cpu()
+        as_int = torch.uint8 if got.dtype == torch.bool else torch.int16
+        assert torch.equal(got.view(as_int), fn(view(x)).view(as_int))
+
+    @pytest.mark.parametrize("rows,runs", [(255, False), (256, True), (257, True)])
+    def test_numel_threshold(self, rows, runs):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import strided_lane
+
+        assert strided_lane.LANE_MIN_NUMEL == 128 * 128
+        x = self._src((rows, 128), torch.bfloat16)  # H = 64, so numel = 64 * rows
+        self._run_or_decline(x, lambda t: t[..., ::2], "clamp_both", runs)
+        self._run_or_decline(x, lambda t: t[..., ::2], "lt", runs)
+
+    @pytest.mark.parametrize("delta,runs", [(1, True), (0, True), (-1, False)])
+    def test_max_numel(self, shape_gate, delta, runs):
+        """The int32 offset limit, moved down to this size: below, at and above it."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import strided_lane
+
+        assert strided_lane.LANE_MAX_NUMEL == (2**31 - 1) // 2
+        shape_gate(strided_lane, "LANE_MAX_NUMEL", 300 * 64 + delta)
+        x = self._src((300, 128), torch.bfloat16)  # H = 64, so numel = 64 * 300
+        self._run_or_decline(x, lambda t: t[..., ::2], "lt", runs)
+
+    @pytest.mark.parametrize(
+        "rows,width", [(511, 32), (512, 256), (513, 256), (4095, 256), (4096, 2048), (4097, 2048)]
+    )
+    def test_width_tiers(self, monkeypatch, rows, width):
+        """The tile width is the widest tier with n >= 128 * width. Check each side of each tier."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import strided_lane
+
+        entry = _entry("lt_lane")
+        keys = []
+        key_fn = entry.compile_key_fn
+
+        def spy(*args, **kwargs):
+            keys.append(key_fn(*args, **kwargs))
+            return keys[-1]
+
+        monkeypatch.setattr(entry, "compile_key_fn", spy)
+        x = self._src((rows, 128), torch.bfloat16)  # H = 64, so numel = 64 * rows
+        self._check(x, lambda t: t[..., ::2], self._OPS["lt"][0], "lt")
+        assert strided_lane.lane_width(64 * rows) == width
+        assert keys and all(k[3] == width for k in keys), keys
+
+    @pytest.mark.parametrize("rows", [32767, 32768, 32769, 36864])
+    def test_unroll_boundaries(self, rows):
+        """7, 8, 8 plus a tail, and 9 tiles of the widest tier: the unrolled loop, the single-tile
+        loop and the last tile each run alone and together."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels import strided_lane_kernel
+
+        assert strided_lane_kernel.UNROLL == 8
+        x = self._src((rows, 128), torch.bfloat16)  # numel = 64 * rows; one tile = 128 * 2048
+        self._check(x, lambda t: t[..., 1::2], self._OPS["clamp_both"][0], "clamp")
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=lambda d: _DTYPE_ID[d])
+    @pytest.mark.parametrize("rows", [4096, 4097])
+    def test_widest_tier_four_byte_and_half(self, dtype, rows):
+        """The widest tier in fp32 splits each tile row into segments; fp16 keeps one."""
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import strided_lane
+
+        assert strided_lane.lane_width(64 * rows) == 2048
+        x = self._src((rows, 128), dtype)  # H = 64, so numel = 64 * rows
+        for name in ("clamp_both", "lt"):
+            fn, op = self._OPS[name]
+            self._check(x, lambda t: t[..., 1::2], fn, op)
+
+    def test_signed_zero_scalars(self):
+        """clamp(min=0.0) and clamp(min=-0.0) keep their own scalars: the sign of zero survives."""
+        x = (torch.randn(256, 192) * 6).to(torch.bfloat16)  # no exact zeros, so no ties at 0
+        for lo in (0.0, -0.0, 0.0):
+            self._check(x, lambda t: t[..., ::2], lambda v, lo=lo: v.clamp(min=lo), "clamp")
+
+    def test_one_neff_for_every_scalar_and_row_count(self):
+        """Scalars and the length are runtime values: one NEFF per (ops, lane, width, dtype)."""
+        entry = _entry("clamp_lane")
+        before = len(entry._compiled)
+        for rows, hi in ((400, 7.0), (1000, 3.0), (2000, -2.0), (2700, 0.5)):
+            x = self._src((rows, 192), torch.bfloat16)
+            self._check(x, lambda t: t[..., ::2], lambda v, hi=hi: v.clamp(max=hi), "clamp")
+        assert len(entry._compiled) - before <= 1, entry._compiled.keys()
+
+    def test_out_sharing_input_storage_declines(self):
+        """The kernel reads x while it writes out, so an out in the storage of x declines."""
+        xd = self._src((256, 192), torch.bfloat16).to("neuron")
+        out = xd.view(-1)[: 256 * 96].view(256, 96)
+        with _assert_dynamic_skipped("clamp_lane"), contextlib.suppress(RuntimeError):
+            torch.clamp(xd[..., ::2], max=7.0, out=out)
+
+    def test_lane_choice(self):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters.strided_lane import (
+            lane_view,
+        )
+
+        x = torch.empty(256, 192, dtype=torch.bfloat16, device="neuron")
+        base, lane = lane_view(x[..., ::2])
+        assert lane == 0 and base.numel() == x.numel() and base.storage_offset() == 0
+        base, lane = lane_view(x[..., 1::2])
+        assert lane == 1 and base.storage_offset() == 0
+        base, lane = lane_view(x[10:, 1::2])
+        assert lane == 1 and base.storage_offset() == 10 * 192
+        # One element of storage past the view: lane 0 at offset 1 fits.
+        y = torch.empty(256 * 192 + 1, dtype=torch.bfloat16, device="neuron")
+        base, lane = lane_view(y[1:].view(256, 192)[..., ::2])
+        assert lane == 0 and base.storage_offset() == 1
+
+    def test_declines(self):
+        x = self._src((256, 194), torch.bfloat16)
+        xd = x.to("neuron")
+        cases = [
+            ("clamp", lambda t: t[..., ::2].clamp(max=7.01)),  # not exact in bf16
+            ("clamp", lambda t: t[..., ::2].clamp(max=float("inf"))),
+            ("lt", lambda t: torch.lt(t[..., ::2], 7.01)),
+            ("lt", lambda t: torch.lt(t[..., ::2], t[..., 1::2])),  # tensor operand
+            ("lt", lambda t: torch.lt(t[..., ::4], 7.0)),  # stride 4
+            ("clamp", lambda t: t[:, :192:2].clamp(max=7.0)),  # rows wider than the view
+            ("clamp", lambda t: t.t()[::2].clamp(max=7.0)),  # inner stride is not 2
+            (
+                "clamp",
+                lambda t: torch.clamp(
+                    t[..., ::2],
+                    max=7.0,
+                    out=torch.empty(97, 256, dtype=t.dtype, device=t.device).t(),
+                ),
+            ),
+        ]
+        for op, fn in cases:
+            with _static_lowering():
+                ref = fn(xd).cpu()
+            with _assert_dynamic_skipped(f"{op}_lane"):
+                got = fn(xd).cpu()
+            assert torch.equal(got, ref), op
+        xi = torch.arange(256 * 194, dtype=torch.int32).view(256, 194)
+        with _assert_dynamic_skipped("clamp_lane"):
+            got = xi.to("neuron")[..., ::2].clamp(max=7).cpu()
+        assert torch.equal(got, xi[..., ::2].clamp(max=7))
+
+    def test_nan_matches_default_lowering(self):
+        """The default lowering of clamp returns a bound for NaN; the lane kernel matches it."""
+        x = self._src((256, 192), torch.bfloat16)
+        x.view(-1)[5::97] = float("nan")
+        xd = x.to("neuron")
+        for name in ("clamp_max", "clamp_both", "lt", "gt"):
+            fn, op = self._OPS[name]
+            with _static_lowering():
+                ref = fn(xd[..., ::2]).cpu()
+            with _assert_dynamic_ran(f"{op}_lane"):
+                got = fn(xd[..., ::2]).cpu()
+            as_int = torch.uint8 if got.dtype == torch.bool else torch.int16
+            assert torch.equal(got.view(as_int), ref.view(as_int)), name
+
+    def test_gptoss_swiglu_grads(self):
+        """GPT-OSS swiglu forward and backward: the clamps and the clamp-backward masks run the
+        lane kernel; output and input grad are bitwise equal to the default lowering."""
+
+        def swiglu(h):
+            g, lin = h[..., ::2].clamp(max=7.0), h[..., 1::2].clamp(min=-7.0, max=7.0)
+            out = g * torch.sigmoid(1.702 * g)
+            return torch.addcmul(out, out, lin)
+
+        h = (torch.randn(512, 192) * 6).bfloat16()
+        go = torch.randn(512, 96).bfloat16()
+
+        def run():
+            hd = h.to("neuron").requires_grad_(True)
+            y = swiglu(hd)
+            y.backward(go.to("neuron"))
+            return y.detach().cpu(), hd.grad.cpu()
+
+        with _static_lowering():
+            ref = run()
+        with (
+            _assert_dynamic_ran("clamp_lane", 2),
+            _assert_dynamic_ran("lt_lane", 2),
+            _assert_dynamic_ran("gt_lane", 1),
+        ):
+            got = run()
+        for a, b in zip(got, ref, strict=True):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+    @pytest.mark.parametrize("name", ["clamp_max", "clamp_both", "lt", "gt"])
+    def test_gptoss_shape(self, name):
+        """The per-rank GPT-OSS-20B gate/up output: [65536, 1440] bf16."""
+        fn, op = self._OPS[name]
+        lane = 0 if name in ("clamp_max", "lt") else 1
+        self._check(self._src((65536, 1440), torch.bfloat16), lambda t: t[..., lane::2], fn, op)
+
+
+@pytest.mark.skipif(
+    not _FLAG_ON,
+    reason="dynamic NKI is disabled. Export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 to run.",
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestGatherReducePlanReuse:
+    """The n > T index_put plan is built once per (index storage, version) and reused after."""
+
+    T, K, H = 512, 4, 1024
+
+    @pytest.fixture
+    def builds(self, monkeypatch):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import scatter
+
+        calls = []
+        real = scatter._build_plan
+
+        def spy(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+
+        monkeypatch.setattr(scatter, "_build_plan", spy)
+        monkeypatch.setattr(scatter._plan_cache, "entry", None, raising=False)
+        return calls
+
+    def _route(self, seed):
+        g = torch.Generator().manual_seed(seed)
+        n = self.T * self.K
+        idx = torch.arange(self.T).repeat_interleave(self.K)[torch.randperm(n, generator=g)]
+        src = torch.randn(n, self.H, generator=g)
+        return idx, src
+
+    def _put(self, idx_dev, src_dev):
+        z = torch.zeros(self.T, self.H, device="neuron")
+        with _assert_dynamic_ran("_index_put_impl_"):
+            return z.index_put_((idx_dev,), src_dev, accumulate=True).cpu()
+
+    def _ref(self, idx, src):
+        return torch.zeros(self.T, self.H).index_put_((idx,), src, accumulate=True)
+
+    def test_same_index_builds_once(self, builds):
+        idx, src = self._route(0)
+        i, s = idx.to("neuron"), src.to("neuron")
+        for _ in range(3):
+            torch.testing.assert_close(self._put(i, s), self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        assert len(builds) == 1
+
+    def test_view_of_same_index_reuses(self, builds):
+        """The model's combine indexes with idx.reshape(-1, 1).expand(-1, H)[:, 0]; x[idx]'s
+        backward indexes with idx itself."""
+        idx, src = self._route(1)
+        i, s = idx.to("neuron"), src.to("neuron")
+        view = i.reshape(-1, 1).expand(-1, self.H)[:, 0]
+        torch.testing.assert_close(self._put(view, s), self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(self._put(i, s), self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        assert len(builds) == 1
+
+    def test_in_place_change_rebuilds(self, builds):
+        idx, src = self._route(2)
+        idx2, _ = self._route(3)
+        i, s = idx.to("neuron"), src.to("neuron")
+        torch.testing.assert_close(self._put(i, s), self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        i.copy_(idx2.to("neuron"))
+        torch.testing.assert_close(self._put(i, s), self._ref(idx2, src), rtol=1e-5, atol=1e-5)
+        view = i.view(-1)
+        view[:2] = view[:2].flip(0)  # a write through a view also bumps the version
+        idx3 = idx2.clone()
+        idx3[:2] = idx3[:2].flip(0)
+        torch.testing.assert_close(self._put(i, s), self._ref(idx3, src), rtol=1e-5, atol=1e-5)
+        assert len(builds) == 3
+
+    def test_new_index_rebuilds(self, builds):
+        idx, src = self._route(4)
+        idx2, _ = self._route(5)
+        s = src.to("neuron")
+        torch.testing.assert_close(
+            self._put(idx.to("neuron"), s), self._ref(idx, src), rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            self._put(idx2.to("neuron"), s), self._ref(idx2, src), rtol=1e-5, atol=1e-5
+        )
+        assert len(builds) == 2
+
+    def test_changed_rows_or_wrap_rebuilds(self, builds):
+        """The same index with another row count T, or as index_add (no negative wrap), builds
+        a new plan."""
+        idx, src = self._route(7)
+        i, s = idx.to("neuron"), src.to("neuron")
+        torch.testing.assert_close(self._put(i, s), self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        z = torch.zeros(2 * self.T, self.H, device="neuron")
+        with _assert_dynamic_ran("_index_put_impl_"):
+            got = z.index_put_((i,), s, accumulate=True).cpu()
+        ref = torch.zeros(2 * self.T, self.H).index_put_((idx,), src, accumulate=True)
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+        z = torch.zeros(self.T, self.H, device="neuron")
+        with _assert_dynamic_ran("index_add_"):
+            got = z.index_add_(0, i, s).cpu()
+        torch.testing.assert_close(got, self._ref(idx, src), rtol=1e-5, atol=1e-5)
+        assert len(builds) == 3
+
+    def test_device_table_uploads_once(self, builds):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import scatter
+
+        idx, src = self._route(8)
+        i, s = idx.to("neuron"), src.to("neuron")
+        self._put(i, s)
+        uploaded = scatter._plan_cache.entry[3]
+        assert len(uploaded) == 1
+        table = next(iter(uploaded.values()))
+        for _ in range(2):
+            self._put(i, s)
+        assert scatter._plan_cache.entry[3] is uploaded
+        assert len(uploaded) == 1 and next(iter(uploaded.values())) is table
+        assert len(builds) == 1
+
+    def test_data_write_keeps_the_plan(self, builds):
+        """A write through ``.data`` does not bump the version counter, so the plan is reused.
+        This pins the documented contract: the cache does not see such a write."""
+        idx, src = self._route(9)
+        i, s = idx.to("neuron"), src.to("neuron")
+        self._put(i, s)
+        version = i._version
+        i.data.copy_(i.data.flip(0))
+        assert i._version == version
+        self._put(i, s)
+        assert len(builds) == 1
+
+    def test_dispatch_combine_autograd(self, builds):
+        """x[idx] -> combine by index_put on a view of idx, under activation checkpointing as in
+        the model: the recompute builds a plan in the backward thread, and the backward of x[idx]
+        there reuses it. 2 builds (forward, recompute) instead of 3; grads match CPU."""
+        from torch.utils.checkpoint import checkpoint
+
+        idx, _ = self._route(6)
+        x = torch.randn(self.T, self.H)
+        go = torch.randn(self.T, self.H)
+
+        def block(xr, i):
+            routed = xr[i] * 2
+            return torch.zeros(self.T, self.H, device=xr.device).index_put(
+                (i.reshape(-1, 1).expand(-1, self.H)[:, 0],), routed, accumulate=True
+            )
+
+        res = {}
+        for dev in ("cpu", "neuron"):
+            xr = x.clone().to(dev).requires_grad_(True)
+            out = checkpoint(block, xr, idx.to(dev), use_reentrant=False)
+            out.backward(go.to(dev))
+            res[dev] = (out.detach().cpu(), xr.grad.cpu())
+        torch.testing.assert_close(res["neuron"][0], res["cpu"][0], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(res["neuron"][1], res["cpu"][1], rtol=1e-5, atol=1e-5)
+        assert len(builds) == 2
+
+
+# ===============================================================================
+# Dynamic strided copy: element cursor past 2^24
+# ===============================================================================
+
+
+@pytest.mark.skipif(not _FLAG_ON, reason="TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS != 1")
+@pytest.mark.skipif(
+    os.environ.get("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST") == "1",
+    reason="the allow list sends contiguous and copy_ to the default lowering",
+)
+class TestDynamicStridedCopyCursor:
+    """The strided-copy kernel stays byte-exact when its element cursor passes 2^24."""
+
+    @pytest.mark.parametrize(
+        "rows, width, op",
+        [
+            # Every element offset of x[:, 1:] stays below 2^24.
+            (4095, 4096, "contiguous"),
+            # The loop's cursor passes 2^24 at row 4096.
+            (4352, 4096, "contiguous"),
+            (8200, 4096, "copy_"),
+            # ... and at row 32768 of a 513-wide source.
+            (40000, 513, "contiguous"),
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=_DTYPE_ID.get)
+    def test_cursor_past_2_24(self, rows, width, op, dtype):
+        src = _exact_src(rows, width, dtype)
+        view = src.to("neuron")[:, 1:]
+        with _assert_dynamic_ran(op):
+            if op == "contiguous":
+                out = view.contiguous()
+            else:
+                out = torch.zeros(rows, width - 1, dtype=dtype).to("neuron")
+                out.copy_(view)
+        torch.testing.assert_close(out.cpu(), src[:, 1:].contiguous(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1") == "0",
+    reason="Needs the dynamic NKI kernels on",
+)
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestDynamicNkiPreFilter:
+    """With the allow list on, the C++ pre-check calls Python only for allow-listed ops."""
+
+    @pytest.fixture
+    def python_calls(self, monkeypatch):
+        import torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.dispatch_entry as de
+
+        calls = []
+        real = de._resolve_entry
+
+        def spy(short_name, args):
+            calls.append(short_name)
+            return real(short_name, args)
+
+        monkeypatch.setattr(de, "_resolve_entry", spy)
+        return calls
+
+    def _ops(self):
+        x = torch.randn(128, 128, dtype=torch.bfloat16).to("neuron")
+        x + x
+        x * x
+        x.t().to(torch.float32)
+        x.t().contiguous()
+        torch.empty_like(x).copy_(x.t())
+        torch_neuronx.synchronize()
+        return x
+
+    def test_unlisted_ops_skip_python(self, monkeypatch, python_calls):
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", raising=False)
+        x = self._ops()
+        assert python_calls == []
+        x[torch.tensor([0, 3, 5], device="neuron")]
+        assert "index" in python_calls
+
+    def test_shape_gated_ops_call_python_only_at_their_shapes(
+        self, monkeypatch, python_calls, shape_gate
+    ):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import row_split
+
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", raising=False)
+        shape_gate(row_split, "POW2_SPLIT_MIN", 1 << 16)
+        below = torch.randn(128, 256).to("neuron")  # 2^15 elements
+        odd = torch.randn(255, 256).to("neuron")
+        lane_below = torch.randn(255, 128).bfloat16().to("neuron")[..., ::2]  # 16320 elements
+        dense = torch.randn(256, 128).bfloat16().to("neuron")
+        below * below
+        odd + odd
+        torch.lt(lane_below, 0)
+        torch.lt(dense, 0)
+        dense.clamp(min=0)
+        torch_neuronx.synchronize()
+        assert python_calls == []
+
+        at_min = torch.randn(256, 256).to("neuron")  # 2^16 elements
+        with _assert_dynamic_ran("mul_row_split"):
+            got = at_min * at_min
+        assert "mul" in python_calls
+        torch.testing.assert_close(got.cpu(), at_min.cpu() * at_min.cpu(), rtol=0, atol=0)
+        python_calls.clear()
+        lane = torch.randn(256, 128).bfloat16().to("neuron")[..., ::2]  # 16384 elements
+        with _assert_dynamic_ran("lt_lane"):
+            got = lane < 0
+        assert "lt" in python_calls
+        assert torch.equal(got.cpu(), lane.cpu() < 0)
+
+    def test_unrestricted_calls_python(self, monkeypatch, python_calls):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import (
+            unrestricted_dynamic_kernels,
+        )
+
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", raising=False)
+        x = torch.randn(128, 128, dtype=torch.bfloat16).to("neuron")
+        with unrestricted_dynamic_kernels():
+            x.t().contiguous()
+        torch_neuronx.synchronize()
+        assert "contiguous" in python_calls
+        python_calls.clear()
+        x.t().contiguous()
+        torch_neuronx.synchronize()
+        assert python_calls == []
+
+    def test_allow_list_off_calls_python(self, monkeypatch, python_calls):
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "0")
+        self._ops()
+        assert {"add", "mul", "_to_copy", "contiguous", "copy_"} <= set(python_calls)

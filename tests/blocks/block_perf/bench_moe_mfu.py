@@ -149,10 +149,11 @@ def _run(mode, shape_mode, args):
     env["TORCH_NEURONX_ENABLE_PROLOGUE"] = "0"
     env["TORCH_NEURONX_ENABLE_EPILOGUE"] = "0"
     env.pop("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", None)
+    env["TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST"] = "0"
     cc = env.get("NEURON_CC_FLAGS", "").replace(_DYN_CC_FLAG, "")
     cc = " ".join(cc.split())
+    env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1" if mode == "dynamic" else "0"
     if mode == "dynamic":
-        env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1"
         cc = (cc + " " + _DYN_CC_FLAG).strip()
     if cc:
         env["NEURON_CC_FLAGS"] = cc

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "torch_neuronx/csrc/core/dispatch/NeuronDispatcher.h"
+#include "torch_neuronx/csrc/core/rdma/RdmaManager.h"
 #include "torch_neuronx/csrc/distributed/NeuronWatchdog.h"
 #include "torch_neuronx/csrc/distributed/NeuronWork.h"
 
@@ -100,16 +102,18 @@ class NeuronBackend : public c10d::Backend {
       const c10d::ReduceScatterOptions& opts = c10d::ReduceScatterOptions()) override;
 
   // ── Point-to-point (RDMA over EFA) ──
-  // Single-tensor send/recv. tag is a user-provided int that combines with
-  // (rank, peer) to form the c10d::Store key for descriptor exchange.
+  // Single-tensor send/recv. tag is a user-provided int thsat selects the
+  // per-(peer, tag) mailbox channel for descriptor exchange. The Store
+  // only carries the one-time channel coordinates; descriptors themselves are
+  // RMA-written peer to peer.
   c10::intrusive_ptr<c10d::Work> send(std::vector<at::Tensor>& tensors, int dstRank,
                                       int tag) override;
   c10::intrusive_ptr<c10d::Work> recv(std::vector<at::Tensor>& tensors, int srcRank,
                                       int tag) override;
 
   // batch_isend_irecv coalescing: queues send/recv ops between start/end, then
-  // submits them with a single Store multi-set/multi-get round-trip and detects
-  // same-rank pairs (V-shaped schedules e.g. ZBV) for local copy short-circuit.
+  // submits them as one RDMA batch and detects same-rank pairs (V-shaped
+  // schedules e.g. ZBV) for local copy short-circuit.
   void startCoalescing() override;
   c10::intrusive_ptr<c10d::Work> endCoalescing() override;
 
@@ -118,6 +122,17 @@ class NeuronBackend : public c10d::Backend {
   c10::intrusive_ptr<NeuronWork> CreateWork(const std::vector<at::Tensor>& outputs,
                                             const std::vector<at::Tensor>& inputs,
                                             c10d::OpType op_type, bool async_op);
+
+  // CreateWork's counterpart for a P2P batch. The returned Work enqueues its own
+  // completion event when RdmaManager finalizes the batch, which is what keeps an unposted
+  // send from holding the host worker. batch_id is filled in by the post op.
+  // on_complete receives the hook RdmaManager runs on the host worker when
+  // the batch finalizes; records this Work's completion event and stashes the batch tensors.
+  // outputs are the received tensors.
+  c10::intrusive_ptr<NeuronWork> CreateP2PWork(
+      std::shared_ptr<::neuron::RdmaManager::BatchStatus> status,
+      const std::vector<at::Tensor>& outputs, c10d::OpType op_type, int device_idx,
+      ::neuron::RdmaManager::CompletionCallback* on_complete);
 
   // Returns true if hostCC should be used.
   bool UseHostCC() const;
@@ -143,11 +158,15 @@ class NeuronBackend : public c10d::Backend {
   // Complete work after collective submission: record event, register, enqueue.
   void FinishWork(c10::intrusive_ptr<NeuronWork>& work, bool async_op);
 
+  // Submit alltoall and return the work before FinishWork. A caller that queues more
+  // stream work for the same result must call FinishWork after that work.
+  c10::intrusive_ptr<NeuronWork> SubmitAllToAll(std::vector<at::Tensor>& output_tensors,
+                                                std::vector<at::Tensor>& input_tensors,
+                                                const c10d::AllToAllOptions& opts);
+
   // Core reduce_scatter submit logic with optional bucketing.
-  // Returns intermediate tensors that must be kept alive until async completion.
-  std::vector<at::Tensor> ReduceScatterSubmit(at::Tensor& output_tensor, at::Tensor& input_tensor,
-                                              const std::vector<std::vector<int>>& replica_groups,
-                                              int red_op);
+  void ReduceScatterSubmit(at::Tensor& output_tensor, at::Tensor& input_tensor,
+                           const std::vector<std::vector<int>>& replica_groups, int red_op);
 
   // Route collective to inNEFF or hostCC path.
   void SubmitCollective(c10d::OpType op_type, const std::vector<at::Tensor>& inputs,
@@ -192,13 +211,14 @@ class NeuronBackend : public c10d::Backend {
   int ResolveReduceOp(const c10d::ReduceOp& reduce_op, std::vector<at::Tensor>& tensors);
 
   // Get the global rank of a group-local rank. Mirrors Python's
-  // `dist.get_process_group_ranks(self)[group_rank]`. RDMA keys (rdma_ep_<global>,
-  // rdma_<src>_<dst>_<tag>_<seq>) are always indexed by global rank.
+  // `dist.get_process_group_ranks(self)[group_rank]`. RDMA store keys
+  // (rdma_ep_<global>, rdma_slot_<owner>_<writer>_<tag>) are always indexed by
+  // global rank.
   int ToGlobal(int group_rank) const { return group_ranks_[group_rank]; }
 
   // Per-PG one-time setup: walk PrefixStore -> root and hand it + this PG's
   // global rank to RdmaManager. Libfabric init, local-endpoint publish, and
-  // peer AV inserts run lazily on the engine thread inside PrepareBatch.
+  // peer AV inserts run lazily on the host worker inside AdmitBatch.
   // Caller must hold p2p_mutex_.
   void EnsureRdmaInit(at::Tensor& tensor, int peer_global);
 
@@ -211,8 +231,9 @@ class NeuronBackend : public c10d::Backend {
   int global_world_size_;
 
   // Global rank of THIS PG member (equal to group_ranks_[rank()]).
-  // Stored explicitly because RDMA send/recv keys (rdma_<src>_<dst>_<tag>_<seq>)
-  // distinguish "self" (this member) from "peer" (resolved via ToGlobal).
+  // Stored explicitly because the RDMA channel keys
+  // (rdma_slot_<owner>_<writer>_<tag>) distinguish "self" (this member) from
+  // "peer" (resolved via ToGlobal).
   int global_rank_{0};
 
   // Store carried into NeuronBackend so RDMA send/recv can publish and resolve
@@ -238,6 +259,15 @@ class NeuronBackend : public c10d::Backend {
 
   static pybind11::object lower_callback_;
 };
+
+// Wait for the RDMA P2P Works on a device. A stream sync does not wait for them, because no
+// stream position marks their completion. Raise the first failure that no other path
+// reported. A device index of -1 selects the current device.
+void SynchronizeP2PWorks(c10::DeviceIndex device_index);
+
+// Wait for the RDMA P2P Works on all devices before exit. Log a failure. Do not raise.
+// Then stop the host progress passes. Call it once, at module cleanup.
+void DrainP2PWorks(const char* phase) noexcept;
 
 }  // namespace distributed
 }  // namespace torch_neuronx

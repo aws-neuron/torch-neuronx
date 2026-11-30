@@ -1,11 +1,15 @@
 #pragma once
 
 #include <nrt/nrt.h>
+#include <sys/syscall.h>
 #include <torch/torch.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <torch/csrc/distributed/c10d/Types.hpp>
@@ -151,6 +155,12 @@ class NeuronKernelExecution {
   // Returns true if work was submitted to NRT, false otherwise.
   virtual bool Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                         c10::StreamId stream_id) const = 0;
+
+  // Schedule with a model that the caller retains.
+  virtual bool ScheduleLoadedModel(const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS* nrt_status,
+                                   nrt::SequenceId* sequence_id, c10::StreamId stream_id) const {
+    return Schedule(nrt_status, sequence_id, stream_id);
+  }
 
   // Check if this operation requires Prepare() to be called before Dispatch()
   virtual bool RequiresPrepare() const { return false; }
@@ -305,6 +315,67 @@ class NeuronKernelExecutionTyped : public NeuronKernelExecution {
   mutable std::vector<nrt_tensor_t*> slice_data_ptrs_;
 };
 
+// Result of the NEFF cache lookup for one kernel.
+enum class CompileOutcome : int32_t {
+  kUnset,
+  kMemoryHit,
+  kPersistentHit,
+  kWaitedPending,
+  kCompiled,
+  kFailed,
+};
+
+inline const char* CompileOutcomeName(CompileOutcome outcome) {
+  switch (outcome) {
+    case CompileOutcome::kMemoryHit:
+      return "memory_hit";
+    case CompileOutcome::kPersistentHit:
+      return "persistent_hit";
+    case CompileOutcome::kWaitedPending:
+      return "waited_pending";
+    case CompileOutcome::kCompiled:
+      return "compiled";
+    case CompileOutcome::kFailed:
+      return "failed";
+    default:
+      return "unset";
+  }
+}
+
+// Compile and NEFF load timestamps in steady_clock nanoseconds. Zero means the step did not run.
+// The compile pool and the runtime worker write these fields, so each field is atomic.
+struct KernelTimeline {
+  std::atomic<int64_t> pool_start_ns{0};
+  std::atomic<int64_t> lock_start_ns{0};
+  std::atomic<int64_t> lock_acquired_ns{0};
+  std::atomic<int64_t> backend_start_ns{0};
+  std::atomic<int64_t> backend_end_ns{0};
+  std::atomic<int64_t> load_start_ns{0};
+  std::atomic<int64_t> load_end_ns{0};
+  std::atomic<int64_t> pool_end_ns{0};
+  // Durations of an own compile, in nanoseconds. -1 means no own compile.
+  std::atomic<int64_t> service_queue_ns{-1};
+  std::atomic<int64_t> compiler_ns{-1};
+  std::atomic<CompileOutcome> outcome{CompileOutcome::kUnset};
+  // OS thread that did the cache lookup or the compile pool task.
+  std::atomic<int32_t> worker_tid{0};
+  // Id of the op that owns this kernel, and of the op whose pending compile this kernel waits for.
+  std::atomic<uint64_t> op_id{0};
+  std::atomic<uint64_t> waits_on_op_id{0};
+
+  static void Mark(std::atomic<int64_t>& field,
+                   std::chrono::steady_clock::time_point tp = std::chrono::steady_clock::now()) {
+    field.store(std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count(),
+                std::memory_order_relaxed);
+  }
+  void SetOutcome(CompileOutcome value) { outcome.store(value, std::memory_order_relaxed); }
+  void MarkWorkerThread() {
+    // Each cache lookup calls this, so get the tid with one syscall for each thread.
+    thread_local const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+    worker_tid.store(tid, std::memory_order_relaxed);
+  }
+};
+
 // Base class for all compilable kernels (XLA).
 class CompilableKernelExecution {
  public:
@@ -329,6 +400,10 @@ class CompilableKernelExecution {
     return empty;
   }
 
+  // Loads IR that the kernel defers until a compile or an IR merge needs it. Returns true
+  // when GetHloBytes() holds IR afterwards.
+  virtual bool MaterializeIr() const { return !GetHloBytes().empty(); }
+
   // Cache management methods
   const std::vector<uint8_t>& GetCachedNeff() const { return *cached_neff_ptr_; }
   void SetCachedNeff(NeffBytesPtr neff_ptr) const { cached_neff_ptr_ = std::move(neff_ptr); }
@@ -346,6 +421,8 @@ class CompilableKernelExecution {
   const std::string& GetCompilationError() const { return compilation_error_; }
   const std::string& GetAdditionalArgs() const { return additional_args_; }
   const std::string& GetOptimizationLevel() const { return optimization_level_; }
+
+  KernelTimeline& GetTimeline() const { return timeline_; }
 
   // Transformation metadata accessors
   void SetInputTransformations(
@@ -414,6 +491,7 @@ class CompilableKernelExecution {
   std::string optimization_level_;
   mutable NeffBytesPtr cached_neff_ptr_;
   mutable std::string compilation_error_;
+  mutable KernelTimeline timeline_;
   bool has_collectives_;
   // Per-input transformation metadata (optional, for in-place transformations)
   std::vector<std::vector<c10_neuron::lazy::TensorTransformation>> per_input_transformations_;
@@ -422,6 +500,40 @@ class CompilableKernelExecution {
   // Optional NEFF I/O port names — see SetInputNames / SetOutputNames.
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;
+};
+
+// The HLO cache entry of a deferred HLO is missing or changed. The op fails, but the next
+// dispatch lowers it again, so CompilationCache must not cache this failure.
+class DeferredHloError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+// The HLO of a persisted dispatch entry, which stays in the persistent HLO cache until a
+// kernel needs it. All kernels of one entry share one instance, so a process reads each
+// HLO at most once.
+class DeferredHlo {
+ public:
+  // hlo_hash is the XXH3_128 of the expected bytes. on_missing runs once for each failed
+  // read, before Get() throws.
+  DeferredHlo(std::string op_name, std::string hlo_cache_key, std::string hlo_hash,
+              std::function<void()> on_missing)
+      : op_name_(std::move(op_name)),
+        hlo_cache_key_(std::move(hlo_cache_key)),
+        hlo_hash_(std::move(hlo_hash)),
+        on_missing_(std::move(on_missing)) {}
+
+  // Returns the HLO bytes. Throws when the HLO cache entry is missing or changed.
+  const std::vector<uint8_t>& Get() const;
+
+ private:
+  std::string op_name_;
+  std::string hlo_cache_key_;
+  std::string hlo_hash_;
+  std::function<void()> on_missing_;
+  mutable std::mutex mutex_;
+  // Set once, then never changed, so a reference to it stays valid without the mutex.
+  mutable std::vector<uint8_t> bytes_;
 };
 
 // XLA-based kernels (StableHLO compilation path).
@@ -447,12 +559,33 @@ class XLACompilableKernelExecution
   bool Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                 c10::StreamId stream_id) const override;
 
+  bool ScheduleLoadedModel(const std::shared_ptr<nrt::ModelHandle>& model, NRT_STATUS* nrt_status,
+                           nrt::SequenceId* sequence_id, c10::StreamId stream_id) const override;
+
   // Update methods for in-place kernel modification, used in fast path pre-processing step.
   void UpdateHloBytes(const std::vector<uint8_t>& new_hlo_bytes) {
     hlo_bytes_ = new_hlo_bytes;
+    deferred_hlo_.reset();
     // Invalidate cached persistent key if already computed.
     GetCompilationCacheKey().InvalidateCachedStrings();
   }
+
+  // Defers the HLO to the persistent HLO cache. A kernel built from a persisted dispatch
+  // entry carries no HLO, so a NEFF cache hit never reads the HLO.
+  void SetDeferredHlo(std::shared_ptr<const DeferredHlo> deferred_hlo) {
+    deferred_hlo_ = std::move(deferred_hlo);
+  }
+
+  bool HasDeferredHlo() const { return hlo_bytes_.empty() && deferred_hlo_ != nullptr; }
+
+  // Call after the compile key changes to a merged key whose NEFF is in memory. The base
+  // HLO is not the merged program, so it must never compile under that key.
+  void DropDeferredHlo() { deferred_hlo_.reset(); }
+
+  // Copies the deferred HLO into the kernel. One pipeline stage owns the kernel at a time,
+  // so the mutable members need no lock. Throws when the HLO cache entry is missing or
+  // changed.
+  bool MaterializeIr() const override;
 
   // Update source data pointers and contexts (for input deduplication)
   void UpdateSrcData(std::vector<TensorDataRef>&& new_src_refs,
@@ -494,7 +627,8 @@ class XLACompilableKernelExecution
   static std::string GetXLAOptimizationLevel();
 
  private:
-  std::vector<uint8_t> hlo_bytes_;
+  mutable std::vector<uint8_t> hlo_bytes_;
+  mutable std::shared_ptr<const DeferredHlo> deferred_hlo_;
 };
 
 // Compile path for a torch.compile graph. These modes are mutually exclusive; using an enum
@@ -510,9 +644,15 @@ enum class CompileMode { kStandard, kTensorizer, kWlo };
 class CompileOnlyKernelExecution : public CompilableKernelExecution, public NeuronKernelExecution {
  public:
   // Default constructor uses GetCompileAdditionalArgs() / GetCompileOptimizationLevel().
+  // compiler_args holds the neuronx-cc flags of one graph (the torch.compile option
+  // "compiler_args"). The caller must put a tag of them into base_cache_key. Known limit: an
+  // explicit NEURON_COMPILER_OPT_LEVEL=-O1 plus a graph -O2 or -O3 keeps modular compilation on,
+  // as NEURON_CC_FLAGS does today.
   CompileOnlyKernelExecution(const std::string& base_cache_key,
                              const std::vector<uint8_t>& mlir_bytes, bool has_collectives,
-                             CompileMode mode = CompileMode::kStandard);
+                             CompileMode mode = CompileMode::kStandard,
+                             const std::string& extra_args = "",
+                             const std::string& compiler_args = "");
 
   // Constructor with explicit compiler config overrides. When additional_args/optimization_level
   // are non-empty, they replace the defaults. Use
@@ -544,8 +684,13 @@ class CompileOnlyKernelExecution : public CompilableKernelExecution, public Neur
 
   bool IsValid() const { return ValidateImpl(); }
 
-  // Get compile config from environment
-  static std::string GetCompileAdditionalArgs();
+  // Get compile config from environment and the graph flags. The flags are
+  // "--model-type transformer --auto-cast=none", then NEURON_CC_FLAGS, then extra_args unless the
+  // flags so far already contain it, then compiler_args as they are; neuronx-cc keeps the last
+  // value of a repeated flag. The level is NEURON_COMPILER_OPT_LEVEL (default -O2); compiler_args
+  // does not change it.
+  static std::string GetCompileAdditionalArgs(const std::string& extra_args = "",
+                                              const std::string& compiler_args = "");
   static std::string GetCompileOptimizationLevel();
 
   // Target captured at submit time; async workers compile for this, not live env.
@@ -582,6 +727,9 @@ class NeffDirectKernelExecution
 
   bool Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                 c10::StreamId stream_id) const override;
+
+  bool ScheduleLoadedModel(const std::shared_ptr<nrt::ModelHandle>& model, NRT_STATUS* nrt_status,
+                           nrt::SequenceId* sequence_id, c10::StreamId stream_id) const override;
 
   // Forces a cache-lookup.
   // TODO: Expose CompileCache to Binding / Execution engine.
@@ -712,6 +860,8 @@ class AllocDirectKernelExecution
                              int device_id);
   bool Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
                 c10::StreamId stream_id) const override;
+  // True if Schedule is expected to fail with NRT_RESOURCE.
+  virtual bool PredictAllocFailure() const;
   size_t GetSizeBytes() const { return size_bytes_; }
   NeuronEvent GetEvent() const { return event_op_.GetEvent(); }
   const std::shared_ptr<EventImpl>& GetEventImpl() const { return event_op_.GetEventImpl(); }

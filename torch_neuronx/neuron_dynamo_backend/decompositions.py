@@ -10,8 +10,13 @@ See https://github.com/pytorch/pytorch/blob/main/torch/_decomp/decompositions.py
 for PyTorch's built-in decompositions.
 """
 
+import functools
+import importlib
+import itertools
 import logging
 import math
+import struct
+import warnings
 from collections.abc import Callable
 from typing import ParamSpec, TypeVar
 
@@ -23,20 +28,36 @@ import torch.nn.functional as F  # noqa: N812
 from nkilib.core.attention.attention_bwd import attention_bwd
 from nkilib.core.attention.attention_cte import AttnConfig, attention_cte
 from torch._decomp import get_decompositions
+from torch._prims_common.wrappers import out_wrapper
 
 from torch_neuronx import _im2col_maps as im2col_maps
 from torch_neuronx import _interpolation_maps as interpolation_maps
+from torch_neuronx import _quantized_matmul as quantized_matmul
+from torch_neuronx import utils
 from torch_neuronx._sdpa_math import compute_attention, compute_attention_backward
 from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool, _getenv_int
 from torch_neuronx.python_ops.nki_kernels.foreach_elementwise import (
     _has_nki_elementwise_kernels as _has_nki_foreach,
 )
 from torch_neuronx.python_ops.nki_kernels.foreach_norm import _has_nki_norm_kernels
+from torch_neuronx.python_ops.nki_kernels.grid_sample import (
+    grid_sample_nki,
+    grid_sample_nki_eligible,
+)
 from torch_neuronx.python_ops.nki_kernels.nonzero import _has_nki_nonzero
 from torch_neuronx.python_ops.nki_kernels.rng_state import _has_nki_rng
 from torch_neuronx.python_ops.nki_kernels.triangular_solve import (
     triangular_solve_batched_nki as _triangular_solve_batched_nki_kernel,
 )
+from torch_neuronx.python_ops.scaled_mm import (
+    Recipe,
+    check_bias,
+    check_mxfp8,
+    check_scaled_mm_v2,
+    is_mxfp8,
+)
+from torch_neuronx.python_ops.torch_mlir.ops.loss import _ce_bwd, _ce_fwd, _validate_ce_inputs
+from torch_neuronx.python_ops.torch_mlir.ops.misc import check_histc_range
 from torch_neuronx.python_ops.torch_mlir.ops.random import normal_fill, uniform_fill
 from torch_neuronx.python_ops.torch_mlir.ops.reduction import cummaxmin_scan
 
@@ -75,6 +96,7 @@ _P = ParamSpec("_P")
 aten = torch.ops.aten
 
 from torch_neuronx.nki_hop import wrap_nki
+from torch_neuronx.python_ops import device_sort
 from torch_neuronx.python_ops.nki_kernels.tril_indices import (
     trilu_nki_eligible,
     trilu_nki_indices,
@@ -82,7 +104,11 @@ from torch_neuronx.python_ops.nki_kernels.tril_indices import (
     trilu_raise_oversize,
 )
 from torch_neuronx.python_ops.torch_mlir.ops.binary_math import logaddexp2_ref
-from torch_neuronx.utils import get_logical_neuron_cores
+from torch_neuronx.utils import (
+    get_logical_neuron_cores,
+    use_dynamic_nki_kernels,
+    use_tiled_grouped_mm_kernels,
+)
 
 wrapped_flash_fwd = wrap_nki(attention_cte)
 # The attention kernel accepts a V head dim that differs from Q/K (MLA) only once its config
@@ -90,12 +116,15 @@ wrapped_flash_fwd = wrap_nki(attention_cte)
 _NKI_ATTENTION_SUPPORTS_V_HEAD_DIM = "d_v" in getattr(AttnConfig, "__dataclass_fields__", {})
 wrapped_flash_bwd = wrap_nki(attention_bwd)
 
+from torch_neuronx.python_ops import one_hot_reduce
+from torch_neuronx.python_ops.nki_kernels.bound_check import _mask_bounds_check_kernel
 from torch_neuronx.python_ops.nki_kernels.embedding_dense_backward_nki import (
     embedding_dense_backward_nki as _embedding_dense_backward_nki_kernel,
 )
 
 wrapped_embedding_dense_backward_nki = wrap_nki(_embedding_dense_backward_nki_kernel)
 wrapped_triangular_solve_batched_nki = wrap_nki(_triangular_solve_batched_nki_kernel)
+wrapped_mask_bounds_check = wrap_nki(_mask_bounds_check_kernel)
 
 # Build the base decomposition table from standard PyTorch decompositions
 # for ops that are not supported by the backend (yet)
@@ -128,16 +157,14 @@ neuron_decompositions = get_decompositions(
         aten.embedding,
         aten.native_layer_norm_backward,
         aten.nll_loss_backward,
-        aten.clamp_min,
-        aten.clamp_max,
+        aten.clamp_min.default,
+        aten.clamp_max.default,
         aten.linear_backward,
         aten._fused_rms_norm_backward,
         aten.fill.Scalar,
         aten.fill.Tensor,
         aten.index_add,
         aten.native_dropout_backward,
-        aten.gelu_backward,
-        aten.threshold_backward,
         aten._log_softmax_backward_data,
         aten._softmax_backward_data,
         aten.select_backward,
@@ -151,6 +178,7 @@ neuron_decompositions = get_decompositions(
         aten.addmv,
         aten.sinc,
         aten.vdot,
+        aten.renorm,
         aten.xlogy,
         aten.special_xlog1py,
         aten.special_entr,
@@ -187,7 +215,6 @@ neuron_decompositions = get_decompositions(
         aten._addmm_activation,
         aten._chunk_cat,
         aten.batch_norm_backward,
-        aten.grid_sampler_2d,
         aten.remainder.Scalar_Tensor,
         aten.rsub.Tensor,
         aten.unfold_backward,
@@ -200,6 +227,7 @@ neuron_decompositions = get_decompositions(
         aten.max_unpool2d,
         aten.max_unpool3d,
         aten.split_with_sizes_copy,
+        aten.unbind_copy,
         aten._adaptive_avg_pool2d,
         # upsample/interpolate is registered explicitly below (see
         # _interpolation_maps), not pulled in: PyTorch's nearest builtin casts its
@@ -646,6 +674,29 @@ def dot_empty_shortcut(a, b):
     return _zero_result((), a, b)
 
 
+@register_decomposition([aten._new_zeros_with_same_feature_meta.default])
+def _new_zeros_with_same_feature_meta_decomp(self, other, self_num_batch_dims=0):
+    """Decompose ``_new_zeros_with_same_feature_meta`` without batch dims into ``zeros_like``.
+
+    Forward-mode AD (``torch.func.jvp``, ``torch.func.linearize``) uses this op to make
+    a zero tangent with the layout of the primal. Torch-MLIR has no lowering for it, so
+    a graph that contains it does not compile. Without batch dims, the ATen kernel gives
+    zeros with the sizes, strides, dtype and device of ``other``.
+
+    Args:
+        self (torch.Tensor): Tangent. Only its batch dims are used.
+        other (torch.Tensor): Primal that gives the feature sizes and the options.
+        self_num_batch_dims (int): Number of leading batch dims of ``self``.
+
+    Returns:
+        torch.Tensor | NotImplemented: Zeros like ``other``, or ``NotImplemented`` if
+            ``self`` has batch dims.
+    """
+    if self_num_batch_dims != 0:
+        return NotImplemented
+    return torch.zeros_like(other, memory_format=torch.preserve_format)
+
+
 _NATIVE_FUSED_RMS_NORM = get_decompositions([aten._fused_rms_norm])[aten._fused_rms_norm.default]
 
 
@@ -685,6 +736,10 @@ def ormqr_decomposition(self, input2, input3, left=True, transpose=False):
     Returns:
         torch.Tensor: Product with the reconstructed ``op(Q)``.
     """
+    # The plain transpose is wrong for a complex Q, which needs the conjugate transpose.
+    # Keep aten.ormqr, so that a complex call fails instead of giving a wrong result.
+    if self.is_complex():
+        return NotImplemented
     reflectors = self
     tau = input2
     other = input3
@@ -997,7 +1052,7 @@ def _fused_adam_tensor_lr_fake(
 # The ``.out`` overload rides along via functionalization → default.
 #
 # Cost note: this always runs S_MAX squarings rather than exactly s. For the
-# small matrices matrix_exp targets that is negligible; a dynamic_range NKI
+# small matrices matrix_exp targets that is negligible; a fori_loop NKI
 # kernel could do exactly s squarings if this ever needs to be tightened.
 @register_decomposition([aten.linalg_matrix_exp.default])
 def linalg_matrix_exp_decomposition(a, taylor_order: int = 10, s_max: int = 18):
@@ -1357,6 +1412,286 @@ def norm_scalaropt_dim_dtype(self, p, dim, keepdim, dtype):
     return _norm_to_vector_norm(self, p, dim, keepdim, dtype=dtype)
 
 
+@register_decomposition([aten.sum.default, aten.sum.dim_IntList])
+def sum_decomposition(x, dim=None, keepdim=False, *, dtype=None):
+    """Accumulate ``sum`` in PyTorch's computation dtype (fp32 for bf16/fp16 results).
+
+    Args:
+        x (torch.Tensor): Input tensor.
+        dim (int | Sequence[int] | None, optional): Dimensions to reduce. Defaults to ``None``.
+        keepdim (bool, optional): Preserve reduced dimensions. Defaults to ``False``.
+        dtype (torch.dtype, optional): Result dtype. Defaults to ``x.dtype``.
+
+    Returns:
+        torch.Tensor | NotImplemented: Sum in the result dtype, or ``NotImplemented``
+            unless the result dtype is bfloat16 or float16.
+    """
+    out_dtype = dtype or x.dtype
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        return NotImplemented
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return NotImplemented
+    return torch.sum(x.to(out_dtype), dim, keepdim, dtype=acc_dtype).to(out_dtype)
+
+
+@register_decomposition([aten.var.correction])
+def var_correction_decomposition(x, dim=None, *, correction=None, keepdim=False):
+    """Compute low-precision ``var.correction`` in its computation dtype.
+
+    Args:
+        x (torch.Tensor): Input tensor.
+        dim (int | Sequence[int] | None, optional): Dimensions to reduce. Defaults to ``None``.
+        correction (Number | None, optional): Difference between sample size and degrees of
+            freedom. Defaults to ``None``.
+        keepdim (bool, optional): Preserve reduced dimensions. Defaults to ``False``.
+
+    Returns:
+        torch.Tensor | NotImplemented: Variance in the input dtype, or ``NotImplemented``
+            when the input dtype is already its computation dtype.
+    """
+    out_dtype = x.dtype
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        return NotImplemented
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return NotImplemented
+    return torch.var(x.to(acc_dtype), dim, correction=correction, keepdim=keepdim).to(out_dtype)
+
+
+@register_decomposition([aten.var_mean.correction])
+def var_mean_correction_decomposition(x, dim=None, *, correction=None, keepdim=False):
+    """Compute low-precision ``var_mean.correction`` in its computation dtype.
+
+    Args:
+        x (torch.Tensor): Input tensor.
+        dim (int | Sequence[int] | None, optional): Dimensions to reduce. Defaults to ``None``.
+        correction (Number | None, optional): Difference between sample size and degrees of
+            freedom. Defaults to ``None``.
+        keepdim (bool, optional): Preserve reduced dimensions. Defaults to ``False``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor] | NotImplemented: Variance and mean in the input
+            dtype, or ``NotImplemented`` when the input dtype is already its computation dtype.
+    """
+    out_dtype = x.dtype
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        return NotImplemented
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return NotImplemented
+    variance, mean = torch.var_mean(x.to(acc_dtype), dim, correction=correction, keepdim=keepdim)
+    return variance.to(out_dtype), mean.to(out_dtype)
+
+
+@register_decomposition([aten.std.correction])
+def std_correction_decomposition(x, dim=None, *, correction=None, keepdim=False):
+    """Compute low-precision ``std.correction`` in its computation dtype.
+
+    Args:
+        x (torch.Tensor): Input tensor.
+        dim (int | Sequence[int] | None, optional): Dimensions to reduce. Defaults to ``None``.
+        correction (Number | None, optional): Difference between sample size and degrees of
+            freedom. Defaults to ``None``.
+        keepdim (bool, optional): Preserve reduced dimensions. Defaults to ``False``.
+
+    Returns:
+        torch.Tensor | NotImplemented: Standard deviation in the input dtype, or
+            ``NotImplemented`` when the input dtype is already its computation dtype.
+    """
+    out_dtype = x.dtype
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        return NotImplemented
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return NotImplemented
+    return torch.std(x.to(acc_dtype), dim, correction=correction, keepdim=keepdim).to(out_dtype)
+
+
+@register_decomposition([aten.mean.default, aten.mean.dim])
+def mean_decomposition(x, dim=None, keepdim=False, *, dtype=None):
+    """Accumulate ``mean`` in PyTorch's computation dtype.
+
+    Args:
+        x (torch.Tensor): Input tensor.
+        dim (int | Sequence[int] | None, optional): Dimensions to reduce. Defaults to ``None``.
+        keepdim (bool, optional): Preserve reduced dimensions. Defaults to ``False``.
+        dtype (torch.dtype, optional): Result dtype. Defaults to ``x.dtype``.
+
+    Returns:
+        torch.Tensor | NotImplemented: Mean in the result dtype, or ``NotImplemented``
+            unless the result dtype is bfloat16 or float16.
+    """
+    out_dtype = dtype or x.dtype
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        return NotImplemented
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return NotImplemented
+    return torch.mean(x.to(out_dtype), dim, keepdim, dtype=acc_dtype).to(out_dtype)
+
+
+@register_decomposition([aten.mse_loss.default])
+def mse_loss_decomposition(x, target, reduction=1):
+    """Compute low-precision mean MSE loss in its computation dtype.
+
+    Args:
+        x (torch.Tensor): Predicted values.
+        target (torch.Tensor): Target values.
+        reduction (int, optional): Reduction mode. Defaults to one for mean.
+
+    Returns:
+        torch.Tensor | NotImplemented: Mean loss in the promoted result dtype, or
+            ``NotImplemented`` for other dtypes and reduction modes.
+    """
+    out_dtype = torch.result_type(x, target)
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype or reduction != 1:
+        return NotImplemented
+    return aten.mse_loss.default(x.to(acc_dtype), target.to(acc_dtype), reduction).to(out_dtype)
+
+
+def _normalization_stats_dtype(input, weight, bias):
+    """Return the ATen statistics dtype for a valid normalization dtype combination."""
+    acc_dtype = torch._prims_common.get_computation_dtype(input.dtype)
+    parameters = [value for value in (weight, bias) if value is not None]
+    if not parameters:
+        return input.dtype
+    parameter_dtype = parameters[0].dtype
+    if parameter_dtype not in (input.dtype, acc_dtype) or any(
+        value.dtype != parameter_dtype for value in parameters[1:]
+    ):
+        return None
+    return parameter_dtype
+
+
+@register_decomposition([aten.native_layer_norm.default])
+def native_layer_norm_wide_decomposition(input, normalized_shape, weight, bias, eps):
+    """Compute low-precision native layer normalization in its computation dtype.
+
+    Args:
+        input (torch.Tensor): Input tensor.
+        normalized_shape (Sequence[int]): Dimensions normalized by layer normalization.
+        weight (torch.Tensor | None): Optional scale.
+        bias (torch.Tensor | None): Optional bias.
+        eps (float): Value added to the variance for numerical stability.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | NotImplemented: Output in the input
+            dtype and statistics in the affine dtype, or ``NotImplemented`` when no promotion
+            is needed or the affine dtypes are incompatible.
+    """
+    out_dtype = input.dtype
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    stats_dtype = _normalization_stats_dtype(input, weight, bias)
+    if acc_dtype == out_dtype or stats_dtype is None:
+        return NotImplemented
+
+    wide_weight = None if weight is None else weight.to(acc_dtype)
+    wide_bias = None if bias is None else bias.to(acc_dtype)
+    output, mean, rstd = aten.native_layer_norm.default(
+        input.to(acc_dtype), normalized_shape, wide_weight, wide_bias, eps
+    )
+    return output.to(out_dtype), mean.to(stats_dtype), rstd.to(stats_dtype)
+
+
+@register_decomposition([aten.native_group_norm.default])
+def native_group_norm_wide_decomposition(input, weight, bias, n, c, hxw, group, eps):
+    """Compute low-precision native group normalization in its computation dtype.
+
+    Args:
+        input (torch.Tensor): Input tensor.
+        weight (torch.Tensor | None): Optional per-channel scale.
+        bias (torch.Tensor | None): Optional per-channel bias.
+        n (int): Batch size.
+        c (int): Channel count.
+        hxw (int): Product of spatial dimensions.
+        group (int): Group count.
+        eps (float): Value added to the variance for numerical stability.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | NotImplemented: Output in the input
+            dtype and statistics in the affine dtype, or ``NotImplemented`` when no promotion
+            is needed or the affine dtypes are incompatible.
+    """
+    out_dtype = input.dtype
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    stats_dtype = _normalization_stats_dtype(input, weight, bias)
+    if acc_dtype == out_dtype or stats_dtype is None:
+        return NotImplemented
+
+    wide_weight = None if weight is None else weight.to(acc_dtype)
+    wide_bias = None if bias is None else bias.to(acc_dtype)
+    output, mean, rstd = aten.native_group_norm.default(
+        input.to(acc_dtype), wide_weight, wide_bias, n, c, hxw, group, eps
+    )
+    return output.to(out_dtype), mean.to(stats_dtype), rstd.to(stats_dtype)
+
+
+_native_group_norm_backward_base_decomposition = neuron_decompositions.pop(
+    aten.native_group_norm_backward.default
+)
+
+
+@register_decomposition([aten.native_group_norm_backward.default])
+def native_group_norm_backward_wide_decomposition(
+    grad_out, input, mean, rstd, weight, n, c, hxw, group, output_mask
+):
+    """Compute low-precision native group normalization gradients in the computation dtype.
+
+    Args:
+        grad_out (torch.Tensor): Gradient of the forward output.
+        input (torch.Tensor): Forward input.
+        mean (torch.Tensor): Saved group means.
+        rstd (torch.Tensor): Saved reciprocal standard deviations.
+        weight (torch.Tensor | None): Optional per-channel scale.
+        n (int): Batch size.
+        c (int): Channel count.
+        hxw (int): Product of spatial dimensions.
+        group (int): Group count.
+        output_mask (Sequence[bool]): Gradients to compute.
+
+    Returns:
+        tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | NotImplemented:
+            Requested activation and parameter gradients in their ATen dtypes, or
+            ``NotImplemented`` for incompatible low-precision inputs. Inputs that need no
+            promotion use the existing decomposition unchanged.
+    """
+    out_dtype = input.dtype
+    acc_dtype = torch._prims_common.get_computation_dtype(out_dtype)
+    if acc_dtype == out_dtype:
+        return _native_group_norm_backward_base_decomposition(
+            grad_out, input, mean, rstd, weight, n, c, hxw, group, output_mask
+        )
+
+    parameter_dtype = weight.dtype if weight is not None else mean.dtype
+    if (
+        parameter_dtype not in (out_dtype, acc_dtype)
+        or mean.dtype != parameter_dtype
+        or rstd.dtype != parameter_dtype
+    ):
+        return NotImplemented
+
+    wide_weight = None if weight is None else weight.to(acc_dtype)
+    grad_input, grad_weight, grad_bias = _native_group_norm_backward_base_decomposition(
+        grad_out.to(acc_dtype),
+        input.to(acc_dtype),
+        mean.to(acc_dtype),
+        rstd.to(acc_dtype),
+        wide_weight,
+        n,
+        c,
+        hxw,
+        group,
+        output_mask,
+    )
+    return (
+        None if grad_input is None else grad_input.to(out_dtype),
+        None if grad_weight is None else grad_weight.to(parameter_dtype),
+        None if grad_bias is None else grad_bias.to(parameter_dtype),
+    )
+
+
 def _clamp_promoted_dtype(self_dtype, *bounds):
     """PyTorch clamp type promotion: a float scalar bound promotes an integer
     input to the default float dtype, but leaves a float input unchanged."""
@@ -1455,11 +1790,68 @@ def clamp_decomp(self, min=None, max=None):
     return out
 
 
+# stablehlo.abs rejects unsigned integers, and abs is the identity for them. On Neuron,
+# abs of the int8 or int16 minimum saturates, but the CPU wraps it back to the minimum.
+@register_decomposition([aten.abs.default])
+def abs_narrow_int_decomp(self):
+    """Fix ``abs`` for unsigned and narrow signed ints. Other dtypes use the default lowering."""
+    # bool is not signed, but abs rejects bool. Keep that error.
+    if self.dtype != torch.bool and not self.dtype.is_signed:
+        return self.clone()
+    if self.dtype in (torch.int8, torch.int16):
+        return _wrap_int(torch.abs(self.to(torch.int32)), self.dtype).to(self.dtype)
+    return NotImplemented
+
+
+def _clamp_tensor(self, min=None, max=None):
+    bounds = [b for b in (min, max) if b is not None]
+    _, dt = torch._prims_common.elementwise_dtypes(
+        self,
+        *bounds,
+        type_promotion_kind=torch._prims_common.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    x = self.to(dt)
+    bounds = [b.to(dt) for b in bounds]
+    out = x
+    if min is not None:
+        out = torch.maximum(out, bounds[0])
+    if max is not None:
+        out = torch.minimum(out, bounds[-1])
+    if dt.is_floating_point:
+        # A NaN in self or in a bound gives NaN, as on the CPU. Set it explicitly,
+        # because maximum and minimum on Neuron do not propagate NaN.
+        nan = torch.isnan(x)
+        for b in bounds:
+            nan = nan | torch.isnan(b)
+        out = torch.where(nan, torch.full((), float("nan"), dtype=dt, device=out.device), out)
+    return out
+
+
+# The torch-mlir clamp.Tensor lowering fails when a bound broadcasts self to a larger
+# shape, or when an integer self has a float bound.
+@register_decomposition([aten.clamp.Tensor])
+def clamp_tensor_decomp(self, min=None, max=None):
+    """Decompose tensor-bounded ``clamp`` into broadcast maximum and minimum operations."""
+    return _clamp_tensor(self, min, max)
+
+
+@register_decomposition([aten.clamp_min.Tensor])
+def clamp_min_tensor_decomp(self, min):
+    """Decompose tensor-bounded ``clamp_min`` into a broadcast maximum."""
+    return _clamp_tensor(self, min=min)
+
+
+@register_decomposition([aten.clamp_max.Tensor])
+def clamp_max_tensor_decomp(self, max):
+    """Decompose tensor-bounded ``clamp_max`` into a broadcast minimum."""
+    return _clamp_tensor(self, max=max)
+
+
 # gcd's Euclidean recurrence is iterative; torch-mlir can't lower a data-dependent
 # loop. For fixed-width ints the worst case (consecutive Fibonacci inputs) terminates
 # in a bounded number of steps, so unroll a fixed count of elementwise ops. Step counts
 # are the Fibonacci-overflow depth per width, rounded up.
-_GCD_ITERS = {torch.int8: 16, torch.int16: 32, torch.int32: 64, torch.int64: 96}
+_GCD_ITERS = {torch.uint8: 16, torch.int8: 16, torch.int16: 32, torch.int32: 64, torch.int64: 96}
 
 
 def _gcd_unrolled(a, b, n_iter):
@@ -1474,43 +1866,102 @@ def _gcd_unrolled(a, b, n_iter):
     return a
 
 
+_NARROW_INTS = (torch.uint8, torch.int8, torch.int16)
+
+
+def _wrap_int(x, dtype):
+    """Wrap ``x`` to the range of the narrow ``dtype``. A narrowing cast saturates on Neuron."""
+    bits = torch.iinfo(dtype).bits
+    x = x & ((1 << bits) - 1)
+    if dtype.is_signed:
+        x = torch.where(x >= (1 << (bits - 1)), x - (1 << bits), x)
+    return x
+
+
+def _gcd_narrow(a, b, dtype):
+    # Match the CPU calc_gcd in int32. It takes abs in the narrow dtype, so abs(min) stays
+    # negative, and it uses the C remainder. For example, gcd(-127, -128) is -1 in int8.
+    a = _wrap_int(torch.abs(a.to(torch.int32)), dtype)
+    b = _wrap_int(torch.abs(b.to(torch.int32)), dtype)
+    for _ in range(_GCD_ITERS[dtype]):
+        nz = a != 0
+        safe = torch.where(nz, a, torch.ones_like(a))
+        r = torch.where(nz, torch.fmod(b, safe), torch.zeros_like(a))
+        b = torch.where(nz, a, b)
+        a = r
+    return b
+
+
 @register_decomposition([aten.gcd.default])
 def gcd_decomp(self, other):
     """Decompose ``gcd`` into a fixed-count unrolled Euclidean algorithm.
+
+    The operands are promoted first, as in the CPU kernel. Narrow integer inputs follow
+    the CPU kernel bit for bit, in ``int32``.
 
     Args:
         self (torch.Tensor): First integer tensor.
         other (torch.Tensor): Second integer tensor.
 
     Returns:
-        torch.Tensor: Elementwise greatest common divisors.
+        torch.Tensor: Elementwise greatest common divisors in the promoted dtype.
     """
-    n_iter = _GCD_ITERS.get(self.dtype, 64)
-    return _gcd_unrolled(self, other, n_iter)
+    dtype = torch.result_type(self, other)
+    a, b = self.to(dtype), other.to(dtype)
+    if dtype in _NARROW_INTS:
+        return _gcd_narrow(a, b, dtype).to(dtype)
+    return _gcd_unrolled(a, b, _GCD_ITERS.get(dtype, 64))
 
 
 @register_decomposition([aten.lcm.default])
 def lcm_decomp(self, other):
     """Decompose ``lcm`` into division, ``gcd``, multiplication, and absolute value.
 
-    Narrow integer inputs are computed in ``int32`` before conversion back to
-    the input dtype.
+    The operands are promoted first, as in the CPU kernel. Narrow integer inputs follow
+    the CPU kernel bit for bit. The kernel computes the product and the absolute value at
+    ``int`` width and wraps the result on return.
 
     Args:
         self (torch.Tensor): First integer tensor.
         other (torch.Tensor): Second integer tensor.
 
     Returns:
-        torch.Tensor: Elementwise least common multiples cast to ``self.dtype``.
+        torch.Tensor: Elementwise least common multiples in the promoted dtype.
     """
-    orig = self.dtype
-    compute = torch.int32 if orig in (torch.int8, torch.int16) else orig
-    a = self.to(compute)
-    b = other.to(compute)
-    g = _gcd_unrolled(a, b, _GCD_ITERS.get(compute, 64))
+    dtype = torch.result_type(self, other)
+    a, b = self.to(dtype), other.to(dtype)
+    if dtype in _NARROW_INTS:
+        g = _gcd_narrow(a, b, dtype)
+        a, b = a.to(torch.int32), b.to(torch.int32)
+    else:
+        g = _gcd_unrolled(a, b, _GCD_ITERS.get(dtype, 64))
     g_safe = torch.where(g == 0, torch.ones_like(g), g)
     out = torch.abs(torch.div(a, g_safe, rounding_mode="trunc") * b)
-    return out.to(orig)
+    return _wrap_int(out, dtype).to(dtype) if dtype in _NARROW_INTS else out
+
+
+# The torch-mlir fmax and fmin lowering emits a NaN compare that does not broadcast.
+# Select with the mask of the autograd formula: a tie keeps self, and a NaN keeps the
+# other operand. This does not depend on the NaN behavior of maximum on Neuron.
+def _fmax_fmin(self, other, compare):
+    dt = torch.result_type(self, other)
+    a, b = torch.broadcast_tensors(self.to(dt), other.to(dt))
+    keep = compare(a, b)
+    if dt.is_floating_point:
+        keep = keep | torch.isnan(b)
+    return torch.where(keep, a, b)
+
+
+@register_decomposition([aten.fmax.default])
+def fmax_decomp(self, other):
+    """Decompose ``fmax`` into a broadcast select that ignores NaN operands."""
+    return _fmax_fmin(self, other, torch.ge)
+
+
+@register_decomposition([aten.fmin.default])
+def fmin_decomp(self, other):
+    """Decompose ``fmin`` into a broadcast select that ignores NaN operands."""
+    return _fmax_fmin(self, other, torch.le)
 
 
 @register_decomposition([aten.cumprod.default])
@@ -1998,6 +2449,14 @@ def topk_decomposition(x, k, dim=-1, largest=True, sorted=True):
     if x.dtype == torch.bool:
         raise RuntimeError("topk does not support bool dtypes on Neuron")
 
+    if _use_device_sort(x, dim, k):
+        return device_sort.topk(x, k, dim, largest)
+    if x.dtype == torch.int32 and _on_neuron(x) and k != 0 and x.dim() > 0 and x.size(dim) != 1:
+        raise RuntimeError(
+            f"The device sort does not serve an int32 topk of k={k} over shape {tuple(x.shape)} "
+            f"along dim {dim}, and the compiler TopK rounds int32 to fp32."
+        )
+
     # Handle 0-d scalar tensors: unsqueeze, run topk, then squeeze back
     if x.ndim == 0:
         values, indices = torch.topk(x.unsqueeze(0), k, dim=0, largest=largest, sorted=sorted)
@@ -2010,6 +2469,8 @@ def topk_decomposition(x, k, dim=-1, largest=True, sorted=True):
         values, indices = torch.topk(
             x.to(torch.float32), k, dim=dim, largest=largest, sorted=sorted
         )
+        if orig_dtype == torch.int32:
+            return torch.gather(x, dim, indices), indices
         return values.to(orig_dtype), indices
 
     # Normalize dim to positive index
@@ -2483,6 +2944,746 @@ def _compute_attention_backward_nki(
     return grad_q, grad_k, grad_v
 
 
+def _varlen_padded_len(n: int) -> int:
+    # attention_bwd needs a key tile (128 to 512 tokens) that divides both the length and its
+    # 8192-token section, so pad to 128, 256, 512, or a multiple of 512.
+    if n <= 512:
+        return max(128, 1 << (n - 1).bit_length())
+    return -(-n // 512) * 512
+
+
+def _varlen_to_kernel(x: torch.Tensor, length: int, scale: float | None = None) -> torch.Tensor:
+    """Return packed (total, heads, dim) as (heads, length, dim), scaled and zero padded."""
+    x = x.transpose(0, 1)
+    if scale is not None:
+        # Scale in float32 and round once. Under torch.compile, a bf16 tensor times a Python
+        # float rounds the float to bf16 first.
+        x = (x.to(torch.float32) * scale).to(x.dtype)
+    if length != x.shape[1]:
+        x = F.pad(x, (0, 0, 0, length - x.shape[1]))
+    return x
+
+
+def _varlen_from_kernel(x: torch.Tensor, total: int, dtype: torch.dtype) -> torch.Tensor:
+    """Return a (heads, length, dim) kernel tensor as a packed (total, heads, dim) view."""
+    return x[:, :total].transpose(0, 1).to(dtype)
+
+
+def _varlen_eager_cu(cu: torch.Tensor, fill: int) -> torch.Tensor:
+    """Return an eager ``cu`` padded with ``fill`` to ``varlen_attn_plan.seq_bucket`` sequences.
+
+    The pad entries hold no tokens, so the results do not change. The eager ops that read ``cu``
+    then compile once per bucket, not once per sequence count.
+    """
+    from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan as plan
+
+    if not plan.fast_paths():
+        return cu
+    if cu.device.type == "neuron":
+        return plan._bucket_cu(cu, fill)
+    batch = cu.shape[0] - 1
+    return F.pad(cu, (0, plan.seq_bucket(batch) - batch), value=fill)
+
+
+def _varlen_key_bounds(
+    cum_seq_q: torch.Tensor,
+    cum_seq_k: torch.Tensor,
+    q_len: int,
+    k_len: int,
+    bottom_right_causal: bool = False,
+    window: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the fp32 [bound_min, bound_max) key range of each query token, shape (q_len,).
+
+    The pad query tokens form one more sequence that holds only the pad keys. With
+    bottom_right_causal, the causal mask aligns to the end of each sequence, as in
+    FlashAttention: query i of a sequence sees the keys before i + 1 + (k_end - q_end). A causal
+    ``window`` > 0 keeps only the last ``window`` keys before that end, the query's own included.
+    """
+    pos = torch.arange(q_len, device=cum_seq_q.device, dtype=torch.int32)
+    ends = cum_seq_q[1:].to(torch.int32)
+    seq_idx = (pos[:, None] >= ends[None, :]).sum(dim=1, dtype=torch.int32)
+    seq_starts = F.pad(cum_seq_k.to(torch.int32), (0, 1), value=k_len)
+    bound_min = torch.index_select(seq_starts, 0, seq_idx)
+    bound_max = torch.index_select(seq_starts, 0, seq_idx + 1)
+    if bottom_right_causal:
+        # k_end - q_end of each sequence. One gather of this difference compiles. Two gathers
+        # with the same index, one from each cu_seq tensor, fail in neuronx-cc (NCC_IRAC901).
+        shift = seq_starts[1:] - F.pad(ends, (0, 1), value=q_len)
+        bound_max = torch.minimum(bound_max, torch.index_select(shift, 0, seq_idx) + pos + 1)
+    if window:
+        # Without bottom_right_causal the kernel causal mask ends each query's keys at pos + 1.
+        causal_end = bound_max if bottom_right_causal else pos + 1
+        bound_min = torch.maximum(bound_min, causal_end - window)
+    return bound_min.to(torch.float32), bound_max.to(torch.float32)
+
+
+def _varlen_bounds_cu(cum_seq_q, cum_seq_k, q_len, k_len, traced):
+    """The cu_seq tensors for ``_varlen_key_bounds``: padded with q_len and k_len in eager."""
+    if traced:
+        return cum_seq_q, cum_seq_k
+    cu_q = _varlen_eager_cu(cum_seq_q, q_len)
+    same = cum_seq_k is cum_seq_q and k_len == q_len
+    return cu_q, cu_q if same else _varlen_eager_cu(cum_seq_k, k_len)
+
+
+def _compute_varlen_attention_nki(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cum_seq_q: torch.Tensor,
+    cum_seq_k: torch.Tensor,
+    is_causal: bool,
+    scale: float | None,
+    window: int = 0,
+    traced: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run packed (total, heads, dim) attention with per-token sequence bounds.
+
+    Returns views of the output (total_q, heads, dim) and the fp32 logsumexp (heads, total_q).
+    The kernel computes in bfloat16, except the softmax statistics, so float16 and float32 get
+    bfloat16 accuracy.
+    """
+    total_q, num_heads, head_dim = query.shape
+    total_k = key.shape[0]
+    q_len, k_len = _varlen_padded_len(total_q), _varlen_padded_len(total_k)
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+
+    # attention_cte rejects scale != 1.0 together with bounds, so fold the scale into Q.
+    # Remove this when nkilib folds the scale on the sequence-packing path.
+    q = _varlen_to_kernel(query, q_len, scale)
+    k = _varlen_to_kernel(key, k_len)
+    v = _varlen_to_kernel(value, k_len)
+    # The kernel causal mask uses packed positions, so it is correct only when queries and keys
+    # use one packing. attention_bwd also needs equal lengths for it. For other calls, the bounds
+    # hold the causal mask.
+    same_packing = cum_seq_q is cum_seq_k and q_len == k_len
+    bound_min, bound_max = _varlen_key_bounds(
+        *_varlen_bounds_cu(cum_seq_q, cum_seq_k, q_len, k_len, traced),
+        q_len,
+        k_len,
+        bottom_right_causal=is_causal and not same_packing,
+        window=window,
+    )
+
+    def head_bounds(b):
+        return b.expand(num_heads, q_len).unsqueeze(-1).contiguous()
+
+    output, neg_max, out_sum_recip = wrapped_flash_fwd[(int(get_logical_neuron_cores()),)](
+        q,
+        k,
+        v,
+        tp_q=True,
+        tp_k=True,
+        scale=1.0,
+        causal_mask=is_causal and same_packing,
+        cache_softmax=True,
+        bound_min=head_bounds(bound_min),
+        bound_max=head_bounds(bound_max),
+    )
+    # Same tiled LSE layout as _compute_attention_nki, with B * H = num_heads.
+    logsumexp = -(neg_max + torch.log(out_sum_recip))
+    logsumexp = logsumexp.to(torch.float32).reshape(num_heads, *logsumexp.shape[-2:])
+    logsumexp = logsumexp.transpose(-2, -1).reshape(num_heads, q_len)[:, :total_q]
+    output = _varlen_from_kernel(output, total_q, query.dtype)
+    if not same_packing:
+        # A query with no keys gets output 0 and LSE +inf, as in FlashAttention. The +inf LSE
+        # makes the softmax of that query 0 in the backward.
+        no_keys = (bound_max <= bound_min)[:total_q]
+        output = torch.where(no_keys[:, None, None], 0.0, output)
+        logsumexp = torch.where(no_keys, math.inf, logsumexp)
+    return output, logsumexp
+
+
+def _compute_varlen_attention_backward_nki(
+    grad_out: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    out: torch.Tensor,
+    logsumexp: torch.Tensor,
+    cum_seq_q: torch.Tensor,
+    cum_seq_k: torch.Tensor,
+    is_causal: bool,
+    scale: float | None,
+    window: int = 0,
+    traced: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return views of (grad_query, grad_key, grad_value) for _compute_varlen_attention_nki."""
+    total_q, num_heads, head_dim = query.shape
+    total_k, num_heads_k, _ = key.shape
+    q_len, k_len = _varlen_padded_len(total_q), _varlen_padded_len(total_k)
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+    # The backward kernel rebuilds the softmax from Q, K and the forward LSE. It treats
+    # softmax_scale=0.0 as unset and uses 1/sqrt(d), so for scale=0.0 it rebuilds a different
+    # softmax than the forward and gives wrong grads. So for scale=0.0, pass Q * 0 with
+    # softmax_scale=1.0: the scores are 0, as in the forward, and grad_k and grad_v are correct.
+    # The true grad_q has a factor of scale, so it is 0: return zeros.
+    zero_scale = scale == 0.0
+
+    def kernel_input(x, length, x_scale=None):
+        return _varlen_to_kernel(x, length, x_scale).unsqueeze(0).transpose(-2, -1)
+
+    # Pad rows get LSE 0. Their grad_out is 0, so they add no gradient.
+    lse_4d = F.pad(logsumexp, (0, q_len - total_q))
+    lse_4d = lse_4d.reshape(1, num_heads, q_len // 128, 128).transpose(-2, -1)
+    # The same test as in _compute_varlen_attention_nki.
+    same_packing = cum_seq_q is cum_seq_k and q_len == k_len
+    bound_min, bound_max = _varlen_key_bounds(
+        *_varlen_bounds_cu(cum_seq_q, cum_seq_k, q_len, k_len, traced),
+        q_len,
+        k_len,
+        bottom_right_causal=is_causal and not same_packing,
+        window=window,
+    )
+    logical_neuron_cores = int(get_logical_neuron_cores())
+    # Launch gridless when the work does not divide evenly, as in _compute_attention_backward_nki.
+    grid = (logical_neuron_cores,) if num_heads_k % logical_neuron_cores == 0 else ()
+    grad_q, grad_k, grad_v = wrapped_flash_bwd[grid](
+        kernel_input(query, q_len, 0.0 if zero_scale else None),  # Q * 0 for scale=0.0
+        kernel_input(key, k_len),
+        kernel_input(value, k_len),
+        kernel_input(out, q_len),
+        kernel_input(grad_out, q_len),
+        lse_4d,
+        use_causal_mask=is_causal and same_packing,
+        mixed_precision=True,
+        softmax_scale=1.0 if zero_scale else scale,  # see zero_scale above
+        bound_min=bound_min.unsqueeze(0),
+        bound_max=bound_max.unsqueeze(0),
+    )
+
+    def to_packed(g, total, ref):
+        return _varlen_from_kernel(g[0].transpose(-2, -1), total, ref.dtype)
+
+    return (
+        # For scale=0.0 the true grad_q is 0. The kernel grad_q used softmax_scale=1.0.
+        torch.zeros_like(query) if zero_scale else to_packed(grad_q, total_q, query),
+        to_packed(grad_k, total_k, key),
+        to_packed(grad_v, total_k, value),
+    )
+
+
+def _varlen_unsupported(problem: str, action: str) -> NotImplementedError:
+    return NotImplementedError(f"_flash_attention: {problem} is not supported on Neuron. {action}")
+
+
+def _varlen_check_device(name: str, t: torch.Tensor) -> None:
+    if t.device.type != "neuron":
+        raise RuntimeError(f"_flash_attention: {name} is on {t.device}. Move it to neuron.")
+
+
+def _varlen_check_like(name: str, t: torch.Tensor, dtype: torch.dtype, shape: tuple) -> None:
+    """Raise RuntimeError if t is not a neuron tensor with this dtype and shape."""
+    _varlen_check_device(name, t)
+    if t.dtype != dtype:
+        raise RuntimeError(f"_flash_attention: {name} has dtype {t.dtype}. Use {dtype}.")
+    if t.shape != shape:
+        raise RuntimeError(
+            f"_flash_attention: {name} has shape {tuple(t.shape)}. Use {tuple(shape)}."
+        )
+
+
+_VARLEN_NUM_SPLITS_ONE_MESSAGE = (
+    "_flash_attention: num_splits=1 runs as num_splits=None on Neuron. The kernels never split"
+    " the keys, but the output of a sequence is not guaranteed bitwise identical across batches:"
+    " the kernel choice and the nkilib key tiles depend on the other sequences in the batch."
+)
+
+
+@functools.cache
+def _warn_varlen_num_splits_one():
+    """Warn, once per process, that num_splits=1 does not make varlen attention batch invariant."""
+    warnings.warn(_VARLEN_NUM_SPLITS_ONE_MESSAGE, UserWarning, stacklevel=3)
+
+
+def _varlen_check_supported(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cum_seq_q: torch.Tensor | None,
+    cum_seq_k: torch.Tensor | None,
+    dropout_p: float = 0.0,
+    return_debug_mask: bool = False,
+    seqused_k: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    num_splits: int | None = None,
+) -> None:
+    """Raise an error if the varlen attention kernels cannot run the inputs.
+
+    The input checks match mha_varlen_fwd in CUDA FlashAttention. They read only metadata, so they
+    do not check the cu_seq values. That would need a device sync.
+    """
+    if cum_seq_q is None or cum_seq_k is None:
+        raise _varlen_unsupported(
+            "The dense (batch, seq, heads, dim) layout",
+            "Use the packed layout with cum_seq_q and cum_seq_k.",
+        )
+    for name, t in (
+        ("query", query),
+        ("key", key),
+        ("value", value),
+        ("cum_seq_q", cum_seq_q),
+        ("cum_seq_k", cum_seq_k),
+    ):
+        _varlen_check_device(name, t)
+    if dropout_p > 0.0:
+        raise _varlen_unsupported("dropout_p > 0", "Set dropout_p to 0.")
+    if return_debug_mask:
+        raise _varlen_unsupported("return_debug_mask", "Set return_debug_mask to False.")
+    for name, arg in (
+        ("seqused_k", seqused_k),
+        ("alibi_slopes", alibi_slopes),
+        ("block_table", block_table),
+    ):
+        if arg is not None:
+            raise _varlen_unsupported(name, f"Set {name} to None.")
+    if num_splits == 1:
+        _warn_varlen_num_splits_one()
+    elif num_splits is not None:
+        raise _varlen_unsupported(
+            f"num_splits={num_splits}",
+            "The kernels never split the keys. Set num_splits to None or 1.",
+        )
+    if query.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise _varlen_unsupported(f"dtype {query.dtype}", "Use bfloat16, float16 or float32.")
+    if not query.dtype == key.dtype == value.dtype:
+        raise RuntimeError(
+            f"_flash_attention: query, key and value have dtypes {query.dtype}, {key.dtype} and "
+            f"{value.dtype}. Use one dtype for all three."
+        )
+    for name, t in (("cum_seq_q", cum_seq_q), ("cum_seq_k", cum_seq_k)):
+        if t.dtype != torch.int32:
+            raise RuntimeError(f"_flash_attention: {name} has dtype {t.dtype}. Use torch.int32.")
+        if t.dim() != 1 or not t.is_contiguous():
+            raise RuntimeError(
+                f"_flash_attention: {name} has shape {tuple(t.shape)} and stride {t.stride()}. "
+                "Use a contiguous 1-D tensor."
+            )
+    if cum_seq_k.shape != cum_seq_q.shape or cum_seq_q.shape[0] < 2:
+        raise RuntimeError(
+            f"_flash_attention: cum_seq_q and cum_seq_k have shapes {tuple(cum_seq_q.shape)} and "
+            f"{tuple(cum_seq_k.shape)}. Use batch_size + 1 entries in both, with batch_size >= 1."
+        )
+    if query.dim() != 3:
+        raise RuntimeError(
+            f"_flash_attention: query has shape {tuple(query.shape)}. "
+            "Use (total_q, num_heads, head_dim)."
+        )
+    num_heads, head_dim = query.shape[1:]
+    if key.dim() != 3 or key.shape[-1] != head_dim or value.shape != key.shape:
+        raise RuntimeError(
+            f"_flash_attention: key and value have shapes {tuple(key.shape)} and "
+            f"{tuple(value.shape)}. Use (total_k, num_heads_k, {head_dim}) for both."
+        )
+    if num_heads % key.shape[1] != 0:
+        raise RuntimeError(
+            f"_flash_attention: {num_heads} query heads is not a multiple of {key.shape[1]} key "
+            "heads. Use a key head count that divides the query head count."
+        )
+    # Kernel limits of attention_cte and attention_bwd.
+    head_tiles = -(-head_dim // 128)
+    if num_heads > 512 or head_dim > 512 or head_dim % -(-head_dim // head_tiles) != 0:
+        raise _varlen_unsupported(
+            f"{num_heads} heads of dim {head_dim}",
+            "Use at most 512 heads and a head dim of at most 512 that splits into equal tiles.",
+        )
+    if int(get_logical_neuron_cores()) not in (1, 2):
+        raise _varlen_unsupported("This logical core count", "Use LNC 1 or 2.")
+
+
+def _varlen_check_out(out: torch.Tensor, query: torch.Tensor) -> None:
+    """Raise RuntimeError if out cannot hold the output for query, as mha_varlen_fwd checks.
+
+    Call it after _varlen_check_supported.
+    """
+    _varlen_check_like("out", out, query.dtype, query.shape)
+    if out.stride(-1) != 1:
+        raise RuntimeError(
+            f"_flash_attention: out has stride {out.stride()}. Use a contiguous last dimension."
+        )
+
+
+def _varlen_check_backward_inputs(
+    grad_out: torch.Tensor,
+    query: torch.Tensor,
+    out: torch.Tensor,
+    logsumexp: torch.Tensor,
+) -> None:
+    """Raise RuntimeError if grad_out, out or logsumexp do not match the forward for query.
+
+    Call it after _varlen_check_supported. The checks match mha_varlen_bwd in CUDA FlashAttention,
+    which also checks the LSE device. The kernel path pads and reshapes logsumexp, so check its
+    dtype and shape too. grad_out and out can have any layout: CUDA makes them contiguous first.
+    """
+    total_q, num_heads, _ = query.shape
+    _varlen_check_like("grad_out", grad_out, query.dtype, query.shape)
+    _varlen_check_like("out", out, query.dtype, query.shape)
+    _varlen_check_like("logsumexp", logsumexp, torch.float32, (num_heads, total_q))
+
+
+def _varlen_resolve_mask(
+    is_causal: bool,
+    window_size_left: int | None,
+    window_size_right: int | None,
+) -> tuple[bool, int]:
+    """Return (causal, window) of a call, where window is 0 or the keys a query sees.
+
+    As in FlashAttention, window_size (left, right) keeps the keys from i - left to i + right of
+    query i, and is_causal sets right to 0. So a causal window (W - 1, 0) keeps W keys, the
+    query's own included. Other windows raise an error.
+    """
+    left = -1 if window_size_left is None else window_size_left
+    right = 0 if is_causal else (-1 if window_size_right is None else window_size_right)
+    if left < -1 or right not in (-1, 0) or (left >= 0 and right != 0):
+        raise _varlen_unsupported(
+            f"window_size ({window_size_left}, {window_size_right})",
+            "Use (-1, -1), (-1, 0) or a causal window (W - 1, 0).",
+        )
+    return right == 0, left + 1 if left >= 0 else 0
+
+
+def _varlen_sequence_ids(cum_seq: torch.Tensor, total: int) -> torch.Tensor:
+    """Return the fp32 sequence index of each of the ``total`` packed tokens.
+
+    The tokens past ``cum_seq[-1]`` form one more sequence.
+    """
+    pos = torch.arange(total, device=cum_seq.device, dtype=torch.int32)
+    ends = cum_seq[1:].to(torch.int32)
+    return (pos[:, None] >= ends[None, :]).sum(dim=1, dtype=torch.int32).to(torch.float32)
+
+
+def _varlen_window_kernels(query, key, cum_seq_q, cum_seq_k, window, scale) -> bool:
+    """Whether the small-window kernels of ``_window_attn`` run this causal window call."""
+    from torch_neuronx.python_ops.nki_kernels import _window_attn
+    from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan as plan
+
+    total, heads, d = query.shape
+    if not all(isinstance(n, int) for n in (*query.shape, *key.shape)):
+        return False
+    if query.dtype != torch.bfloat16 or key.shape[0] != total or not window < total:
+        return False
+    if (scale is not None and not scale > 0) or not plan._same_tensor(cum_seq_q, cum_seq_k):
+        return False
+    lnc = int(get_logical_neuron_cores())
+    return _window_attn.supported(heads, key.shape[1], d, total, window, lnc, any_heads=True)
+
+
+def _varlen_heads_first(x: torch.Tensor) -> torch.Tensor:
+    return x.transpose(0, 1).unsqueeze(0)
+
+
+def _varlen_window_attention(query, key, value, cum_seq, window, scale, traced):
+    """Run a causal window call on the small-window kernels: packed output and (heads, T) LSE."""
+    from torch_neuronx.python_ops.nki_kernels import _window_attn
+
+    total, _, d = query.shape
+    scale = d**-0.5 if scale is None else scale
+    ids = _varlen_sequence_ids(cum_seq if traced else _varlen_eager_cu(cum_seq, total), total)
+    q, k, v = (_varlen_heads_first(x) for x in (query, key, value))
+    out, lse = _window_attn.forward(q, k, v, ids, scale, window)
+    return out[0].transpose(0, 1), lse[0]
+
+
+def _varlen_window_attention_backward(
+    grad_out, query, key, value, out, lse, cum_seq, window, scale, traced
+):
+    """Return (grad_query, grad_key, grad_value) of ``_varlen_window_attention``."""
+    from torch_neuronx.python_ops.nki_kernels import _window_attn
+
+    total, _, d = query.shape
+    scale = d**-0.5 if scale is None else scale
+    ids = _varlen_sequence_ids(cum_seq if traced else _varlen_eager_cu(cum_seq, total), total)
+    tensors = (_varlen_heads_first(x) for x in (grad_out, query, key, value, out))
+    grads = _window_attn.backward(*tensors, lse.unsqueeze(0), ids, scale, window)
+    return tuple(g[0].transpose(0, 1) for g in grads)
+
+
+def _varlen_kernels_measured(query, is_causal, scale) -> bool:
+    """Whether a measured rule of ``varlen_attn_plan`` covers the shape of this call.
+
+    The other shapes keep the nkilib kernels without a warm call of the varlen kernels: there the
+    varlen kernels are not faster. The varlen kernels mask scores with a large negative value, so
+    a scale <= 0 also keeps the nkilib kernels.
+    """
+    from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan as plan
+
+    total, heads, d = query.shape
+    if (scale is not None and not scale > 0) or not all(isinstance(n, int) for n in query.shape):
+        return False
+    per_core = heads // int(get_logical_neuron_cores())
+    return plan.forward_k(bool(is_causal), total, per_core, d) is not None
+
+
+def varlen_attention(
+    query, key, value, cum_seq_q, cum_seq_k, max_q, is_causal, scale, traced, window=0
+):
+    """Return the packed output and the fp32 logsumexp (heads, total_q) of a varlen call.
+
+    A causal ``window`` (see ``_varlen_resolve_mask``) runs on the small-window kernels when
+    they take the call, else on ``_compute_varlen_attention_nki``. Other calls run on the varlen
+    kernels of ``varlen_attn_plan`` when its ``attention`` picks them, else on
+    ``_compute_varlen_attention_nki``.
+    """
+    from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan as plan
+
+    args = (query, key, value, cum_seq_q, cum_seq_k)
+    window = window if window < key.shape[0] else 0
+    if window:
+        if _varlen_window_kernels(query, key, cum_seq_q, cum_seq_k, window, scale):
+            return _varlen_window_attention(query, key, value, cum_seq_q, window, scale, traced)
+        return _compute_varlen_attention_nki(*args, is_causal, scale, window=window, traced=traced)
+    packed = functools.partial(_compute_varlen_attention_nki, traced=traced)
+    if not _varlen_kernels_measured(query, is_causal, scale):
+        return packed(*args, is_causal, scale)
+    return plan.attention(*args, max_q, is_causal, scale, packed, traced=traced)
+
+
+def varlen_attention_backward(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    cum_seq_q,
+    cum_seq_k,
+    max_q,
+    is_causal,
+    scale,
+    traced,
+    window=0,
+):
+    """Return (grad_query, grad_key, grad_value) of ``varlen_attention``."""
+    from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan as plan
+
+    args = (grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k)
+    window = window if window < key.shape[0] else 0
+    if window:
+        if _varlen_window_kernels(query, key, cum_seq_q, cum_seq_k, window, scale):
+            return _varlen_window_attention_backward(
+                grad_out, query, key, value, out, logsumexp, cum_seq_q, window, scale, traced
+            )
+        return _compute_varlen_attention_backward_nki(
+            *args, is_causal, scale, window=window, traced=traced
+        )
+    packed = functools.partial(_compute_varlen_attention_backward_nki, traced=traced)
+    if not _varlen_kernels_measured(query, is_causal, scale):
+        return packed(*args, is_causal, scale)
+    return plan.attention_backward(*args, max_q, is_causal, scale, packed, traced=traced)
+
+
+def _flash_attention_forward_decomp(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cum_seq_q: torch.Tensor | None,
+    cum_seq_k: torch.Tensor | None,
+    max_q: int,
+    max_k: int,
+    dropout_p: float,
+    is_causal: bool,
+    return_debug_mask: bool,
+    *,
+    scale: float | None = None,
+    window_size_left: int | None = None,
+    window_size_right: int | None = None,
+    seqused_k: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    num_splits: int | None = None,
+):
+    """Compile-only decomposition of aten::_flash_attention_forward (packed layout)."""
+    _varlen_check_supported(
+        query,
+        key,
+        value,
+        cum_seq_q,
+        cum_seq_k,
+        dropout_p,
+        return_debug_mask,
+        seqused_k,
+        alibi_slopes,
+        block_table,
+        num_splits,
+    )
+    causal, window = _varlen_resolve_mask(is_causal, window_size_left, window_size_right)
+    out, lse = varlen_attention(
+        query, key, value, cum_seq_q, cum_seq_k, max_q, causal, scale, traced=True, window=window
+    )
+    rng_state = torch.zeros((2,), dtype=torch.uint64, device=query.device)
+    unused = torch.zeros((), dtype=torch.uint64, device=query.device)
+    debug_attn_mask = torch.empty(0, dtype=query.dtype, device=query.device)
+    # The kernel writes (heads, tokens, dim), but varlen_attn returns (tokens, heads, dim), so
+    # out is a transposed view. Make it contiguous, as on CUDA. Otherwise model code like
+    # out.view(tokens, heads * dim) fails under compile.
+    return out.contiguous(), lse.contiguous(), rng_state, unused, debug_attn_mask
+
+
+def _flash_attention_backward_decomp(
+    grad_out: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    out: torch.Tensor,
+    logsumexp: torch.Tensor,
+    cum_seq_q: torch.Tensor,
+    cum_seq_k: torch.Tensor,
+    max_q: int,
+    max_k: int,
+    dropout_p: float,
+    is_causal: bool,
+    rng_state: torch.Tensor,
+    unused: torch.Tensor,
+    *,
+    scale: float | None = None,
+    window_size_left: int | None = None,
+    window_size_right: int | None = None,
+):
+    """Compile-only decomposition of aten::_flash_attention_backward (packed layout)."""
+    _varlen_check_supported(query, key, value, cum_seq_q, cum_seq_k, dropout_p)
+    _varlen_check_backward_inputs(grad_out, query, out, logsumexp)
+    causal, window = _varlen_resolve_mask(is_causal, window_size_left, window_size_right)
+    args = (grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q)
+    grads = varlen_attention_backward(*args, causal, scale, traced=True, window=window)
+    # The kernel also writes the grads heads first. Make them contiguous, as on CUDA.
+    return tuple(g.contiguous() for g in grads)
+
+
+def _varlen_attn_decomp(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seq_q: torch.Tensor,
+    cu_seq_k: torch.Tensor | None,
+    max_q: int,
+    max_k: int,
+    is_causal: bool = False,
+    scale: float | None = None,
+    window_size: list[int] | None = None,
+    enable_gqa: bool = False,
+    seqused_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    num_splits: int | None = None,
+):
+    """Compile-only decomposition of torch_attn::_varlen_attn (torch.nn.attention.varlen_attn)."""
+    left, right = window_size or (-1, -1)
+    out, lse, rng_state, _, _ = _flash_attention_forward_decomp(
+        query,
+        key,
+        value,
+        cu_seq_q,
+        cu_seq_k,
+        max_q,
+        max_k,
+        0.0,
+        is_causal,
+        False,
+        scale=scale,
+        window_size_left=left,
+        window_size_right=right,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        num_splits=num_splits,
+    )
+    return out, lse, rng_state
+
+
+def _varlen_attn_backward_decomp(
+    grad_out: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    cu_seq_q: torch.Tensor,
+    cu_seq_k: torch.Tensor,
+    max_q: int,
+    max_k: int,
+    is_causal: bool,
+    rng_state: torch.Tensor,
+    scale: float | None = None,
+    window_size: list[int] | None = None,
+):
+    """Compile-only decomposition of torch_attn::_varlen_attn_backward."""
+    left, right = window_size or (-1, -1)
+    return _flash_attention_backward_decomp(
+        grad_out,
+        query,
+        key,
+        value,
+        out,
+        lse,
+        cu_seq_q,
+        cu_seq_k,
+        max_q,
+        max_k,
+        0.0,
+        is_causal,
+        rng_state,
+        rng_state,
+        scale=scale,
+        window_size_left=left,
+        window_size_right=right,
+    )
+
+
+def _varlen_attn_out_decomp(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seq_q: torch.Tensor,
+    cu_seq_k: torch.Tensor | None,
+    max_q: int,
+    max_k: int,
+    is_causal: bool = False,
+    scale: float | None = None,
+    window_size: list[int] | None = None,
+    enable_gqa: bool = False,
+    seqused_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    num_splits: int | None = None,
+):
+    """Compile-only decomposition of torch_attn::_varlen_attn_out (varlen_attn_out)."""
+    result, lse, _ = _varlen_attn_decomp(
+        query,
+        key,
+        value,
+        cu_seq_q,
+        cu_seq_k,
+        max_q,
+        max_k,
+        is_causal,
+        scale,
+        window_size,
+        enable_gqa,
+        seqused_k,
+        block_table,
+        num_splits,
+    )
+    # Check out before copy_, which would cast or broadcast into it.
+    _varlen_check_out(out, query)
+    out.copy_(result)
+    return lse
+
+
+def _varlen_attn_out_functional(mode, func, types, args, kwargs):
+    """Run torch_attn::_varlen_attn_out on Neuron tensors as _varlen_attn_out_decomp.
+
+    A decomposition runs below functionalization, and functionalization wraps a mutating custom
+    op in auto_functionalized_v2, which the FX importer cannot lower. Under functionalization,
+    out.copy_ becomes an input mutation, so the graph writes into the caller's out.
+    """
+    if args[1].device.type != "neuron":
+        return mode.__torch_dispatch__(func, types, args, kwargs)
+    with mode:
+        return _varlen_attn_out_decomp(*args, **kwargs)
+
+
 def compute_attention_backward_decomposition(
     grad_out: torch.Tensor,
     query: torch.Tensor,
@@ -2800,6 +4001,62 @@ def prims_shift_right_arithmetic(self, other):
     """
     self, other = _both_tensors(self, other)
     return aten.bitwise_right_shift.Tensor(self, other)
+
+
+def _bool_dim_reduce(op, name, self, dim, keepdim):
+    """Run a bool ``max.dim`` or ``min.dim`` in int32 and cast the values back to bool."""
+    if self.dtype != torch.bool:
+        return NotImplemented
+    if self.dim() > 0 and self.shape[dim] == 0:
+        raise IndexError(
+            f"{name}(): Expected reduction dim {dim % self.dim()} to have non-zero size."
+        )
+    values, indices = op(self.to(torch.int32), dim, keepdim)
+    return values.to(torch.bool), indices
+
+
+@register_decomposition([aten.max.dim])
+def bool_max_dim_decomposition(self, dim, keepdim=False):
+    """Compute bool ``max.dim`` in int32.
+
+    Args:
+        self (torch.Tensor): Input tensor.
+        dim (int): Dimension to reduce.
+        keepdim (bool, optional): Keep the reduced dimension. Defaults to ``False``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor] | NotImplemented: Bool values and int64 indices, or
+            ``NotImplemented`` for other dtypes.
+
+    Raises:
+        IndexError: If the reduced dimension is empty.
+
+    Note:
+        neuronx-cc rejects the bool reduce with indices (NCC_EVRF064).
+    """
+    return _bool_dim_reduce(aten.max.dim, "max", self, dim, keepdim)
+
+
+@register_decomposition([aten.min.dim])
+def bool_min_dim_decomposition(self, dim, keepdim=False):
+    """Compute bool ``min.dim`` in int32.
+
+    Args:
+        self (torch.Tensor): Input tensor.
+        dim (int): Dimension to reduce.
+        keepdim (bool, optional): Keep the reduced dimension. Defaults to ``False``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor] | NotImplemented: Bool values and int64 indices, or
+            ``NotImplemented`` for other dtypes.
+
+    Raises:
+        IndexError: If the reduced dimension is empty.
+
+    Note:
+        neuronx-cc rejects the bool reduce with indices (NCC_EVRF064).
+    """
+    return _bool_dim_reduce(aten.min.dim, "min", self, dim, keepdim)
 
 
 @register_decomposition([torch.ops.prims.remainder.default])
@@ -3323,9 +4580,50 @@ def _slice_backward_default(grad_output, input_sizes, dim, start, end, step):
     return torch.slice_scatter(grad_input, grad_output, dim, start, end, step)
 
 
+def _slice_backward_strided(grad_output, input_sizes, dim, start, end, step):
+    """Place a strided slice gradient with pads only, or use ``slice_scatter``."""
+    rank = len(input_sizes)
+    d = dim + rank if dim < 0 else dim
+    if not (0 <= d < rank and grad_output.dim() == rank):
+        return _slice_backward_default(grad_output, input_sizes, dim, start, end, step)
+    full = input_sizes[d]
+    count = grad_output.shape[d]
+    inner = input_sizes[d + 1 :]
+    if not all(isinstance(v, int) for v in (full, count, start, end, step, *inner)) or step <= 0:
+        return _slice_backward_default(grad_output, input_sizes, dim, start, end, step)
+    # Keep slice_scatter when the inner dims hold data. Its scatter copies whole rows there.
+    if math.prod(inner) != 1:
+        return _slice_backward_default(grad_output, input_sizes, dim, start, end, step)
+    low = _clamp_slice_bound(start, full)
+    high = max(low, _clamp_slice_bound(end, full))
+    if count != -(-(high - low) // step):
+        return _slice_backward_default(grad_output, input_sizes, dim, start, end, step)
+    if count == 0:
+        return grad_output.new_zeros(input_sizes)
+    if count == 1:
+        return torch.ops.aten.constant_pad_nd.default(
+            grad_output, _pad_spec(rank, d, low, full - low - 1), 0
+        )
+
+    # Put each element at offset k in a group of step slots. Then shift the groups to low.
+    # Keep the shift nonzero. neuronx-cc makes a slow strided write when the shift is zero.
+    k = 1 if low == 0 else 0
+    grad = grad_output.unsqueeze(d + 1)
+    grad = torch.ops.aten.constant_pad_nd.default(
+        grad, _pad_spec(rank + 1, d + 1, k, step - 1 - k), 0
+    )
+    grad = grad.flatten(d, d + 1)
+    shift = low - k
+    keep_start, keep_end = max(shift, 0), min(shift + count * step, full)
+    grad = grad.narrow(d, keep_start - shift, keep_end - keep_start)
+    return torch.ops.aten.constant_pad_nd.default(
+        grad, _pad_spec(rank, d, keep_start, full - keep_end), 0
+    )
+
+
 @register_decomposition([aten.slice_backward.default])
 def slice_backward_decomposition(grad_output, input_sizes, dim, start, end, step):
-    """Decompose ``slice_backward`` into padding for contiguous slices.
+    """Decompose ``slice_backward`` into padding when possible.
 
     Args:
         grad_output (torch.Tensor): Gradient of the sliced output.
@@ -3339,11 +4637,12 @@ def slice_backward_decomposition(grad_output, input_sizes, dim, start, end, step
         torch.Tensor: Gradient padded to ``input_sizes``.
 
     Note:
-        Uses ``constant_pad_nd`` for ``step == 1`` to avoid an indirect StableHLO scatter, and
-            falls back to ``slice_scatter`` otherwise.
+        Uses ``constant_pad_nd`` to avoid an indirect StableHLO scatter. For ``step > 1``, when
+            each dim after ``dim`` has size 1, a pad first puts ``step - 1`` zeros between
+            gradient elements. Other strided, symbolic, or invalid arguments use ``slice_scatter``.
     """
     if step != 1:
-        return _slice_backward_default(grad_output, input_sizes, dim, start, end, step)
+        return _slice_backward_strided(grad_output, input_sizes, dim, start, end, step)
 
     if dim < 0:
         dim = len(input_sizes) + dim
@@ -3452,10 +4751,11 @@ def _embedding_dense_backward_index_add(
         counts = torch.clamp(counts, min=1.0)
         grad_flat = grad_flat * (1.0 / counts)[indices_flat].unsqueeze(-1)
 
-    # Zero out gradients for padding positions
+    # Zero out gradients for padding positions. Use where, not a 0/1 multiply: aten skips
+    # these positions, so a NaN gradient at a padding position must not reach the row.
     if padding_idx >= 0:
-        mask = (indices_flat != padding_idx).unsqueeze(-1).to(grad_flat.dtype)
-        grad_flat = grad_flat * mask
+        keep = (indices_flat != padding_idx).unsqueeze(-1)
+        grad_flat = torch.where(keep, grad_flat, torch.zeros_like(grad_flat))
 
     grad_weight = torch.zeros(num_weights, embed_dim, dtype=torch.float32, device=grad_flat.device)
     grad_weight = grad_weight.index_add(0, indices_flat, grad_flat)
@@ -3477,10 +4777,10 @@ def _embedding_dense_backward_nki(
         counts = torch.clamp(counts, min=1.0)
         grad_flat = grad_flat * (1.0 / counts)[indices_flat].unsqueeze(-1).to(grad_flat.dtype)
 
-    # Zero out gradients for padding positions
+    # Zero out gradients for padding positions. See _embedding_dense_backward_index_add.
     if padding_idx >= 0:
-        mask = (indices_flat != padding_idx).unsqueeze(-1).to(grad_flat.dtype)
-        grad_flat = grad_flat * mask
+        keep = (indices_flat != padding_idx).unsqueeze(-1)
+        grad_flat = torch.where(keep, grad_flat, torch.zeros_like(grad_flat))
 
     # Sort so each index's duplicates are contiguous (the kernel dedups within a tile
     # and carries the running sum across tile boundaries). int32 indices for the
@@ -3694,14 +4994,6 @@ def as_strided_scatter_decomp(input, src, size, stride, storage_offset=0):
     return out if inverse is None else out.permute(inverse)
 
 
-def _true_rank(flat_mask):
-    # cumsum lowers to int64 matmul which the compiler errors on
-    # -> cast to fp32 for cumsum + cast back to int64
-    return torch.clamp(torch.cumsum(flat_mask.to(torch.float32), dim=0) - 1.0, min=0).to(
-        torch.int64
-    )
-
-
 def _blocked_prefix_sum(x):
     # Inclusive prefix sum over a 1-D tensor. A flat cumsum lowers to an [N, N]
     # triangular matmul; block into [R, C] with C ~ sqrt(N) so compile cost is
@@ -3719,6 +5011,71 @@ def _blocked_prefix_sum(x):
     row_offset = torch.matmul(row_csum[:, -1], tri_r)
     full = row_csum + row_offset.unsqueeze(1)
     return full.reshape(-1)[:n]
+
+
+def _true_rank(mask_flat):
+    """Return ``(is_true, rank)``; ``rank[i]`` counts the True positions before ``i``."""
+    if mask_flat.numel() == 0:
+        return mask_flat.to(torch.bool), mask_flat.to(torch.int64)
+    csum = _blocked_prefix_sum(mask_flat.to(torch.float32))
+    prev = torch.cat([csum.new_zeros(1), csum[:-1]])
+    return (csum - prev) > 0.5, torch.clamp(csum - 1.0, min=0).to(torch.int64)
+
+
+# Above this one-hot size, the row backward uses index_add.
+_ROW_ONEHOT_MAX_NUMEL = 1 << 24
+
+
+def _is_row_broadcast(mask, shape):
+    # A traced expand keeps stride 0.
+    if mask.dim() == 0 or len(shape) == 0 or shape[-1] <= 1:
+        return False
+    if mask.shape[-1] == 1:
+        return True
+    return tuple(mask.shape) == tuple(shape) and mask.stride(-1) == 0
+
+
+def _masked_scatter_rows(self, row_mask, source):
+    """masked_scatter for a mask with one flag per row of ``self``."""
+    shape = self.shape
+    H = shape[-1]
+    self_rows = self.reshape(-1, H)
+    src_flat = source.flatten()
+    n_src_rows = src_flat.numel() // H
+    if self_rows.shape[0] == 0 or n_src_rows == 0:
+        return self.clone()
+    src_rows = src_flat[: n_src_rows * H].reshape(n_src_rows, H)
+    is_true, rank = _true_rank(row_mask.broadcast_to(tuple(shape[:-1])).reshape(-1))
+    picked = torch.index_select(src_rows, 0, torch.clamp(rank, max=n_src_rows - 1))
+    return torch.where(is_true.unsqueeze(1), picked.to(self.dtype), self_rows).reshape(shape)
+
+
+def _masked_scatter_backward_rows(grad_output, row_mask, sizes):
+    """Gradient of :func:`_masked_scatter_rows` w.r.t. ``source``."""
+    numel = math.prod(sizes)
+    H = grad_output.shape[-1]
+    n_src_rows = numel // H
+    if numel == 0 or n_src_rows == 0:
+        return grad_output.new_zeros(sizes)
+    grad_rows = grad_output.reshape(-1, H)
+    if grad_rows.shape[0] == 0:
+        return grad_output.new_zeros(sizes)
+    rows_shape = tuple(grad_output.shape[:-1])
+    is_true, rank = _true_rank(row_mask.broadcast_to(rows_shape).reshape(-1))
+    if n_src_rows * grad_rows.shape[0] <= _ROW_ONEHOT_MAX_NUMEL:
+        # Exact: each output element sums one term.
+        rows = torch.arange(n_src_rows, device=rank.device, dtype=torch.int64).unsqueeze(1)
+        onehot = ((rank.unsqueeze(0) == rows) & is_true.unsqueeze(0)).to(grad_rows.dtype)
+        target = torch.matmul(onehot, grad_rows)
+    else:
+        contrib = grad_rows * is_true.to(grad_rows.dtype).unsqueeze(1)
+        target = grad_output.new_zeros(n_src_rows, H).index_add(
+            0, torch.clamp(rank, max=n_src_rows - 1), contrib
+        )
+    flat = target.reshape(-1)
+    if numel > n_src_rows * H:
+        flat = torch.cat([flat, flat.new_zeros(numel - n_src_rows * H)])
+    return flat.reshape(sizes)
 
 
 @register_decomposition([aten.masked_scatter.default])
@@ -3740,6 +5097,8 @@ def masked_scatter_decomposition(self, mask, source):
     """
     mask = mask.to(torch.bool)
     shape = torch.broadcast_shapes(self.shape, mask.shape)  # == result shape
+    if _is_row_broadcast(mask, shape) and tuple(self.shape) == tuple(shape):
+        return _masked_scatter_rows(self, mask[..., 0], source)
     self_flat = self.broadcast_to(shape).flatten()
     mask_flat = mask.broadcast_to(shape).flatten()
     if mask_flat.numel() == 0:
@@ -3751,10 +5110,7 @@ def masked_scatter_decomposition(self, mask, source):
     # fused select and gather then collapse toward source[0] and give wrong
     # results. The prefix-sum chain gives the condition a separate origin and
     # stops the fold.
-    csum = _blocked_prefix_sum(mask_flat.to(torch.float32))
-    prev = torch.cat([csum.new_zeros(1), csum[:-1]])
-    is_true = (csum - prev) > 0.5
-    gather_idx = torch.clamp(csum - 1.0, min=0).to(torch.int64)
+    is_true, gather_idx = _true_rank(mask_flat)
     picked = torch.index_select(source.flatten(), 0, gather_idx)
     return torch.where(is_true, picked, self_flat).reshape(shape)
 
@@ -3775,16 +5131,99 @@ def masked_scatter_backward_decomposition(grad_output, mask, sizes):
     if numel == 0:
         return grad_output.new_zeros(sizes)
 
+    if _is_row_broadcast(mask, grad_output.shape):
+        return _masked_scatter_backward_rows(grad_output, mask.to(torch.bool)[..., 0], sizes)
     mask_b = mask.to(torch.bool).broadcast_to(grad_output.shape)
     flat_grad = grad_output.flatten()
     flat_mask = mask_b.flatten()
 
-    rank = _true_rank(flat_mask)
+    _, rank = _true_rank(flat_mask)
     contrib = flat_grad * flat_mask.to(flat_grad.dtype)
 
     target = grad_output.new_zeros(numel)
     target = target.scatter_add(0, rank, contrib)
     return target.reshape(sizes)
+
+
+def grouped_mm_decomposition(a, b, offs, bias=None, out_dtype=None):
+    """Decompose grouped matmul for torch.compile/MLIR paths.
+
+    2D x 2D: a (d1, t), b (t, d2), offs (g,) -> (g, d1, d2)
+    2D x 3D: a (t, k), b (g, k, n), offs (g,) -> (t, n)
+
+    Routes to the tiled grouped_mm NKI kernels, which take arbitrary ``offs``.
+    """
+    from torch_neuronx.python_ops.grouped_mm import (
+        tiled_2d_2d_supported,
+        tiled_2d_3d_supported,
+    )
+
+    if bias is not None or out_dtype not in (None, a.dtype):
+        return NotImplemented
+    if a.dim() != 2 or b.dim() not in (2, 3):
+        return NotImplemented
+
+    if b.dim() == 2 and tiled_2d_2d_supported(a, b, offs):
+        from torch_neuronx.python_ops.nki_kernels.grouped_mm_tiled import (
+            grouped_mm_tiled_2d_2d_nki,
+        )
+
+        return grouped_mm_tiled_2d_2d_nki(a, b, offs)
+
+    if b.dim() == 3 and tiled_2d_3d_supported(a, b, offs):
+        from torch_neuronx.python_ops.nki_kernels.grouped_mm_tiled import (
+            grouped_mm_tiled_2d_3d_nki,
+        )
+
+        return grouped_mm_tiled_2d_3d_nki(a, b, offs)
+
+    return NotImplemented
+
+
+def ragged_grouped_mm_decomposition(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    offs: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Decompose ``_grouped_mm`` into the ragged NKI kernels that eager runs.
+
+    The kernels read ``offs`` on device, so a new routing does not recompile.
+    The core autograd formula gives the backward calls, which come here too.
+
+    Returns:
+        torch.Tensor: The grouped product.
+
+    Raises:
+        RuntimeError: If ``grouped_mm_traceable`` rejects the call. No other lowering of
+            ``_grouped_mm`` exists, so the call cannot stay in the graph.
+    """
+    from torch_neuronx.python_ops.grouped_mm import grouped_mm_traceable, grouped_mm_traced
+
+    if not grouped_mm_traceable(mat_a, mat_b, offs, bias, out_dtype):
+        shapes = [
+            (tuple(t.shape), tuple(t.stride()), t.dtype) if isinstance(t, torch.Tensor) else t
+            for t in (mat_a, mat_b, offs)
+        ]
+        raise RuntimeError(
+            f"aten._grouped_mm cannot lower in this graph: the ragged NKI kernels do not take "
+            f"this call (shape, stride, dtype of a, b, offs: {shapes}). The Neuron graph-break "
+            f"check sends such a call to eager, but it runs only for a backend named 'neuron'. "
+            f"Compile with backend='neuron'."
+        )
+    return grouped_mm_traced(mat_a, mat_b, offs)
+
+
+# Without the ragged or the tiled kernels, torch.compile breaks the graph at grouped_mm instead.
+if use_dynamic_nki_kernels():
+    ragged_grouped_mm_decomposition = register_decomposition([aten._grouped_mm.default])(
+        ragged_grouped_mm_decomposition
+    )
+elif use_tiled_grouped_mm_kernels():
+    grouped_mm_decomposition = register_decomposition([aten._grouped_mm.default])(
+        grouped_mm_decomposition
+    )
 
 
 def _validate_convolution_inputs(
@@ -3900,6 +5339,150 @@ def _tuple(x: list | tuple | int, ndim: int):
     if len(t) < ndim:
         return t + (t[-1],) * (ndim - len(t))
     return t
+
+
+def _zero_stuff(t, factors):
+    """Insert factor - 1 zeros between the elements of each spatial dim."""
+    for i, f in enumerate(factors):
+        if f == 1:
+            continue
+        dim = 2 + i
+        n = t.shape[dim]
+        shape = list(t.shape)
+        shape[dim] = n * f
+        x = t.unsqueeze(dim + 1)
+        x = F.pad(x, [0, 0] * (x.ndim - dim - 2) + [0, f - 1])
+        t = x.reshape(shape).narrow(dim, 0, n * f - (f - 1))
+    return t
+
+
+def _split_stride_and_dilation(input, weight, stride, output_padding, dilation):
+    """Rewrite a transposed convolution so its window has stride or dilation 1.
+
+    neuronx-cc rejects a convolution window that has lhs_dilate (the stride) and
+    rhs_dilate (the dilation) above 1 at the same time. Its HLO verifier fails
+    with [NCC_EVRF010] "Operation convolution does not support both input
+    dilation and kernel dilation simultaneously". For example, conv_transpose2d
+    of a 1x1x4x4 input and a 1x1x3x3 weight with stride 2 and dilation 2 lowers
+    to one stablehlo.convolution with lhs_dilate = [2, 2] and rhs_dilate =
+    [2, 2]. The window is legal StableHLO. Either rewrite gives the same result:
+
+    - Weight: insert dilation - 1 zero taps into the weight, so dilation is 1.
+      With dilation 1, PyTorch needs output_padding below stride, so whole
+      strides of output_padding become trailing zero rows of the input.
+    - Input: insert stride - 1 zero rows into the input and append the
+      output_padding rows, so stride is 1.
+
+    1 and 2 spatial dims rewrite the weight. The input rewrite is cheaper when
+    the dilation is large, but neuronx-cc gives wrong values for it on some
+    shapes: grad_input of the grouped conv2d OpInfo sample (groups 2, stride
+    (3, 2), dilation 4) is wrong. Neither rewrite compiles for every shape: a
+    large stuffed kernel (49x49) hits [NCC_ITIN901] (NCC-9814). 3 spatial dims rewrite
+    the input: a zero-stuffed 3d kernel hits [NCC_ITIN902] in neuronx-cc and compiles for
+    minutes. The grouped conv_transpose3d OpInfo sample (kernel 4x4x4,
+    dilation 4, stride (3, 2, 1)) still hits [NCC_IBCG901] (NCC-9728).
+
+    Args:
+        input (torch.Tensor): Transposed-convolution input.
+        weight (torch.Tensor): Transposed-convolution weight.
+        stride (Sequence[int]): Stride for each spatial dim.
+        output_padding (Sequence[int]): Output padding for each spatial dim.
+        dilation (Sequence[int]): Dilation for each spatial dim.
+
+    Returns:
+        tuple: ``(input, weight, stride, output_padding, dilation)`` for an
+        equivalent transposed convolution.
+    """
+    ndim = len(stride)
+    if ndim < 3:
+        weight = _zero_stuff(weight, dilation)
+        extra = [op // s for op, s in zip(output_padding, stride, strict=True)]
+        input = F.pad(input, [v for e in reversed(extra) for v in (0, e)])
+        output_padding = tuple(op % s for op, s in zip(output_padding, stride, strict=True))
+        return input, weight, tuple(stride), output_padding, (1,) * ndim
+    input = _zero_stuff(input, stride)
+    input = F.pad(input, [v for op in reversed(output_padding) for v in (0, op)])
+    return input, weight, (1,) * ndim, (0,) * ndim, tuple(dilation)
+
+
+@register_decomposition([aten.convolution.default])
+def _transposed_convolution_split_window(
+    input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
+):
+    """Rewrite a transposed convolution with stride and dilation above 1.
+
+    See _split_stride_and_dilation. Eager lowering and torch.compile share this
+    table, so both take the rewrite; every other convolution is left as is. The
+    compiler limitation is tracked in NCC-9728.
+
+    TODO: Remove once neuronx-cc accepts both dilations in one window.
+    """
+    ndim = input.ndim - 2
+    stride, dilation = _tuple(stride, ndim), _tuple(dilation, ndim)
+    if not transposed or not (any(s > 1 for s in stride) and any(d > 1 for d in dilation)):
+        return NotImplemented
+    input, weight, stride, output_padding, dilation = _split_stride_and_dilation(
+        input, weight, stride, _tuple(output_padding, ndim), dilation
+    )
+    return aten.convolution.default(
+        input, weight, bias, stride, padding, dilation, True, output_padding, groups
+    )
+
+
+# A depthwise conv1d weight gradient with at most this many taps, over at least this many
+# output steps, is computed as one multiply-reduce per tap (_depthwise_conv1d_weight_grad).
+_DEPTHWISE_WGRAD_MAX_TAPS = 16
+_DEPTHWISE_WGRAD_MIN_STEPS = 128
+
+
+def _depthwise_conv1d_weight_grad(input, grad_output, taps, stride, padding, dilation):
+    """Weight gradient of a depthwise conv1d, as one multiply-reduce per tap.
+
+    ``grad_weight[c, 0, j] = sum_{n, t} input[n, c, t * stride + j * dilation - padding]
+    * grad_output[n, c, t]``, accumulated in float32, where positions outside the input
+    contribute nothing. The grouped-convolution form
+    ``[1, C*N, L] x [C*N, 1, L_out] -> [1, C*N, K]`` has one feature per group and the
+    whole output gradient as its kernel. neuronx-cc lays it out with K partitions and
+    many transposes, which makes the compile very slow for long sequences: about 20
+    minutes for the Mamba-Codestral-7B backward graph, ``[1, 5120, 8192] x [5120, 1, 8195]``.
+
+    Each tap multiplies only the output steps whose input position lies inside the input,
+    so the input is never padded. With a zero-padded copy, neuronx-cc built a kernel that
+    read memory it did not write (NCC-10197). After other kernels ran, that kernel gave NaN
+    weight gradients for 384, 576 and 1792 channels at 2048 steps, as in the Mamba2 conv1d
+    of Nemotron-H and Falcon-H1.
+
+    Args:
+        input (torch.Tensor): Forward input ``[N, C, L]``.
+        grad_output (torch.Tensor): Output gradient ``[N, C, L_out]``.
+        taps (int): Kernel size K.
+        stride (int): Forward stride.
+        padding (int): Forward padding on each side.
+        dilation (int): Forward dilation.
+
+    Returns:
+        torch.Tensor: Weight gradient ``[C, 1, K]`` in float32.
+    """
+    n, c, length = input.shape
+    steps = grad_output.shape[-1]
+    # One row per (channel, sample), each reduced over its own steps, then summed over N.
+    # A reduce of [N, C, L] over dims (0, 2) compiles about 2x slower on Codestral: the
+    # backend SBUF allocation of that layout takes 641 s, against 143 s for this one.
+    x = input.transpose(0, 1).reshape(c * n, length).float()
+    dy = grad_output.transpose(0, 1).reshape(c * n, steps).float()
+    grads = []
+    for j in range(taps):
+        offset = j * dilation - padding
+        # Output steps t with 0 <= t * stride + offset < length.
+        first = max(0, -(offset // stride))
+        last = min(steps, (length - 1 - offset) // stride + 1)
+        if last <= first:
+            grads.append(x.new_zeros(c * n))
+            continue
+        start = first * stride + offset
+        window = x[:, start : start + (last - first - 1) * stride + 1 : stride]
+        grads.append((window * dy[:, first:last]).sum(dim=-1))
+    return torch.stack(grads, dim=-1).reshape(c, n, taps).sum(dim=1).unsqueeze(1)
 
 
 @register_decomposition([aten.convolution_backward])
@@ -4034,14 +5617,30 @@ def torch_convolution_backward_overrideable(
         is_depthwise = groups == cin and cin == cout and cin_per_group == 1
 
         if not transposed:
-            if is_depthwise:
+            if (
+                is_depthwise
+                and ndim == 1
+                and kernel_size[0] <= _DEPTHWISE_WGRAD_MAX_TAPS
+                and spatial_out[0] >= _DEPTHWISE_WGRAD_MIN_STEPS
+            ):
+                grad_weight = _depthwise_conv1d_weight_grad(
+                    input, grad_output, kernel_size[0], stride[0], padding[0], dilation[0]
+                ).to(dtype)
+            elif is_depthwise:
                 # Depthwise convolution: use grouped conv trick for efficiency
                 # Reshape: [N, C, *spatial] -> [C, N, *spatial] -> [1, C*N, *spatial]
                 x_big = input.transpose(0, 1).reshape(1, cin * n, *spatial_in)
                 k_big = grad_output.transpose(0, 1).reshape(cin * n, 1, *spatial_out).contiguous()
 
+                # The forward stride is the dilation of the gradient as a kernel.
                 dw_big = conv_fn(
-                    x_big, k_big, bias=None, stride=1, padding=padding, dilation=1, groups=cin * n
+                    x_big,
+                    k_big,
+                    bias=None,
+                    stride=1,
+                    padding=padding,
+                    dilation=stride,
+                    groups=cin * n,
                 )
 
                 # Subsample by dilation and slice to kernel_size
@@ -4301,49 +5900,69 @@ def bucketize_scalar_out_decomposition(a, boundaries, *, out_int32=False, right=
 
 @register_decomposition([aten.histc.default])
 def histc_decomposition(input, bins=100, min=0, max=0):
-    """Decompose one-dimensional ``histc`` into comparisons and reductions.
+    """Decompose ``histc`` into comparisons and reductions with the ATen CPU bin formula.
 
     Args:
-        input (torch.Tensor): One-dimensional values to histogram.
+        input (torch.Tensor): Values to count. The input is flattened.
         bins (int, optional): Number of equal-width bins. Defaults to ``100``.
         min (Number, optional): Lower histogram bound. Defaults to ``0``.
         max (Number, optional): Upper histogram bound. Defaults to ``0``.
 
     Returns:
-        torch.Tensor: Per-bin counts in the input dtype, except that an identical-value
-            auto-range result uses float32.
+        torch.Tensor: Per-bin counts in the input dtype.
 
     Note:
-        Values outside ``[min, max]`` are ignored, ``max`` enters the last bin, and identical
-        auto-ranged values enter the middle bin. Multidimensional input is not flattened.
+        Values outside ``[min, max]`` are ignored and ``max`` enters the last bin. When
+        ``min == max`` the range comes from the data and expands by 1 on each side if it is
+        still empty. The bin of ``x`` is ``trunc((x - min) * bins / (max - min))``, rounded to
+        the input dtype after each operation as ATen does for float16 and bfloat16 (normal range).
+        Past 65504, float16 ``(x - min) * bins`` keeps the true bin, where CPU overflows into bin 0.
+        A range taken from the data stays a tensor, so it is not checked for being finite.
     """
-    if max == min:
-        min = input.min().item()
-        max = input.max().item()
-
-        # Handle edge case where all values are identical
+    data = input.flatten()
+    dtype = data.dtype
+    if max == min and data.numel() > 0:
+        # Tensor bounds: .item() would hit a data-dependent guard while tracing
+        lo = data.min()
+        hi = data.max()
+        same = lo == hi
+        lo, hi = torch.where(same, lo - 1, lo), torch.where(same, hi + 1, hi)
+    else:
+        check_histc_range(min, max)
         if max == min:
-            # When all values are identical, PyTorch puts all counts in the middle bin
-            hist = torch.zeros(bins, dtype=torch.float32, device=input.device)
-            hist[bins // 2] = float(input.numel())
-            return hist
+            min, max = min - 1, max + 1
+        lo = torch.full((), min, dtype=dtype, device=data.device)
+        hi = torch.full((), max, dtype=dtype, device=data.device)
 
-    bin_width = (max - min) / bins
+    work = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    # neuronx-cc drops a float32 -> float16 -> float32 round trip, so round with int ops.
+    drop = {torch.float16: 13, torch.bfloat16: 16}.get(dtype, 0)
 
-    # Calculate bin indices
-    bin_indices_float = (input - min) / bin_width
-    bin_indices_unclamped = bin_indices_float.long()
-    bin_indices = torch.clamp(bin_indices_unclamped, 0, bins - 1)
+    def round_bits(bits):
+        return (bits + ((1 << (drop - 1)) - 1) + ((bits >> drop) & 1)) & -(1 << drop)
 
-    # Create mask for values in valid range [min, max]
-    # This filters out values < min or > max
-    in_range_mask = (input >= min) & (input <= max)
-    bin_range = torch.arange(bins, device=input.device, dtype=input.dtype)
+    def rounded(t):
+        return round_bits(t.view(torch.int32)).view(torch.float32) if drop else t
+
+    # ATen multiplies by bins converted to the input dtype.
+    bins_w = bins
+    if drop:
+        bits = round_bits(struct.unpack("<i", struct.pack("<f", float(bins)))[0])
+        bins_w = struct.unpack("<f", struct.pack("<i", bits))[0]
+
+    lo_w, hi_w = lo.to(work), hi.to(work)
+    x = data.to(work)
+    if drop:
+        # A bitcast that directly follows a float16/bfloat16 -> float32 convert is mis-lowered.
+        x = torch.where(torch.isnan(x), float("nan"), x)
+    pos = rounded(rounded(rounded(x - lo_w) * bins_w) / rounded(hi_w - lo_w))
+    bin_indices = torch.clamp(torch.trunc(pos), 0, bins - 1).to(torch.int32)
+    in_range_mask = (data >= lo) & (data <= hi)
+    bin_range = torch.arange(bins, device=data.device, dtype=torch.int32)
     result_counts = torch.logical_and(
         in_range_mask.unsqueeze(0), bin_range.unsqueeze(1) == bin_indices.unsqueeze(0)
     )
-    result = torch.sum(result_counts, dim=1).to(input.dtype)
-    return result
+    return torch.sum(result_counts, dim=1).to(dtype)
 
 
 @register_decomposition([aten.index_select_backward])
@@ -4450,6 +6069,94 @@ def _scatter_reduce_via_scatter_reduce_two(input, dim, index, src, reduce):
     if reduce != "add":
         return NotImplemented
     return torch.ops.aten.scatter_reduce.two(input, dim, index, src, "sum", include_self=True)
+
+
+_SCATTER_COMBINE = {"amax": torch.maximum, "amin": torch.minimum, "prod": torch.mul}
+_SCATTER_REDUCE = {"amax": torch.amax, "amin": torch.amin, "prod": torch.prod}
+# Above this many (target, update) pairs, sort the updates instead of comparing every pair.
+_DENSE_SCATTER_PAIRS = 1 << 30
+# The device sort takes at most this many elements along the sorted dim.
+_MAX_SORT_LEN = 16384
+
+
+def _scatter_identity(reduce, dtype):
+    if reduce == "prod":
+        return 1
+    if dtype.is_floating_point:
+        return float("-inf") if reduce == "amax" else float("inf")
+    info = torch.iinfo(dtype)
+    return info.min if reduce == "amax" else info.max
+
+
+def _scatter_reduce_dense(xt, it, st, reduce, include_self):
+    rows = xt.shape[0]
+    targets = torch.arange(rows, device=it.device).view((rows,) + (1,) * it.dim())
+    hit = it.unsqueeze(0) == targets
+    vals = torch.where(hit, st.unsqueeze(0), _scatter_identity(reduce, st.dtype))
+    reduced = _SCATTER_REDUCE[reduce](vals, dim=1).to(xt.dtype)
+    if include_self:
+        return _SCATTER_COMBINE[reduce](xt, reduced)
+    return torch.where(hit.any(dim=1), reduced, xt)
+
+
+def _scatter_reduce_sorted_chunk(base, it, st, combine):
+    n, rows = it.shape[0], base.shape[0]
+    key, perm = torch.sort(it, dim=0, stable=True)
+    val = torch.gather(st, 0, perm)
+    step = 1
+    while step < n:
+        same = key[step:] == key[:-step]
+        val = torch.cat(
+            [val[:step], torch.where(same, combine(val[step:], val[:-step]), val[step:])], 0
+        )
+        step *= 2
+    last = torch.cat([key[1:] != key[:-1], torch.ones_like(key[:1], dtype=torch.bool)], 0)
+    target = torch.where(last, key, rows)
+    padded = torch.cat([base, base[:1]], 0)
+    val = combine(torch.gather(padded, 0, target), val)
+    return padded.scatter(0, target, val)[:rows]
+
+
+def _scatter_reduce_sorted(xt, it, st, reduce, include_self):
+    combine = _SCATTER_COMBINE[reduce]
+    base = xt if include_self else torch.full_like(xt, _scatter_identity(reduce, xt.dtype))
+    for start in range(0, it.shape[0], _MAX_SORT_LEN):
+        chunk = slice(start, start + _MAX_SORT_LEN)
+        base = _scatter_reduce_sorted_chunk(base, it[chunk], st[chunk], combine)
+    if include_self:
+        return base
+    hit = torch.zeros_like(xt, dtype=torch.bool).scatter(0, it, True)
+    return torch.where(hit, base, xt)
+
+
+@register_decomposition([aten.scatter_reduce.two])
+def scatter_reduce_two_decomposition(input, dim, index, src, reduce, include_self=True):
+    """Decompose ``scatter_reduce`` with ``amax``, ``amin`` or ``prod`` without a combining scatter.
+
+    neuronx-cc lowers a combining scatter to an indirect accumulate, which only adds, so
+    these reductions came out wrong. Reduce densely over (target, update) pairs when
+    there are few, else sort the updates by target, combine each run of equal targets
+    with a log-step segmented scan, and overwrite one value per target. ``sum`` and
+    ``mean`` keep the direct lowering.
+    """
+    if reduce not in _SCATTER_COMBINE or input.dim() == 0 or index.numel() == 0:
+        return NotImplemented
+    dim = dim % input.dim()
+    src = src[tuple(slice(0, n) for n in index.shape)]
+    rest = (slice(None), *(slice(0, n) for n in index.shape[:dim] + index.shape[dim + 1 :]))
+    xt = input.movedim(dim, 0)
+    part = xt[rest]
+    it, st = index.movedim(dim, 0), src.movedim(dim, 0)
+    if part.shape[0] * it.numel() <= _DENSE_SCATTER_PAIRS:
+        part = _scatter_reduce_dense(part, it, st, reduce, include_self)
+    else:
+        part = _scatter_reduce_sorted(part, it, st, reduce, include_self)
+    if part.shape != xt.shape:
+        grid = torch.meshgrid(
+            [torch.arange(n, device=xt.device) for n in part.shape], indexing="ij"
+        )
+        part = torch.index_put(xt, grid, part)
+    return part.movedim(0, dim)
 
 
 @register_decomposition([aten.scatter.reduce])
@@ -4834,6 +6541,47 @@ def _segment_reduce_backward_decomposition(
         grad_data = grad_data / per_pos_count
 
     return grad_data
+
+
+@register_decomposition([aten.avg_pool3d.default])
+def avg_pool3d_divisor_override_decomp(
+    input,
+    kernel_size,
+    stride=(),
+    padding=0,
+    ceil_mode=False,
+    count_include_pad=True,
+    divisor_override=None,
+):
+    """Decompose ``avg_pool3d`` with ``divisor_override`` into a window sum and a division.
+
+    The torch-mlir lowering ignores ``divisor_override``. The default lowering with
+    ``count_include_pad=True``, times the PyTorch window count, gives the window sum with
+    the same pooling geometry. The sum is in float32, so a 16-bit result rounds once.
+    Integer inputs truncate the quotient, as on the CPU, and are exact while the window
+    sum is below 2**24. Calls without ``divisor_override`` use the default lowering.
+    """
+    if divisor_override is None:
+        return NotImplemented
+    k = _tuple(kernel_size, 3)
+    s = _tuple(stride, 3) if stride else k
+    p = _tuple(padding, 3) if padding else (0, 0, 0)
+    x = input if input.dtype == torch.float32 else input.float()
+    avg = aten.avg_pool3d.default(x, k, s, p, ceil_mode, True, None)
+    # The PyTorch window count for count_include_pad=True. It is the kernel size except at
+    # the ceil-mode tail. Build it from constant runs: an iota-based count map makes
+    # neuronx-cc hang in RelaxPredicates.
+    counts = []
+    for o, i, kd, sd, pd in zip(avg.shape[-3:], input.shape[-3:], k, s, p, strict=True):
+        per_window = [min(j * sd + kd, i + 2 * pd) - j * sd for j in range(o)]
+        runs = [(c, len(list(g))) for c, g in itertools.groupby(per_window)]
+        counts.append(torch.cat([x.new_full((n,), c) for c, n in runs]))
+    c_t, c_h, c_w = counts
+    window_sum = avg * (c_t[:, None, None] * c_h[None, :, None] * c_w[None, None, :])
+    if input.dtype.is_floating_point:
+        return (window_sum / divisor_override).to(input.dtype)
+    window_sum = torch.round(window_sum).to(input.dtype)
+    return torch.div(window_sum, divisor_override, rounding_mode="trunc")
 
 
 @register_decomposition([aten.avg_pool3d_backward.default])
@@ -5392,24 +7140,59 @@ def argsort_decomposition(input, dim=-1, descending=False, stable=False):
     Returns:
         torch.Tensor: Indices that order ``input`` along ``dim``.
     """
+    if _use_device_sort(input, dim):
+        return device_sort.sort(input, dim, descending)[1]
     return torch.sort(input, dim=dim, descending=descending, stable=stable)[1]
+
+
+def _on_neuron(x):
+    """False for a CPU tensor, which the NKI kernel cannot take."""
+    return x.device.type != "cpu"
+
+
+def _use_device_sort(x, dim, k=None):
+    """True when a sort (``k is None``) or a topk of ``k`` along ``dim`` uses the device sort.
+
+    It serves every int32 and int64 call it can, because the compiler TopK rounds them to fp32.
+    int64 keys sort on their low 32 bits. It also serves the calls that the compiler TopK cannot
+    compile, a sort of ``MIN_SORT_NUMEL`` or more, and a topk of ``MIN_TOPK_K`` or more over
+    ``MIN_NUMEL`` or more.
+    """
+    # graph_break_ops imports this module while it collects the block list.
+    from torch_neuronx.neuron_dynamo_backend.graph_break_ops import compiler_topk_fits
+
+    n = x.size(dim) if x.dim() > 0 else 1
+    if not isinstance(n, int) or k == 0:
+        return False
+    if x.dtype in (torch.int32, torch.int64):
+        return _on_neuron(x) and device_sort.serves(x, dim)
+    if k is None:
+        fast = n >= device_sort.MIN_SORT_NUMEL
+        k = n
+    else:
+        fast = n >= device_sort.MIN_NUMEL and k >= device_sort.MIN_TOPK_K
+    if compiler_topk_fits(n, k) and not fast:
+        return False
+    return device_sort.supported(x, dim)
 
 
 @register_decomposition([aten.sort.default, aten.sort.stable])
 def sort_decomposition(self, dim=-1, descending=False, *, stable=None):
-    """Decompose ``sort`` into full-length ``topk``.
+    """Decompose ``sort`` into the device sort for long rows, else into full-length ``topk``.
 
     Args:
         self (torch.Tensor): Values to sort.
         dim (int, optional): Sorting dimension. Defaults to ``-1``.
         descending (bool, optional): Whether to sort greatest first. Defaults to ``False``.
-        stable (bool | None, optional): Ignored compatibility argument; tie ordering follows
-            ``topk``. Defaults to ``None``.
+        stable (bool | None, optional): The device sort is always stable. The ``topk`` path
+            ignores it. Defaults to ``None``.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: Sorted values and their indices.
     """
     k = self.size(dim) if self.dim() > 0 else 1
+    if _use_device_sort(self, dim):
+        return device_sort.sort(self, dim, descending)
     return torch.topk(self, k, dim=dim, largest=descending, sorted=True)
 
 
@@ -5956,6 +7739,42 @@ def bernoulli_p_decomp(self, p=0.5, *, generator=None):
     if generator is not None:
         return NotImplemented
     return (_standard_uniform(self, self.shape, self.dtype) < float(p)).to(self.dtype)
+
+
+@register_decomposition([aten.multinomial.default])
+def multinomial_decomp(self, num_samples, replacement=False, *, generator=None):
+    """Decompose ``multinomial`` into seeded Gumbel sampling.
+
+    Each sample adds Gumbel noise to the log-probabilities. With replacement, every sample takes
+    the argmax over its own noise draw. Without replacement, the top-k of one noise draw gives the
+    samples. Memory is linear in the number of categories.
+
+    Args:
+        self (torch.Tensor): 1-D or 2-D non-negative weights, one category for each element
+            of the last dim. The weights are not validated.
+        num_samples (int): Number of samples for each row.
+        replacement (bool, optional): Draw with replacement. Defaults to ``False``.
+        generator (torch.Generator | None, optional): Unsupported explicit generator. Defaults to
+            ``None``.
+
+    Returns:
+        torch.Tensor | NotImplemented: ``int64`` category indices with the shape
+            ``(*self.shape[:-1], num_samples)``, or ``NotImplemented`` for an explicit generator.
+    """
+    if generator is not None:
+        return NotImplemented
+    log_probs = torch.log(self.to(torch.float32))
+    ref = torch.empty((), device=self.device, dtype=torch.float32)
+    if replacement and num_samples > 1:
+        log_probs = log_probs.unsqueeze(-2)
+        shape = (*self.shape[:-1], num_samples, self.shape[-1])
+    else:
+        shape = self.shape
+    u = _standard_uniform(ref, shape, torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
+    scores = log_probs - torch.log(-torch.log(u))
+    if replacement and num_samples > 1:
+        return torch.argmax(scores, dim=-1)
+    return torch.topk(scores, num_samples, dim=-1).indices
 
 
 @register_decomposition([aten.normal.Tensor_Tensor])
@@ -7793,9 +9612,43 @@ def _foreach_norm_decomp(self, ord=2):
     return result
 
 
+@register_decomposition([aten.threshold_backward.default, aten.threshold_backward.grad_input])
+@out_wrapper("grad_input")
+def threshold_backward_decomposition(grad_output, self, threshold):
+    """Decompose threshold_backward.
+
+    threshold keeps x where x > threshold, so the gradient passes through there
+    and at NaN, as in PyTorch: (x <= threshold) ? 0 : grad_output. `x > threshold`
+    is false for NaN, so OR in an explicit isnan for floating-point inputs; the
+    `x <= threshold` form is miscompiled for NaN by neuronx-cc (NCC-9739). The
+    torch-mlir threshold decomposition has the same workaround.
+
+    TODO: Use the le form once the compiler is fixed (NCC-9739).
+
+    Args:
+        grad_output (torch.Tensor): Upstream gradient.
+        self (torch.Tensor): Forward input used to form the mask.
+        threshold (Number): Threshold value.
+
+    Returns:
+        torch.Tensor: ``grad_output`` where ``self > threshold`` or ``self`` is NaN,
+        and zero elsewhere.
+    """
+    keep = self > threshold
+    if self.dtype.is_floating_point:
+        keep = keep | self.isnan()
+    return torch.where(keep, grad_output, 0)
+
+
 @register_decomposition([aten.hardshrink_backward.default])
 def hardshrink_backward_decomposition(grad_out, self, lambd):
     """Propagate hard-shrinkage gradients outside the threshold interval.
+
+    hardshrink zeros values in [-lambd, lambd], so the gradient is zero there and
+    passes through elsewhere, including at NaN, as in PyTorch:
+    (self >= -lambd && self <= lambd) ? 0 : grad_out. The mask is built from
+    `gt`/`lt` plus an explicit isnan because neuronx-cc miscompiles a NaN
+    through a `le` select (NCC-9739); see threshold_backward_decomposition.
 
     Args:
         grad_out (torch.Tensor): Upstream gradient.
@@ -7803,10 +9656,11 @@ def hardshrink_backward_decomposition(grad_out, self, lambd):
         lambd (Number): Symmetric threshold.
 
     Returns:
-        torch.Tensor: ``grad_out`` where ``abs(self) > lambd`` and zero elsewhere.
+        torch.Tensor: zero where ``-lambd <= self <= lambd`` and ``grad_out``
+        elsewhere (including NaN).
     """
-    mask = (self > lambd) | (self < -lambd)
-    return grad_out * mask.to(grad_out.dtype)
+    keep = (self > lambd) | (self < -lambd) | self.isnan()
+    return torch.where(keep, grad_out, 0)
 
 
 @register_decomposition([aten.softshrink_backward.default])
@@ -8714,6 +10568,25 @@ def laguerre_polynomial_l_x_scalar_decomp(x, n):
     return _laguerre_tensor_n_impl(x_t, n)
 
 
+def _polygamma_cot_poly(t, n):
+    """Return ``d^n/dx^n cot(pi x) / (n! * pi^n)`` as a polynomial in ``t = cot(pi x)``.
+
+    ``P_0 = t`` and ``P_{k+1} = -(1 + t^2) P_k'``. The coefficients of ``P_n`` have one
+    sign, so Horner in ``t^2`` does not cancel.
+    """
+    p = [0, 1]
+    for _ in range(n):
+        d = [k * p[k] for k in range(1, len(p))] + [0, 0]
+        p = [-(d[k] + (d[k - 2] if k >= 2 else 0)) for k in range(len(d))]
+    scale = math.factorial(n)
+    coeffs = [c / scale for c in p[(n + 1) % 2 :: 2]]
+    u = t * t
+    acc = coeffs[-1]
+    for c in reversed(coeffs[:-1]):
+        acc = acc * u + c
+    return acc if n % 2 else acc * t
+
+
 @register_decomposition([aten.polygamma.default])
 def polygamma_decomp(n, x):
     """Evaluate positive-order polygamma through the Hurwitz zeta function.
@@ -8724,26 +10597,43 @@ def polygamma_decomp(n, x):
 
     Returns:
         torch.Tensor | NotImplemented: Polygamma values, or ``NotImplemented`` for
-            tensor orders and converted order zero.
+            tensor orders and complex inputs.
 
     Raises:
         ValueError: If ``int(n)`` is negative.
 
     Note:
-        For converted ``n >= 1``, evaluates
-        ``(-1)**(n + 1) * n! * zeta(n + 1, x)``.
+        Order zero is digamma. For ``x >= 0`` evaluates
+        ``(-1)**(n + 1) * n! * zeta(n + 1, x)``. The zeta lowering is wrong for negative
+        ``q``, so ``x < 0`` uses the reflection
+        ``psi_n(x) = (-1)**n * psi_n(1 - x) - pi * d^n/dx^n cot(pi x)``. Poles return
+        ``(-1)**(n + 1) * inf`` and infinities match eager. bf16/fp16 compute in fp32,
+        and integer inputs return the default float dtype.
     """
-    if not isinstance(n, int | float):
-        # n must be a Python scalar to compute factorial and the sign at trace time.
+    if not isinstance(n, int | float) or x.is_complex():
+        # n must be a Python scalar for the trace-time factorial; eager rejects complex x.
         return NotImplemented
     n = int(n)
     if n == 0:
-        # digamma (n=0) has no closed-form via zeta; let aten.digamma handle it.
-        return NotImplemented
-    sign = 1.0 if (n + 1) % 2 == 0 else -1.0
-    factor = float(math.factorial(n))
-    s_tensor = torch.full_like(x, float(n + 1))
-    return sign * factor * aten.special_zeta.default(s_tensor, x)
+        return aten.digamma.default(x)
+    out_dtype = x.dtype if x.is_floating_point() else torch.get_default_dtype()
+    x = x.to(torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype)
+    sign = 1.0 if n % 2 else -1.0
+    neg = x < 0
+    z = aten.special_zeta.default(torch.full_like(x, float(n + 1)), torch.where(neg, 1.0 - x, x))
+    # floats with |x| >= 2**23 are integers, and the device rounds through int32
+    r = torch.where(torch.abs(x) < 2.0**23, x - torch.round(x), 0.0)
+    # cos(pi r) as sin(pi (0.5 - |r|)) keeps cot exactly 0 at half-integers
+    t = torch.sin(math.pi * (0.5 - torch.abs(r))) / torch.sin(math.pi * r)
+    reflected = -z - math.pi ** (n + 1) * _polygamma_cot_poly(t, n)
+    out = float(math.factorial(n)) * torch.where(neg, reflected, sign * z)
+    pole = (x <= 0) & (r == 0)
+    if n == 1:
+        # eager trigamma gives 0 at +inf and nan at -inf
+        out = torch.where(x == math.inf, 0.0, out)
+        pole = pole & (x != -math.inf)
+    # neuronx-cc saturates -inf constants, so build inf with a divide; r * r is +0
+    return torch.where(pole, sign / (r * r), out).to(out_dtype)
 
 
 def _linear_resample_matrix(in_size, out_size, scale, align_corners, antialias, device, dtype):
@@ -9564,6 +11454,253 @@ def _trilinear_out_decomp(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_
     return out
 
 
+# --- grid_sampler_2d: nkilib kernel on trn2, else forward with one row gather ---
+# PyTorch's decomposition reads each tap with an element gather of N * C * oH * oW scalars.
+# The single gather computes the source index once for each output pixel. It reads all taps
+# of a sample with one row gather (``index_select``) from a channels-last copy of the input.
+_BUILTIN_GRID_SAMPLER_2D = get_decompositions([aten.grid_sampler_2d])[aten.grid_sampler_2d.default]
+_GRID_QUAD_MAX_BYTES = 2 << 30  # the quad layout is not built past this
+# The quad layout copies the input 4 times to save 3 gathered rows for each sample. This is
+# faster only for narrow rows, and for inputs that are small against the number of samples.
+# At an odd input width, neuronx-cc fuses the channels-last copy of the plain layout into the
+# gather, which then reads element by element. The quad layout prevents this fusion.
+_GRID_QUAD_ENTRIES_PER_SAMPLE = 3
+_GRID_QUAD_MAX_ROW_BYTES = 512
+_GRID_INT32_MAX = (1 << 31) - 1
+# For inputs with more pixels than this, neuronx-cc compiles the single gather slowly, and
+# PyTorch's decomposition compiles faster. 16-bit inputs also compile slower below this
+# limit. They use the same limit, because the single gather is faster on each later call.
+_GRID_SINGLE_GATHER_MAX_PIXELS = 1 << 22
+
+
+def _grid_2d_source_index(coords, size, padding_mode, align_corners):
+    """Map one normalized grid axis to source coordinates, as the built-in decomposition does.
+
+    Zeros padding clamps to ``[-1, size]``: every tap of a coordinate outside the
+    input then reads the zero border of the padded copy, so no per-tap mask is needed.
+
+    Args:
+        coords (torch.Tensor): Normalized coordinates of one axis.
+        size (int): Input extent of that axis.
+        padding_mode (int): ``0`` zeros, ``1`` border, ``2`` reflection.
+        align_corners (bool): Whether -1 and 1 are the centers of the corner pixels.
+
+    Returns:
+        torch.Tensor: Source coordinates.
+    """
+    mul = (size * 0.5 - 0.5) if align_corners else (size * 0.5)
+    c = coords * mul + (size * 0.5 - 0.5)
+    if padding_mode == 1:
+        return torch.clamp(c, 0, size - 1)
+    if padding_mode == 2:
+        twice_low, twice_high = (0, 2 * (size - 1)) if align_corners else (-1, 2 * size - 1)
+        if twice_low == twice_high:
+            return torch.zeros_like(c)
+        low = twice_low / 2
+        span = (twice_high - twice_low) / 2
+        shifted = (c - low).abs()
+        extra = torch.fmod(shifted, span)
+        # flip parity in float: no integer cast, whatever the number of flips
+        even = torch.fmod((shifted / span).floor(), 2.0) == 0
+        c = torch.where(even, extra + low, span + low - extra)
+        return torch.clamp(c, 0, size - 1)
+    return torch.clamp(c, -1, size)
+
+
+def _grid_2d_rows(rows_per_batch, iy, ix, width):
+    """Flat row of padded pixel ``(iy + 1, ix + 1)`` in each batch's ``rows_per_batch`` rows.
+
+    The rows are int32, or int64 when the layout has more rows than int32 holds.
+
+    Args:
+        rows_per_batch (int): Rows of one batch in the flattened layout.
+        iy (torch.Tensor): ``(N, P)`` whole-number row coordinates.
+        ix (torch.Tensor): ``(N, P)`` whole-number column coordinates.
+        width (int): Row length of the padded layout.
+
+    Returns:
+        torch.Tensor: ``(N, P)`` flat row indices.
+    """
+    n = iy.shape[0]
+    index_dtype = torch.int32 if n * rows_per_batch <= _GRID_INT32_MAX else torch.int64
+    row = (iy.to(index_dtype) + 1) * width + (ix.to(index_dtype) + 1)
+    base = torch.arange(n, device=iy.device, dtype=index_dtype).view(n, 1) * rows_per_batch
+    return row + base
+
+
+def _grid_2d_quad_layout(padded):
+    """The quad layout of a padded channels-last input: one row of ``4 C`` values per pixel.
+
+    Row ``(n, y, x)`` holds ``p[y, x], p[y, x + 1], p[y + 1, x], p[y + 1, x + 1]``, the
+    2 x 2 neighbourhood of padded pixel ``(y, x)``.
+
+    Args:
+        padded (torch.Tensor): ``(N, Hp, Wp, C)`` padded channels-last input.
+
+    Returns:
+        torch.Tensor: ``(N * (Hp - 1) * (Wp - 1), 4 C)`` rows.
+    """
+    n, hp, wp, c = padded.shape
+    layout = torch.cat(
+        [padded[:, :-1, :-1], padded[:, :-1, 1:], padded[:, 1:, :-1], padded[:, 1:, 1:]], dim=-1
+    )
+    return layout.reshape(n * (hp - 1) * (wp - 1), 4 * c)
+
+
+def _grid_sampler_2d_single_gather(input, grid, interpolation_mode, padding_mode, align_corners):
+    """Sample a 4D input with one row gather for all of the call's taps.
+
+    Bilinear builds a quad layout whose entry ``(y, x)`` holds the 2 x 2 neighbourhood
+    of padded pixel ``(y, x)``, ``4 C`` contiguous values, so a sample is one gathered
+    row. Rows past 512 bytes at an even input width, an input large against the number
+    of samples (the quad would cost more to build than it saves) or a quad past 2 GiB
+    gather four rows of ``C`` per sample instead. Nearest gathers one row of ``C`` (the
+    quad's, at an odd width with rows past 512 bytes). Bicubic uses the
+    built-in decomposition. The coordinate and weight expressions are the built-in
+    decomposition's, in float32 for 16-bit inputs; the taps are gathered in the input
+    dtype.
+
+    Args:
+        input (torch.Tensor): Input of shape ``(N, C, H, W)``.
+        grid (torch.Tensor): Normalized grid of shape ``(N, oH, oW, 2)``.
+        interpolation_mode (int): ``0`` bilinear, ``1`` nearest, ``2`` bicubic.
+        padding_mode (int): ``0`` zeros, ``1`` border, ``2`` reflection.
+        align_corners (bool): Whether -1 and 1 are the centers of the corner pixels.
+
+    Returns:
+        torch.Tensor: Sampled tensor of shape ``(N, C, oH, oW)``.
+    """
+    torch._check(
+        interpolation_mode in (0, 1, 2), lambda: f"Invalid interpolation mode {interpolation_mode}"
+    )
+    torch._check(padding_mode in (0, 1, 2), lambda: f"Invalid padding mode {padding_mode}")
+    if interpolation_mode == 2:
+        return _BUILTIN_GRID_SAMPLER_2D(
+            input, grid, interpolation_mode, padding_mode, align_corners
+        )
+    N, C, H, W = input.shape
+    _, oH, oW, two = grid.shape
+    torch._check(two == 2, lambda: f"grid last dimension must be 2 (for x,y coords), got {two}")
+    opmath = torch.float32 if input.dtype in (torch.float16, torch.bfloat16) else input.dtype
+    g = grid.to(opmath).reshape(N, oH * oW, 2)
+    ix = _grid_2d_source_index(g[..., 0], W, padding_mode, align_corners)
+    iy = _grid_2d_source_index(g[..., 1], H, padding_mode, align_corners)
+    samples = N * oH * oW
+    # channels-last, one zero row and column before and two after: every clamped tap lands inside
+    Hp, Wp = H + 3, W + 3
+    padded = F.pad(input, (1, 2, 1, 2)).permute(0, 2, 3, 1)
+    item = input.element_size()
+    quad_rows = N * (Hp - 1) * (Wp - 1)
+    if interpolation_mode == 1:
+        fits = quad_rows * 4 * C * item <= _GRID_QUAD_MAX_BYTES
+        if W % 2 == 1 and C * item > _GRID_QUAD_MAX_ROW_BYTES and fits:
+            # the sample's value is the first C columns of its quad layout row
+            layout = _grid_2d_quad_layout(padded)
+            idx = _grid_2d_rows((Hp - 1) * (Wp - 1), iy.round(), ix.round(), Wp - 1)
+            out = torch.index_select(layout, 0, idx.reshape(samples))[:, :C]
+        else:
+            idx = _grid_2d_rows(Hp * Wp, iy.round(), ix.round(), Wp).reshape(samples)
+            out = torch.index_select(padded.reshape(N * Hp * Wp, C), 0, idx)
+        return out.reshape(N, oH, oW, C).permute(0, 3, 1, 2).contiguous()
+    ix_nw = ix.floor()
+    iy_nw = iy.floor()
+    ix_se = ix_nw + 1
+    iy_se = iy_nw + 1
+    # the built-in decomposition's weights, in tap order nw, ne, sw, se
+    w_nw = (ix_se - ix) * (iy_se - iy)
+    w_ne = (ix - ix_nw) * (iy_se - iy)
+    w_sw = (ix_se - ix) * (iy - iy_nw)
+    w_se = (ix - ix_nw) * (iy - iy_nw)
+    quad = (
+        (C * item <= _GRID_QUAD_MAX_ROW_BYTES or W % 2 == 1)
+        and quad_rows <= _GRID_QUAD_ENTRIES_PER_SAMPLE * samples
+        and quad_rows * 4 * C * item <= _GRID_QUAD_MAX_BYTES
+    )
+    if quad:
+        layout = _grid_2d_quad_layout(padded)
+        idx = _grid_2d_rows((Hp - 1) * (Wp - 1), iy_nw, ix_nw, Wp - 1).reshape(samples)
+        taps = torch.index_select(layout, 0, idx).view(samples, 4, C)
+    else:
+        nw = _grid_2d_rows(Hp * Wp, iy_nw, ix_nw, Wp)
+        idx = torch.stack([nw, nw + 1, nw + Wp, nw + Wp + 1], dim=-1).reshape(samples * 4)
+        taps = torch.index_select(padded.reshape(N * Hp * Wp, C), 0, idx).view(samples, 4, C)
+    taps = taps.to(opmath)
+    out = (
+        taps[:, 0] * w_nw.reshape(samples, 1)
+        + taps[:, 1] * w_ne.reshape(samples, 1)
+        + taps[:, 2] * w_sw.reshape(samples, 1)
+        + taps[:, 3] * w_se.reshape(samples, 1)
+    )
+    return out.to(input.dtype).view(N, oH, oW, C).permute(0, 3, 1, 2).contiguous()
+
+
+def _grid_sampler_2d(input, grid, interpolation_mode, padding_mode, align_corners):
+    """Sample with nkilib's kernel where it applies, else with the single gather, or with the
+    built-in decomposition for inputs past ``_GRID_SINGLE_GATHER_MAX_PIXELS``.
+
+    Args:
+        input (torch.Tensor): Input of shape ``(N, C, H, W)``.
+        grid (torch.Tensor): Normalized grid of shape ``(N, oH, oW, 2)``.
+        interpolation_mode (int): ``0`` bilinear, ``1`` nearest, ``2`` bicubic.
+        padding_mode (int): ``0`` zeros, ``1`` border, ``2`` reflection.
+        align_corners (bool): Whether -1 and 1 are the centers of the corner pixels.
+
+    Returns:
+        torch.Tensor: Sampled tensor of shape ``(N, C, oH, oW)``.
+    """
+    if grid_sample_nki_eligible(input, grid, interpolation_mode, padding_mode):
+        try:
+            return grid_sample_nki(input, grid, interpolation_mode, padding_mode, align_corners)
+        except Exception as e:
+            logger.debug("grid_sampler_2d NKI kernel call failed, using the decomposition: %s", e)
+    n, _, h, w = input.shape
+    if n * h * w > _GRID_SINGLE_GATHER_MAX_PIXELS:
+        return _BUILTIN_GRID_SAMPLER_2D(
+            input, grid, interpolation_mode, padding_mode, align_corners
+        )
+    return _grid_sampler_2d_single_gather(
+        input, grid, interpolation_mode, padding_mode, align_corners
+    )
+
+
+@register_decomposition([aten.grid_sampler_2d.default])
+def grid_sampler_2d_decomp(input, grid, interpolation_mode, padding_mode, align_corners):
+    """Decompose two-dimensional grid sampling: nkilib's kernel on trn2, else one row gather.
+
+    Args:
+        input (torch.Tensor): Input of shape ``(N, C, H, W)``.
+        grid (torch.Tensor): Normalized grid of shape ``(N, oH, oW, 2)``.
+        interpolation_mode (int): ``0`` bilinear, ``1`` nearest, ``2`` bicubic.
+        padding_mode (int): ``0`` zeros, ``1`` border, ``2`` reflection.
+        align_corners (bool): Whether -1 and 1 are the centers of the corner pixels.
+
+    Returns:
+        torch.Tensor: Sampled tensor of shape ``(N, C, oH, oW)``.
+    """
+    return _grid_sampler_2d(input, grid, interpolation_mode, padding_mode, align_corners)
+
+
+@register_decomposition([aten.grid_sampler_2d.out])
+def grid_sampler_2d_out_decomp(
+    input, grid, interpolation_mode, padding_mode, align_corners, *, out
+):
+    """Write decomposed two-dimensional grid sampling into an output tensor.
+
+    Args:
+        input (torch.Tensor): Input of shape ``(N, C, H, W)``.
+        grid (torch.Tensor): Normalized grid of shape ``(N, oH, oW, 2)``.
+        interpolation_mode (int): ``0`` bilinear, ``1`` nearest, ``2`` bicubic.
+        padding_mode (int): ``0`` zeros, ``1`` border, ``2`` reflection.
+        align_corners (bool): Whether -1 and 1 are the centers of the corner pixels.
+        out (torch.Tensor): Destination tensor.
+
+    Returns:
+        torch.Tensor: ``out`` after copying the result.
+    """
+    out.copy_(_grid_sampler_2d(input, grid, interpolation_mode, padding_mode, align_corners))
+    return out
+
+
 # ── grid_sampler_3d — 3D variant of grid_sample ─────────────────────────
 def _grid_sample_3d_impl(input, grid, interpolation_mode, padding_mode, align_corners):
     """Decompose 3D grid sampling.
@@ -10312,20 +12449,21 @@ def _embedding_bag_impl(
 ):
     """Shared body for the ``_embedding_bag.default`` / ``.out`` decompositions.
 
-    Supports ``mode=0`` (sum) and ``mode=1`` (mean); ``mode=2`` (max) returns
-    ``NotImplemented`` so PyTorch falls through to its built-in decomp.
+    Supports ``mode=0`` (sum), ``mode=1`` (mean), and ``mode=2`` (max).
 
     Returns ``(output, offset2bag, bag_size, max_indices)``:
       * ``output``: (num_bags, embedding_dim)
       * ``offset2bag``: (indices_len,) — bag index for each input position
-      * ``bag_size``: (num_bags,) — count of non-padded indices per bag
-      * ``max_indices``: empty (only populated by mode=2, which we don't handle)
+      * ``bag_size``: (offsets_len,) — count of non-padded indices per bag. This
+        matches the non-CPU meta: with ``include_last_offset`` the last slot is 0.
+      * ``max_indices``: (num_bags, embedding_dim) weight-row index that
+        provided the max for ``mode=2``; empty tensor otherwise
 
     Implementation note: several idioms below avoid Python-literal casts /
     redundant ``.to(...)`` calls. Dynamo captures those as ``_to_copy`` +
     ``detach_`` nodes, which AOT autograd's functionalization check rejects.
     """
-    if mode not in (0, 1):
+    if mode not in (0, 1, 2):
         return NotImplemented
     _ = scale_grad_by_freq  # only affects backward
     _ = sparse  # sparse-gradient mode unused during forward
@@ -10333,6 +12471,17 @@ def _embedding_bag_impl(
     embed_dim = weight.shape[1]
     indices_len = indices.shape[0]
     num_bags = offsets.shape[0] - (1 if include_last_offset else 0)
+
+    if indices_len == 0:
+        output = torch.zeros((num_bags, embed_dim), dtype=weight.dtype, device=weight.device)
+        offset2bag = torch.zeros(0, dtype=indices.dtype, device=indices.device)
+        bag_size = torch.zeros(offsets.shape[0], dtype=indices.dtype, device=indices.device)
+        max_indices = (
+            torch.zeros((num_bags, embed_dim), dtype=indices.dtype, device=indices.device)
+            if mode == 2
+            else indices.new_empty(0)
+        )
+        return output, offset2bag, bag_size, max_indices
 
     if include_last_offset:
         offsets_full = offsets
@@ -10355,33 +12504,54 @@ def _embedding_bag_impl(
     # ourselves below to also fix up ``bag_size``.
     emb = torch.embedding(weight, indices, padding_idx=-1)
 
+    valid_mask = None  # (indices_len,) bool — set when padding_idx >= 0
     if padding_idx >= 0:
-        # Zero out padded rows and recount bag_size as non-padding entries only.
-        pad_mask = (indices != padding_idx).to(emb.dtype).unsqueeze(-1)
-        emb = emb * pad_mask
+        valid_mask = indices != padding_idx
         bag_size = torch.zeros(num_bags, dtype=offsets.dtype, device=offsets.device)
-        bag_size = bag_size.scatter_add(
-            0,
-            offset2bag,
-            (indices != padding_idx).to(offsets.dtype),
+        bag_size = bag_size.scatter_add(0, offset2bag, valid_mask.to(offsets.dtype))
+
+    if mode == 2:
+        bag_range = torch.arange(num_bags, device=offset2bag.device, dtype=offset2bag.dtype)
+        per_bag_mask = offset2bag.unsqueeze(0) == bag_range.unsqueeze(-1)
+        if valid_mask is not None:
+            per_bag_mask = per_bag_mask & valid_mask.unsqueeze(0)
+        neg_inf = torch.full(
+            (), torch.finfo(weight.dtype).min, dtype=weight.dtype, device=weight.device
         )
+        masked = torch.where(per_bag_mask.unsqueeze(-1), emb.unsqueeze(0), neg_inf)
+        output = masked.amax(dim=1)
+        argmax_pos = masked.argmax(dim=1)
+        indices_i64 = indices.to(torch.int64)
+        max_indices = indices_i64.index_select(0, argmax_pos.reshape(-1)).reshape(
+            num_bags, embed_dim
+        )
+        empty_bag = (bag_size == 0).unsqueeze(-1)
+        output = torch.where(empty_bag, torch.zeros_like(output), output)
+        max_indices = torch.where(empty_bag, torch.zeros_like(max_indices), max_indices)
+    else:
+        if valid_mask is not None:
+            emb = emb * valid_mask.to(emb.dtype).unsqueeze(-1)
+        if per_sample_weights is not None:
+            emb = emb * per_sample_weights.unsqueeze(-1).to(emb.dtype)
+        # Accumulate fp16/bf16 bags in fp32 and round once, as the reference sum does.
+        # A low-precision accumulator rounds each partial sum and can miss by 1 ulp.
+        acc_dtype = (
+            torch.float32 if weight.dtype in (torch.float16, torch.bfloat16) else weight.dtype
+        )
+        if emb.dtype != acc_dtype:
+            emb = emb.to(acc_dtype)
+        output = torch.zeros((num_bags, embed_dim), dtype=acc_dtype, device=weight.device)
+        idx_2d = offset2bag.unsqueeze(-1).expand(indices_len, embed_dim)
+        output = output.scatter_add(0, idx_2d, emb)
+        if mode == 1:
+            denom = torch.clamp(bag_size, min=1).to(output.dtype).unsqueeze(-1)
+            output = output / denom
+        if output.dtype != weight.dtype:
+            output = output.to(weight.dtype)
+        max_indices = indices.new_empty(0)
 
-    # per_sample_weights is mode=0 only per the op schema.
-    if per_sample_weights is not None:
-        emb = emb * per_sample_weights.unsqueeze(-1).to(emb.dtype)
-
-    # ``offset2bag`` is already int64 (bool.sum promotes to int64), so no
-    # explicit ``.to(torch.int64)`` is inserted here.
-    output = torch.zeros((num_bags, embed_dim), dtype=weight.dtype, device=weight.device)
-    idx_2d = offset2bag.unsqueeze(-1).expand(indices_len, embed_dim)
-    output = output.scatter_add(0, idx_2d, emb)
-
-    if mode == 1:  # mean
-        denom = torch.clamp(bag_size, min=1).to(output.dtype).unsqueeze(-1)
-        output = output / denom
-
-    # max_indices is only populated for mode=2 (max); emit an empty tensor.
-    max_indices = indices.new_empty(0)
+    if include_last_offset:
+        bag_size = torch.cat([bag_size, bag_size.new_zeros(1)])
 
     # Match ``indices`` integer width, but only cast when actually different
     # to avoid emitting a no-op ``_to_copy`` into the graph.
@@ -10389,6 +12559,8 @@ def _embedding_bag_impl(
         offset2bag = offset2bag.to(indices.dtype)
     if bag_size.dtype != indices.dtype:
         bag_size = bag_size.to(indices.dtype)
+    if max_indices.dtype != indices.dtype:
+        max_indices = max_indices.to(indices.dtype)
 
     return output, offset2bag, bag_size, max_indices
 
@@ -10458,6 +12630,109 @@ def _embedding_bag_out_decomp(
     return out0, out1, out2, out3
 
 
+@register_decomposition([aten._embedding_bag_forward_only.default])
+def _embedding_bag_forward_only_decomp(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    return _embedding_bag_impl(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
+    )
+
+
+@register_decomposition([aten._embedding_bag_per_sample_weights_backward.default])
+def _embedding_bag_per_sample_weights_backward_decomp(
+    grad,
+    weight,
+    indices,
+    offsets,
+    offset2bag,
+    mode,
+    padding_idx=-1,
+):
+    """Gradient of _embedding_bag w.r.t. per_sample_weights (mode=sum only)."""
+    if mode != 0:
+        return NotImplemented
+    if indices.shape[0] == 0:
+        return torch.zeros(0, dtype=grad.dtype, device=grad.device)
+    offset2bag = offset2bag.reshape(-1).to(torch.int64)
+    if offset2bag.numel() == 0:
+        offset2bag = _compute_offset2bag(offsets, grad.shape[0], indices.shape[0], indices.device)
+    grad_per_index = grad.index_select(0, offset2bag)
+    weight_rows = weight.index_select(0, indices.to(torch.int64))
+    result = (grad_per_index * weight_rows).sum(dim=-1)
+    if padding_idx is not None and padding_idx >= 0:
+        # -1 is the aten "no padding" sentinel; only a real row must mask.
+        result = torch.where(indices == padding_idx, torch.zeros_like(result), result)
+    return result
+
+
+@register_decomposition([aten._embedding_bag_backward])
+def _embedding_bag_backward_decomp(
+    grad,
+    indices,
+    offsets,
+    offset2bag,
+    bag_size,
+    maximum_indices,
+    num_weights,
+    scale_grad_by_freq,
+    mode,
+    sparse,
+    per_sample_weights=None,
+    padding_idx=-1,
+):
+    """Weight gradient of ``_embedding_bag`` (dense, sum/mean/max); sparse falls through."""
+    if sparse:
+        return NotImplemented
+
+    if indices.shape[0] == 0:
+        return torch.zeros((num_weights, grad.shape[1]), dtype=grad.dtype, device=grad.device)
+
+    # With include_last_offset, bag_size has one more slot than grad has bags.
+    bag_size = bag_size[: grad.shape[0]]
+
+    if mode == 2:
+        grad_scatter = torch.where((bag_size == 0).unsqueeze(-1), torch.zeros_like(grad), grad)
+        grad_weight = torch.zeros(
+            (num_weights, grad.shape[1]), dtype=grad.dtype, device=grad.device
+        )
+        grad_weight = grad_weight.scatter_add(0, maximum_indices.to(torch.int64), grad_scatter)
+        return grad_weight
+
+    offset2bag = offset2bag.reshape(-1).to(torch.int64)
+    if offset2bag.numel() == 0:
+        offset2bag = _compute_offset2bag(offsets, grad.shape[0], indices.shape[0], indices.device)
+
+    grad_per_index = grad.index_select(0, offset2bag)
+
+    if mode == 1:
+        denom = torch.clamp(bag_size, min=1).to(grad.dtype)
+        grad_per_index = grad_per_index / denom.index_select(0, offset2bag).unsqueeze(-1)
+
+    if per_sample_weights is not None:
+        grad_per_index = grad_per_index * per_sample_weights.reshape(-1, 1).to(grad.dtype)
+
+    return embedding_dense_backward_decomposition(
+        grad_per_index, indices, num_weights, padding_idx, scale_grad_by_freq
+    )
+
+
 # ── multilabel_margin_loss_forward.output — cast is_target to correct dtype ─
 # PyTorch's built-in decomposition for ``multilabel_margin_loss_forward``
 # returns ``is_target`` cast to ``input.dtype`` (float), but the ``.output``
@@ -10505,6 +12780,41 @@ aten.multilabel_margin_loss_forward.output.py_kernels[torch._C.DispatchKey.Meta]
 aten.multilabel_margin_loss_forward.output._dispatch_cache.clear()
 
 
+# torch-mlir reduces a uint8 any/all bitwise, so it returns the value, not 0 or 1. It also
+# rejects dim 0 and -1 on a rank-0 input, where the reduction does nothing.
+def _any_all(reduce, self, dim=None, keepdim=False):
+    rank0_dim = dim is not None and self.dim() == 0
+    if self.dtype != torch.uint8 and not rank0_dim:
+        return NotImplemented
+    x = self != 0 if self.dtype == torch.uint8 else self
+    out = reduce(x) if dim is None or rank0_dim else reduce(x, dim, keepdim)
+    return out.to(torch.uint8) if self.dtype == torch.uint8 else out
+
+
+@register_decomposition([aten.any.default])
+def any_decomp(self):
+    """Reduce a uint8 input through a bool ``!= 0`` mask."""
+    return _any_all(torch.any, self)
+
+
+@register_decomposition([aten.any.dim])
+def any_dim_decomp(self, dim, keepdim=False):
+    """Fix a uint8 input and a rank-0 input along ``dim``."""
+    return _any_all(torch.any, self, dim, keepdim)
+
+
+@register_decomposition([aten.all.default])
+def all_decomp(self):
+    """Reduce a uint8 input through a bool ``!= 0`` mask."""
+    return _any_all(torch.all, self)
+
+
+@register_decomposition([aten.all.dim])
+def all_dim_decomp(self, dim, keepdim=False):
+    """Fix a uint8 input and a rank-0 input along ``dim``."""
+    return _any_all(torch.all, self, dim, keepdim)
+
+
 # ── put / put_ — write source values at flat-indexed positions ──────────
 
 
@@ -10519,6 +12829,9 @@ def _put_impl(self, index, source, accumulate=False):
     """
     flat_self = self.contiguous().reshape(-1)
     flat_index = index.reshape(-1).to(torch.int64)
+    # put accepts negative indices. scatter does not, so wrap them first. An index out of
+    # range fails at run time with an NRT error, not with the CPU IndexError.
+    flat_index = torch.where(flat_index < 0, flat_index + flat_self.numel(), flat_index)
     flat_source = source.reshape(-1).to(flat_self.dtype)
     if accumulate:
         result = flat_self.scatter_add(0, flat_index, flat_source)
@@ -10919,25 +13232,57 @@ def get_decomposition_table(decompose_all: bool = False) -> dict:
     return neuron_decompositions
 
 
+def _prims_fma_decomp(a, b, c):
+    """Compute ``a * b + c`` for ``prims.fma``. See get_compile_decomposition_table."""
+    return a * b + c
+
+
 def _cross_entropy_loss_decomp(
     input, target, weight=None, reduction=1, ignore_index=-100, label_smoothing=0.0
 ):
-    """Decompose cross_entropy_loss into log_softmax + nll_loss for torch.compile.
+    """Lower cross_entropy_loss with the chunked forward that the eager kernel traces.
 
-    This prevents AOT autograd from dispatching to the neuron kernel's make_fx
-    (which causes nested tracing conflicts). The decomposed ops are standard
-    aten ops that the neuron backend compiles directly.
-
-    Note: label_smoothing is not supported by this decomposition. When
-    label_smoothing > 0, the decomposition is skipped and the op falls through
-    to the neuron kernel (which handles it via the chunked CE implementation).
+    Peak memory is O(N * chunk) instead of O(N * V). The autograd Function in
+    ``loss.py`` saves only the logits, target and weight, and its backward lowers
+    through ``_cross_entropy_loss_backward_decomp``.
     """
-    if label_smoothing != 0.0:
-        # Fall through to the neuron kernel's implementation which supports
-        # label smoothing via the chunked CE algorithm.
+    _validate_ce_inputs(input, target, weight, ignore_index, label_smoothing)
+    return _ce_fwd(input, target, weight, reduction, ignore_index, label_smoothing)
+
+
+def _cross_entropy_loss_backward_decomp(
+    input, grad_output, target, weight=None, reduction=1, ignore_index=-100, label_smoothing=0.0
+):
+    """Lower cross_entropy_loss_backward with the chunked eager backward.
+
+    The table call omits arguments that have schema defaults, so supply them here.
+    """
+    return _ce_bwd(input, grad_output, target, weight, reduction, ignore_index, label_smoothing)
+
+
+def _one_hot_gather_decomp(self, dim, index, sparse_grad=False):
+    """Run a narrow last-dim ``gather`` with the one-hot planner. See ``one_hot_reduce``."""
+    form = one_hot_reduce.plan(self, dim, index, None, op="gather")
+    if sparse_grad or form not in one_hot_reduce.IMPLEMENTED:
         return NotImplemented
-    log_softmax = torch.log_softmax(input, dim=1)
-    return torch.ops.aten.nll_loss_forward(log_softmax, target, weight, reduction, ignore_index)[0]
+    return one_hot_reduce.apply(form, self, index, None, op="gather")
+
+
+def _one_hot_scatter_add_decomp(self, dim, index, src):
+    """Run a narrow last-dim ``scatter_add`` with the one-hot planner. See ``one_hot_reduce``."""
+    form = one_hot_reduce.plan(self, dim, index, src)
+    if form not in one_hot_reduce.IMPLEMENTED:
+        return NotImplemented
+    return one_hot_reduce.apply(form, self, index, src)
+
+
+def _bounds_check_mask_decomp(index, hi, lo):
+    """Lower the bounds-check custom op to its NKI kernel.
+
+    The custom op becomes the kernel only under functionalization. A decomposition
+    runs below functionalization, so a decomposition that emits the op needs this entry.
+    """
+    return wrapped_mask_bounds_check(index=index, hi=hi, lo=lo)
 
 
 # ── Linalg ops ────────────────────────────────────────────────────
@@ -11064,26 +13409,434 @@ def linalg_slogdet_decomposition(a):
     return sign_out, logabsdet, lu, pivots
 
 
+# Packed-weight quantized matmuls. torch.compile traces these CPU/CUDA-only
+# kernels as opaque ``torch.operator`` ops that the Neuron pipeline cannot lower.
+# The decompositions share their math with the eager lowering (linear_algebra.py).
+
+
+@register_decomposition([aten._weight_int8pack_mm.default])
+def _weight_int8pack_mm_decomposition(x, w, scales):
+    quantized_matmul.check_weight_int8pack_mm(x, w, scales)
+    return quantized_matmul.weight_int8pack_mm(x, w, scales)
+
+
+@register_decomposition([aten._convert_weight_to_int4pack.default])
+def _convert_weight_to_int4pack_decomposition(w, inner_k_tiles):
+    quantized_matmul.check_convert_weight_to_int4pack(w, inner_k_tiles)
+    return quantized_matmul.convert_weight_to_int4pack(w, inner_k_tiles)
+
+
+@register_decomposition([aten._weight_int4pack_mm.default])
+def _weight_int4pack_mm_decomposition(x, w, q_group_size, q_scale_and_zeros):
+    quantized_matmul.check_weight_int4pack_mm(x, w, q_group_size, q_scale_and_zeros)
+    return quantized_matmul.weight_int4pack_mm(x, w, q_group_size, q_scale_and_zeros)
+
+
+@register_decomposition([aten._dyn_quant_pack_4bit_weight.default])
+def _dyn_quant_pack_4bit_weight_decomposition(
+    weights, scales_zeros, bias, block_size, in_features, out_features
+):
+    quantized_matmul.check_dyn_quant_pack_4bit_weight(
+        weights, scales_zeros, bias, block_size, in_features, out_features
+    )
+    return quantized_matmul.dyn_quant_pack_4bit_weight(
+        weights, scales_zeros, bias, block_size, in_features, out_features
+    )
+
+
+@register_decomposition([aten._dyn_quant_matmul_4bit.default])
+def _dyn_quant_matmul_4bit_decomposition(
+    inp, packed_weights, block_size, in_features, out_features
+):
+    quantized_matmul.check_dyn_quant_matmul_4bit(
+        inp, packed_weights, block_size, in_features, out_features
+    )
+    return quantized_matmul.dyn_quant_matmul_4bit(
+        inp, packed_weights, block_size, in_features, out_features
+    )
+
+
+_SCALED_MM_FAST_ACCUM_IGNORED_MESSAGE = (
+    "torch._scaled_mm: use_fast_accum=True is ignored on Neuron, so the result is identical to"
+    " use_fast_accum=False."
+)
+_warned_scaled_mm_fast_accum_ignored = False
+
+
+def _warn_scaled_mm_fast_accum_ignored():
+    """Warn, once per process, that ``_scaled_mm`` ignores ``use_fast_accum=True``."""
+    global _warned_scaled_mm_fast_accum_ignored
+    if _warned_scaled_mm_fast_accum_ignored:
+        return
+    _warned_scaled_mm_fast_accum_ignored = True
+    # stacklevel=2 reports the caller's line, so the warning shows the call to this function.
+    warnings.warn(_SCALED_MM_FAST_ACCUM_IGNORED_MESSAGE, UserWarning, stacklevel=2)
+
+
+# Scaled matmul on Neuron. Both entry ops select one of two paths from the scaling recipe.
+# aten._scaled_mm infers the recipe from the scale dtype. aten._scaled_mm_v2 gives it explicitly.
+#
+#   Recipe                               Path
+#   tensorwise or rowwise, float32       _decompose_tensorwise_rowwise: f32 matmul, then the scales
+#   MXFP8, BlockWise1x32 float8_e8m0fnu  _lower_mxfp8: neuron::mxfp8_scaled_mm, which TorchToNeuron
+#                                        lowers to the block_scaled_dot custom call
+def _lower_mxfp8(self, mat2, scale_a, scale_b, bias, out_dtype):
+    """Emit an MXFP8 matmul as ``neuron::mxfp8_scaled_mm``, plus the bias.
+
+    The scales are unswizzled (M, K/32) and (N, K/32) e8m0 tensors.
+    """
+    check_mxfp8(self, mat2, scale_a, scale_b, bias, out_dtype)
+    if bias is None:
+        return torch.ops.neuron.mxfp8_scaled_mm(self, mat2, scale_a, scale_b, out_dtype)
+    # Add the bias in float32 and round once, as the CPU reference does.
+    out = torch.ops.neuron.mxfp8_scaled_mm(self, mat2, scale_a, scale_b, torch.float32)
+    return (out + bias.reshape(-1)).to(out_dtype)
+
+
+def _scaled_mm_tensorwise_rowwise(
+    mat1, mat2, scale_a, scale_b, bias, scale_result, out_dtype, output_dtype_is_supported_fp8
+):
+    """Tensorwise/rowwise ``_scaled_mm`` math.
+
+    Local names mirror PyTorch's CPU reference ``_scaled_mm_out_cpu_emulated`` in
+    ``ScaledBlas.cpp`` (the decomp's schema arg ``self`` is passed here as ``mat1``).
+    ``output_dtype_is_supported_fp8`` (set by the decomp) gates the fp8-output requantize.
+
+    Args:
+        mat1 (torch.Tensor): Left fp8 matrix (the schema's ``self``).
+        mat2 (torch.Tensor): Right fp8 matrix.
+        scale_a (torch.Tensor): Float32 scale for ``mat1`` (tensorwise scalar or rowwise ``[M,1]``).
+        scale_b (torch.Tensor): Float32 scale for ``mat2`` (tensorwise scalar or rowwise ``[1,N]``).
+        bias (torch.Tensor or None): Optional bias of size ``N``.
+        scale_result (torch.Tensor or None): Optional float32 scalar requantize scale.
+        out_dtype (torch.dtype): Concrete output dtype (the decomp resolves the None default).
+        output_dtype_is_supported_fp8 (bool): Whether ``out_dtype`` is a supported fp8 type.
+
+    Returns:
+        torch.Tensor: The scaled matrix product cast to ``out_dtype``.
+    """
+    out_tmp = mat1.to(torch.float32) @ mat2.to(torch.float32)
+    # Scale after the matmul for increased accuracy (avoids rounding scaled operands).
+    out_tmp = out_tmp * scale_a.reshape(-1, 1) * scale_b.reshape(1, -1)
+    if bias is not None:
+        out_tmp = out_tmp + bias
+    # Requantize for fp8 output only.
+    if output_dtype_is_supported_fp8 and scale_result is not None:
+        out_tmp = out_tmp * (1.0 / scale_result)
+    return out_tmp.to(out_dtype)
+
+
+@register_decomposition([aten._scaled_mm.default])
+def _scaled_mm_decomp(
+    self, mat2, scale_a, scale_b, bias=None, scale_result=None, out_dtype=None, use_fast_accum=False
+):
+    """Route ``aten._scaled_mm`` by the scale dtype (see the table above ``_lower_mxfp8``).
+
+    Args:
+        self (torch.Tensor): Left fp8 matrix.
+        mat2 (torch.Tensor): Right fp8 matrix.
+        scale_a (torch.Tensor): Float32 tensorwise or rowwise scale, or float8_e8m0fnu MXFP8
+            block scale, for ``self``.
+        scale_b (torch.Tensor): Scale for ``mat2``, of the same kind as ``scale_a``.
+        bias (torch.Tensor, optional): Bias of shape ``[N]`` or ``[1, N]``. Defaults to ``None``.
+        scale_result (torch.Tensor, optional): Float32 requantize scale. Defaults to ``None``.
+        out_dtype (torch.dtype, optional): Output dtype. Defaults to ``None`` (the input dtype).
+        use_fast_accum (bool, optional): Ignored on Neuron, so the result is identical to
+            ``use_fast_accum=False``; a one-time warning says so. Defaults to ``False``.
+
+    Returns:
+        torch.Tensor or NotImplemented: The scaled product, or ``NotImplemented`` to decline.
+
+    Raises:
+        NotImplementedError: If MXFP8 scales come with a ``scale_result``, or see ``check_mxfp8``.
+        RuntimeError: See ``check_mxfp8`` and ``_decompose_tensorwise_rowwise``.
+    """
+    if is_mxfp8(scale_a, scale_b):
+        if scale_result is not None:
+            raise NotImplementedError(
+                "_scaled_mm on Neuron does not support scale_result for MXFP8. Remove scale_result."
+            )
+        return _lower_mxfp8(self, mat2, scale_a, scale_b, bias, out_dtype)
+    return _decompose_tensorwise_rowwise(
+        self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum
+    )
+
+
+def _decompose_tensorwise_rowwise(
+    self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum
+):
+    """Decompose a tensorwise or rowwise scaled matmul to an f32 matmul and the scales.
+
+    The math lives in ``_scaled_mm_tensorwise_rowwise``.
+
+    Args:
+        self (torch.Tensor): Left fp8 matrix.
+        mat2 (torch.Tensor): Right fp8 matrix.
+        scale_a (torch.Tensor): Float32 scale for ``self``.
+        scale_b (torch.Tensor): Float32 scale for ``mat2``.
+        bias (torch.Tensor or None): Bias of shape ``[N]`` or ``[1, N]``.
+        scale_result (torch.Tensor or None): Float32 requantize scale.
+        out_dtype (torch.dtype or None): Output dtype. ``None`` means the input dtype.
+        use_fast_accum (bool): Ignored on Neuron, so the result is identical to
+            ``use_fast_accum=False``; a one-time warning says so.
+
+    Returns:
+        torch.Tensor or NotImplemented: The scaled product, or ``NotImplemented`` to decline.
+
+    Raises:
+        RuntimeError: If ``self`` or ``mat2`` is not fp8, is not a matrix (2-D), or if their shapes
+            cannot be multiplied; if a provided ``scale_result`` is not a float32 scalar or if a
+            provided ``bias`` does not have shape ``[N]`` or ``[1, N]``.
+    """
+    # Matrices must have fp8 entries, but fp8 may not be supported on all devices.
+    operand_support = utils.get_fp8_support(self.dtype) and utils.get_fp8_support(mat2.dtype)
+    torch._check(
+        operand_support is not None,
+        lambda: f"mat1 and mat2 must be fp8, got {self.dtype} and {mat2.dtype}",
+    )
+    if operand_support is False:
+        return NotImplemented
+
+    if out_dtype is None:
+        out_dtype = self.dtype
+
+    out_dtype_support = utils.get_fp8_support(out_dtype)
+    if out_dtype_support is False:
+        return NotImplemented
+    output_dtype_is_supported_fp8 = out_dtype_support is True
+
+    # TODO: Support reduced-precision accumulation mode.
+    if use_fast_accum:
+        _warn_scaled_mm_fast_accum_ignored()
+
+    # Error text uses mat1/mat2 (clearer than the schema's "self"), but params stay self/mat2.
+    torch._check(self.dim() == 2, lambda: "mat1 must be a matrix")
+    torch._check(mat2.dim() == 2, lambda: "mat2 must be a matrix")
+    torch._check(self.size(1) == mat2.size(0), lambda: "mat1 and mat2 shapes cannot be multiplied")
+
+    # Tensorwise/rowwise scaling uses f32 scales. Other scale dtypes decline.
+    if scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32:
+        return NotImplemented
+
+    # Tensorwise keys on numel()==1 (not dim): a single-value scale may be (), (1,), (1,1), etc.
+    tensorwise = scale_a.numel() == 1 and scale_b.numel() == 1
+    rowwise = (
+        scale_a.dim() == 2
+        and scale_b.dim() == 2
+        and scale_a.size(0) == self.size(0)
+        and scale_a.size(1) == 1
+        and scale_b.size(0) == 1
+        and scale_b.size(1) == mat2.size(1)
+    )
+    # No stride(1)==1 check: _scaled_mm_out_cpu_emulated requires contiguous scales, but our
+    # StableHLO multiply is layout-agnostic, so any stride (incl. stride-0 broadcast) is correct.
+    if not (tensorwise or rowwise):
+        return NotImplemented
+
+    if scale_result is not None:
+        torch._check(
+            scale_result.numel() == 1 and scale_result.dtype == torch.float32,
+            lambda: "scale_result must be a float scalar",
+        )
+    check_bias(bias, mat2.size(1))
+
+    # Neuron currently cannot convert e8m0fnu to/from f32, which the below math requires.
+    if torch.float8_e8m0fnu in (self.dtype, mat2.dtype, out_dtype):
+        return NotImplemented
+
+    return _scaled_mm_tensorwise_rowwise(
+        self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, output_dtype_is_supported_fp8
+    )
+
+
+def _nan_to_num_integer_decomp(x, nan=None, posinf=None, neginf=None):
+    """``nan_to_num`` on integer and bool input is a copy, as in ``torch._refs``.
+
+    torch-mlir decomposes only floating ``nan_to_num``. Floating input keeps that path.
+    """
+    if x.is_floating_point() or x.is_complex():
+        return NotImplemented
+    return torch.ops.aten.clone.default(x)
+
+
+@register_decomposition([aten._scaled_mm_v2.default])
+def _scaled_mm_v2_decomp(
+    self,
+    mat2,
+    scale_a,
+    recipe_a,
+    swizzle_a,
+    scale_b,
+    recipe_b,
+    swizzle_b,
+    bias=None,
+    out_dtype=None,
+    contraction_dim=(),
+    use_fast_accum=False,
+):
+    """Route ``aten._scaled_mm_v2`` by the recipe (see the table above ``_lower_mxfp8``).
+
+    Raises:
+        ValueError, NotImplementedError: See ``check_scaled_mm_v2``.
+        NotImplementedError, RuntimeError: See ``check_mxfp8``, for the MXFP8 recipe.
+    """
+    recipe = check_scaled_mm_v2(
+        self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b, bias, out_dtype,
+        contraction_dim,
+    )  # fmt: skip
+    if recipe is Recipe.MXFP8:
+        return _lower_mxfp8(self, mat2, scale_a[0], scale_b[0], bias, out_dtype)
+    return _decompose_tensorwise_rowwise(
+        self, mat2, scale_a[0], scale_b[0], bias, None, out_dtype, use_fast_accum
+    )
+
+
+def _deterministic_scatter_add_decomp(out, index, src):
+    """Decompose ``torchtitan::deterministic_scatter_add`` = ``out.scatter_add(0, index, src)``.
+
+    The op has no Neuron lowering. An index that is one column broadcast over the
+    trailing dims, as in a MoE combine, becomes an accumulating ``index_put`` with a 1-D
+    index, which keeps the trailing dims contiguous.
+
+    Args:
+        out (torch.Tensor): Destination tensor.
+        index (torch.Tensor): Row index of every element of ``src``.
+        src (torch.Tensor): Values to add.
+
+    Returns:
+        torch.Tensor: ``out`` plus the scattered ``src``.
+    """
+    from torch._dynamo.utils import counters
+
+    row_broadcast = (
+        index.dim() >= 2
+        and index.shape == src.shape
+        and index.shape[1:] == out.shape[1:]
+        and all(s == 0 for s in index.stride()[1:])
+    )
+    if row_broadcast:
+        counters["neuron"]["deterministic_scatter_add_index_put"] += 1
+        rows = index[(slice(None),) + (0,) * (index.dim() - 1)]
+        # index_put counts a negative row from the end, scatter_add rejects it.
+        rows = torch.where(rows < 0, out.shape[0], rows)
+        return aten.index_put.default(out, [rows], src, True)
+    counters["neuron"]["deterministic_scatter_add_scatter_add"] += 1
+    return aten.scatter_add.default(out, 0, index, src)
+
+
+def library_op_decompositions() -> dict:
+    """Decompositions of ops that training libraries register, for the ones registered so far.
+
+    Returns:
+        dict: Mapping from each registered op overload to its decomposition.
+    """
+    table = {}
+    op = getattr(torch.ops.torchtitan, "deterministic_scatter_add", None)
+    if op is not None:
+        table[op.default] = _deterministic_scatter_add_decomp
+    return table
+
+
 def get_compile_decomposition_table() -> dict:
     """Get the decomposition table used by the Dynamo backend during compilation.
 
     Returns:
-        dict: Base Neuron decompositions plus compile-only loss decompositions.
+        dict: Base Neuron decompositions plus compile-only loss, one-hot index, MoE combine,
+            permute_gather and flex_attention sinks decompositions, and the decompositions of the
+            training-library ops registered so far, with the ``NATIVE`` references of
+            ``op_contract.py`` applied last.
 
     Note:
-        The compile-only entries decompose ``nll_loss_forward`` and
-        ``cross_entropy_loss`` during AOT autograd tracing, avoiding nested FX
-        tracing. Cross entropy returns ``NotImplemented`` for nonzero label smoothing.
-        Its decomposed path materializes ``O(N * V)`` data, while eager execution
-        retains the chunked ``O(N * chunk_size)`` kernel.
+        The compile-only loss entries decompose ``nll_loss_forward``,
+        ``cross_entropy_loss`` and ``cross_entropy_loss_backward`` during AOT autograd
+        tracing, avoiding nested FX tracing. Cross entropy uses the same chunked
+        ``O(N * chunk_size)`` functions as the eager kernels. The flex_attention sinks
+        entries decompose ``neuron_fx::flex_sinks_fwd`` and ``flex_sinks_bwd`` into the
+        attention kernels.
     """
     compile_decomps = get_decompositions(
         [
             aten.nll_loss_forward,
+            aten.channel_shuffle,
         ]
     )
+    from torch_neuronx.neuron_dynamo_backend.fx.passes import flex_attention_sinks as fs
+    from torch_neuronx.neuron_dynamo_backend.fx.passes import moe_combine, permute_gather
+
     compile_decomps[aten.cross_entropy_loss.default] = _cross_entropy_loss_decomp
-    return {
-        **neuron_decompositions,
-        **compile_decomps,
-    }
+    compile_decomps[permute_gather.PERMUTE_GATHER] = permute_gather.permute_gather_decomp
+    compile_decomps[aten.cross_entropy_loss_backward.default] = _cross_entropy_loss_backward_decomp
+    compile_decomps[torch.ops.nki_kernels.bounds_check_mask.default] = _bounds_check_mask_decomp
+    # Dynamo emits prims.fma for add_ with a 0-D tensor alpha, and for addcmul_ and addcdiv_ with a
+    # value. The FX importer has no mapping for prims.fma, so StableHLO legalization fails.
+    # Neuron eager also rounds the product before the add, so mul + add matches it in float32.
+    # Import inductor_prims here to register prims.fma. Module scope is too early: this module
+    # loads during the device-backend autoload.
+    from torch._inductor import inductor_prims  # noqa: F401
+
+    compile_decomps[torch.ops.prims.fma.default] = _prims_fma_decomp
+    compile_decomps[aten.nan_to_num.default] = _nan_to_num_integer_decomp
+    compile_decomps[aten.gather.default] = _one_hot_gather_decomp
+    compile_decomps[aten.scatter_add.default] = _one_hot_scatter_add_decomp
+    compile_decomps[moe_combine.SEGMENT_REDUCE_ROWS] = moe_combine.segment_reduce_rows_decomp
+    compile_decomps[moe_combine.MOE_GATHER] = moe_combine.moe_gather_decomp
+    compile_decomps[aten._flash_attention_forward.default] = _flash_attention_forward_decomp
+    compile_decomps[aten._flash_attention_backward.default] = _flash_attention_backward_decomp
+    # torch_attn ops exist from torch 2.10, after torch.nn.attention.varlen is imported.
+    # import_module does not bind a local `torch`, which would shadow the module-level import.
+    try:
+        importlib.import_module("torch.nn.attention.varlen")
+    except ImportError:
+        pass
+    else:
+        compile_decomps[torch.ops.torch_attn._varlen_attn.default] = _varlen_attn_decomp
+        compile_decomps[torch.ops.torch_attn._varlen_attn_backward.default] = (
+            _varlen_attn_backward_decomp
+        )
+        # _varlen_attn_out mutates out, so it needs a rule under functionalization, not an entry.
+        from torch._subclasses.functional_tensor import FunctionalTensorMode
+
+        torch.library.register_torch_dispatch(
+            "torch_attn::_varlen_attn_out", FunctionalTensorMode, _varlen_attn_out_functional
+        )
+    compile_decomps[fs.FLEX_SINKS_FWD] = fs.flex_sinks_fwd_decomp
+    compile_decomps[fs.FLEX_SINKS_BWD] = fs.flex_sinks_bwd_decomp
+    table = {**neuron_decompositions, **compile_decomps, **library_op_decompositions()}
+    # Apply the NATIVE references of the per-op contract last, over the entries above.
+    # See op_contract.py.
+    from torch_neuronx.neuron_dynamo_backend.op_contract import compile_contract_decompositions
+
+    table.update(compile_contract_decompositions(table))
+    return table
+
+
+_GELU_TANH_BETA = math.sqrt(2.0 / math.pi)
+_GELU_TANH_KAPPA = 0.044715
+
+
+@register_decomposition([aten.gelu_backward])
+def _gelu_backward_fallback(grad_output, self, approximate="none"):
+    """Decompose the tanh gelu_backward in float32. Keep the exact mode for TorchToNeuron.
+
+    The sigmoid form prevents cancellation where ``tanh(u)`` rounds to -1 or 1.
+
+    Args:
+        grad_output (torch.Tensor): Output gradient.
+        self (torch.Tensor): Forward input tensor.
+        approximate (str): ``"none"`` or ``"tanh"``.
+
+    Returns:
+        torch.Tensor: Input gradient in the promoted input dtype, or ``NotImplemented``
+        for the exact mode.
+    """
+    if approximate == "none":
+        return NotImplemented
+    out_dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    x = self.to(torch.float32)
+    x_sq = x * x
+    inner = _GELU_TANH_BETA * (x + _GELU_TANH_KAPPA * x_sq * x)
+    sig_pos = torch.sigmoid(2.0 * inner)
+    sig_neg = torch.sigmoid(-2.0 * inner)
+    inner_d = _GELU_TANH_BETA * (1.0 + 3.0 * _GELU_TANH_KAPPA * x_sq)
+    d_input = sig_pos + 2.0 * x * sig_pos * sig_neg * inner_d
+    return (grad_output.to(torch.float32) * d_input).to(out_dtype)

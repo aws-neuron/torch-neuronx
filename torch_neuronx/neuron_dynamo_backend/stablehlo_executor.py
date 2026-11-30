@@ -2,12 +2,14 @@
 
 import io
 import logging
+import math
 import re
 
 import numpy as np
 import torch
 from torch_mlir import ir as mlir_ir
 from torch_mlir._mlir_libs._stablehlo import eval_module
+from torch_mlir.dialects.stablehlo import _stablehlo_ops_gen as stablehlo
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +194,138 @@ def _tensorize_scalar_args(module):
                 arg.set_type(mlir_ir.RankedTensorType.get([], arg.type))
 
 
+_ERF_ALPHA = (
+    -2.72614225801306e-10,
+    2.77068142495902e-08,
+    -2.10102402082508e-06,
+    -5.69250639462346e-05,
+    -7.34990630326855e-04,
+    -2.95459980854025e-03,
+    -1.60960333262415e-02,
+)
+_ERF_BETA = (
+    -1.45660718464996e-05,
+    -2.13374055278905e-04,
+    -1.68282697438203e-03,
+    -7.37332916720468e-03,
+    -1.42647390514189e-02,
+)
+
+
+class _F32Builder:
+    """Emit elementwise float32 StableHLO ops of one static shape at the current insertion point."""
+
+    def __init__(self, shape):
+        self.type = mlir_ir.RankedTensorType.get(shape, mlir_ir.F32Type.get())
+
+    def const(self, value):
+        attr = mlir_ir.DenseElementsAttr.get_splat(
+            self.type, mlir_ir.FloatAttr.get(mlir_ir.F32Type.get(), value)
+        )
+        return stablehlo.ConstantOp(attr, results=[self.type]).result
+
+    def unary(self, op_cls, x):
+        return op_cls(x, results=[self.type]).result
+
+    def binary(self, op_cls, a, b):
+        return op_cls(a, b, results=[self.type]).result
+
+    def mul(self, a, b):
+        return self.binary(stablehlo.MulOp, a, b)
+
+    def add(self, a, b):
+        return self.binary(stablehlo.AddOp, a, b)
+
+    def erf(self, x):
+        """Float32 rational erf approximation on [-4, 4]."""
+        x = self.binary(
+            stablehlo.MinOp, self.binary(stablehlo.MaxOp, x, self.const(-4.0)), self.const(4.0)
+        )
+        x2 = self.mul(x, x)
+
+        def poly(coeffs):
+            acc = self.const(coeffs[0])
+            for c in coeffs[1:]:
+                acc = self.add(self.mul(acc, x2), self.const(c))
+            return acc
+
+        p = self.mul(x, poly(_ERF_ALPHA))
+        return self.binary(stablehlo.DivOp, p, poly(_ERF_BETA))
+
+    def erf_cdf(self, x):
+        """0.5 * (1 + erf(x / sqrt(2)))."""
+        erf = self.erf(self.mul(x, self.const(math.sqrt(0.5))))
+        return self.mul(self.const(0.5), self.add(self.const(1.0), erf))
+
+
+def _ref_gelu(b, x):
+    return b.mul(x, b.erf_cdf(x))
+
+
+def _ref_gelu_tanh(b, x):
+    cube = b.mul(b.mul(x, x), x)
+    inner = b.mul(b.const(math.sqrt(2.0 / math.pi)), b.add(x, b.mul(b.const(0.044715), cube)))
+    t = b.unary(stablehlo.TanhOp, inner)
+    return b.mul(b.mul(b.const(0.5), x), b.add(b.const(1.0), t))
+
+
+def _ref_gelu_backward(b, x):
+    pdf = b.mul(
+        b.const(1.0 / math.sqrt(2.0 * math.pi)),
+        b.unary(stablehlo.ExpOp, b.mul(b.const(-0.5), b.mul(x, x))),
+    )
+    return b.add(b.erf_cdf(x), b.mul(x, pdf))
+
+
+# Reference float32 formulas for the AwsNeuron custom calls the interpreter cannot run.
+_CUSTOM_CALL_REFERENCES = {
+    "AwsNeuronGelu": _ref_gelu,
+    "AwsNeuronGeluApprxTanh": _ref_gelu_tanh,
+    "AwsNeuronGeluBackward": _ref_gelu_backward,
+}
+
+
+def _collect_custom_calls(op, found):
+    for region in op.regions:
+        for block in region.blocks:
+            for inner in block.operations:
+                if inner.operation.name == "stablehlo.custom_call":
+                    found.append(inner.operation)
+                _collect_custom_calls(inner.operation, found)
+
+
+def _lower_custom_calls(module):
+    """Replace AwsNeuron custom calls with reference StableHLO.
+
+    The reference interpreter aborts the process on any ``stablehlo.custom_call``, so
+    unknown targets raise here instead.
+    """
+    found = []
+    _collect_custom_calls(module.operation, found)
+    if not found:
+        return
+    context = module.context
+    with context:
+        for op in found:
+            target = mlir_ir.StringAttr(op.attributes["call_target_name"]).value
+            ref = _CUSTOM_CALL_REFERENCES.get(target)
+            result_type = mlir_ir.RankedTensorType(op.results[0].type)
+            if ref is None or len(op.operands) != 1 or len(op.results) != 1:
+                raise RuntimeError(f"StableHLO interpreter cannot run custom call @{target}")
+            if not result_type.has_static_shape:
+                raise RuntimeError(f"StableHLO interpreter needs a static shape for @{target}")
+            with mlir_ir.InsertionPoint(op), op.location:
+                b = _F32Builder(list(result_type.shape))
+                x = op.operands[0]
+                if str(mlir_ir.RankedTensorType(x.type).element_type) != "f32":
+                    x = stablehlo.ConvertOp(b.type, x).result
+                y = ref(b, x)
+                if str(result_type.element_type) != "f32":
+                    y = stablehlo.ConvertOp(result_type, y).result
+            op.results[0].replace_all_uses_with(y)
+            op.erase()
+
+
 class StableHLOInterpreterExecutor:
     """Run StableHLO through the CPU reference interpreter.
 
@@ -212,6 +346,7 @@ class StableHLOInterpreterExecutor:
         ft = mlir_ir.FunctionType(mlir_ir.TypeAttr(func.attributes["function_type"]).value)
         self._original_result_types = [str(t) for t in ft.results]
         _tensorize_scalar_args(self.stablehlo_mlir)
+        _lower_custom_calls(self.stablehlo_mlir)
 
     def __call__(self, inputs):
         context = self.stablehlo_mlir.context

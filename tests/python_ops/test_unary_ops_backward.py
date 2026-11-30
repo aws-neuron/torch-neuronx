@@ -245,6 +245,27 @@ class TestGradInputVariants:
         torch.testing.assert_close(result.cpu(), expected.cpu())
         torch.testing.assert_close(grad_input.cpu(), expected.cpu())
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_hardshrink_nan_inf_boundary_matches_cpu(self, dtype):
+        # PyTorch: (x >= -lambd && x <= lambd) ? 0 : x, so NaN passes through.
+        # Boundary values (+-lambd) map to 0; +-inf pass through.
+        nan, inf = float("nan"), float("inf")
+        x = torch.tensor(
+            [nan, inf, -inf, 0.5, -0.5, 0.4, -0.4, 0.6, -0.6, 0.0, 3.0, -3.0], dtype=dtype
+        )
+        grad = torch.arange(1, x.numel() + 1, dtype=dtype)
+        expected_fwd = torch.nn.functional.hardshrink(x, 0.5)
+        expected_bwd = torch.ops.aten.hardshrink_backward(grad, x, 0.5)
+        with track_neuron_ops():
+            actual_fwd = torch.nn.functional.hardshrink(x.to("neuron"), 0.5).cpu()
+            actual_bwd = torch.ops.aten.hardshrink_backward(
+                grad.to("neuron"), x.to("neuron"), 0.5
+            ).cpu()
+            assert_op_runs_on_neuron("aten::hardshrink")
+            assert_op_runs_on_neuron("aten::hardshrink_backward")
+        torch.testing.assert_close(actual_fwd, expected_fwd, equal_nan=True, rtol=0, atol=0)
+        torch.testing.assert_close(actual_bwd, expected_bwd, equal_nan=True, rtol=0, atol=0)
+
     def test_elu_inplace_backward_negative_alpha_raises(self):
         # The in-place elu_ (is_result=True) with a negative alpha cannot recover
         # the gradient from its output. aten raises; the Neuron lowering must too.

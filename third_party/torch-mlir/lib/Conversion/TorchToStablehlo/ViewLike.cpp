@@ -133,10 +133,10 @@ Value getDynamicSliceInternal(PatternRewriter &rewriter, Operation *op,
   endIndices.reserve(rank);
   strides.reserve(rank);
 
-  auto endIndexIsZero = arith::CmpIOp::create(
-      rewriter, loc, arith::CmpIPredicate::eq, endIndex, zero);
-  endIndex = arith::SelectOp::create(rewriter, loc, endIndexIsZero,
-                                     dimSizes[dimIndex], endIndex);
+  // Python slicing is empty when end <= start (x[0:-1] of a length-1 axis
+  // normalizes to [0:0]). real_dynamic_slice needs start <= limit, so clamp
+  // the end up to the start instead of widening it.
+  endIndex = arith::MaxSIOp::create(rewriter, loc, startIndex, endIndex);
 
   for (size_t r = 0; r < rank; ++r) {
     if (r == dimIndex) {

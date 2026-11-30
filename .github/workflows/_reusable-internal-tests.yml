@@ -62,6 +62,16 @@ on:
         required: false
         type: string
         default: ''
+      dist_config:
+        description: Distribution config in tests/pytorch_tests_native to run.
+        required: false
+        type: string
+        default: internal_test_distribution_config.json
+      instance:
+        description: Instance type of the test runners.
+        required: false
+        type: string
+        default: trn2.48xlarge
 
 permissions:
   contents: read
@@ -83,7 +93,7 @@ jobs:
         run: echo "ubuntu_codename is required when build_image is true." && exit 1
       # Step env does not reach run steps on this runner, so set the variable inline.
       - id: matrix
-        run: DIST_CONFIG=internal_test_distribution_config.json python3 tests/pytorch_tests_native/runner/emit_upstream_matrix.py
+        run: DIST_CONFIG=${{ inputs.dist_config }} python3 tests/pytorch_tests_native/runner/emit_upstream_matrix.py
 
   test:
     needs: define-matrix
@@ -98,7 +108,7 @@ jobs:
       '["self-hosted","linux","neuron.image:neuron-gate-tools","neuron.run-{0}-{1}-noop-{2}"]',
       github.run_id, inputs.suite_id, matrix.node)) || inputs.build_image &&
       fromJSON(format(
-      '["self-hosted","linux","neuron","neuron.internal_compute","neuron.internal_compute:trn2.48xlarge","neuron.build-image","neuron.build-os:{5}","neuron.build-arg:UBUNTU_CODENAME:{6}","neuron.run-{0}-{1}","neuron.pr:{2}","neuron.timeout:32400"{3}{4}{7}]',
+      '["self-hosted","linux","neuron","neuron.internal_compute","neuron.internal_compute:{8}","neuron.build-image","neuron.build-os:{5}","neuron.build-arg:UBUNTU_CODENAME:{6}","neuron.run-{0}-{1}","neuron.pr:{2}","neuron.timeout:32400"{3}{4}{7}]',
       github.run_id,
       matrix.node,
       inputs.pr_number,
@@ -106,9 +116,10 @@ jobs:
       inputs.dkms != '' && format(',"neuron.dkms:{0}"', inputs.dkms) || '',
       inputs.build_os,
       inputs.ubuntu_codename,
-      inputs.head_sha != '' && format(',"neuron.sha:{0}"', inputs.head_sha) || ''
+      inputs.head_sha != '' && format(',"neuron.sha:{0}"', inputs.head_sha) || '',
+      inputs.instance
       )) || fromJSON(format(
-      '["self-hosted","linux","neuron","neuron.internal_compute","neuron.internal_compute:trn2.48xlarge","neuron.run-{0}-{1}-{2}","neuron.image:{3}","neuron.timeout:32400"{4}{5}]',
+      '["self-hosted","linux","neuron","neuron.internal_compute","neuron.internal_compute:{6}","neuron.run-{0}-{1}-{2}","neuron.image:{3}","neuron.timeout:32400"{4}{5}]',
       github.run_id,
       inputs.suite_id,
       matrix.node,
@@ -117,7 +128,8 @@ jobs:
       ',"neuron.internal_compute.persistent-storage:{0}"',
       inputs.refresh_neff_cache && 'write' || 'read'
       ) || '',
-      inputs.dkms != '' && format(',"neuron.dkms:{0}"', inputs.dkms) || ''
+      inputs.dkms != '' && format(',"neuron.dkms:{0}"', inputs.dkms) || '',
+      inputs.instance
       )) }}
     timeout-minutes: 240
     steps:
@@ -131,11 +143,12 @@ jobs:
           # A shared-process run needs a longer per-test timeout than an upstream test.
           test-command: >-
             ${{ format(
-            'GITHUB_REF_NAME={0} TEST_TIMEOUT=1800 python3 tests/pytorch_tests_native/runner/run_upstream_tests.py --node {1} --output-dir outputs/test-reports{2}{3}',
+            'GITHUB_REF_NAME={0} TEST_TIMEOUT=1800 python3 tests/pytorch_tests_native/runner/run_upstream_tests.py --config {4} --node {1} --output-dir outputs/test-reports{2}{3}',
             github.ref_name,
             matrix.node,
             matrix.neff_cache && ' --download-neff-cache' || '',
-            !inputs.build_image && matrix.neff_cache && inputs.refresh_neff_cache && ' --refresh-neff-cache' || ''
+            !inputs.build_image && matrix.neff_cache && inputs.refresh_neff_cache && ' --refresh-neff-cache' || '',
+            inputs.dist_config
             ) }}
           artifact-name: ${{ inputs.suite_id }}-${{ matrix.node }}-results
           summary-path: test-results/outputs/test-reports/step_summary.md
@@ -143,7 +156,9 @@ jobs:
         if: ${{ inputs.noop }}
         run: echo "The tests ran on the pull request head. Pass this merge queue check."
 
+  # This job is part of the default suite. Another config runs only its own nodes.
   cpp-lit-accuracy:
+    if: ${{ inputs.dist_config == 'internal_test_distribution_config.json' }}
     name: C++, MLIR LIT, Op-Accuracy Tests
     env:
       MATRIX_LABEL: cpp-lit-accuracy

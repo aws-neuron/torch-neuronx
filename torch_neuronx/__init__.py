@@ -112,32 +112,12 @@ if _host_cc_enabled and not _streams_enabled:
 os.environ["TORCH_NEURONX_ENABLE_STREAMS"] = "1" if _streams_enabled else "0"
 os.environ["TORCH_NEURONX_ENABLE_HOST_CC"] = "1" if _host_cc_enabled else "0"
 
-_dma_transpose_env = "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"
-if _host_cc_enabled:
-    from torch_neuronx.utils import get_platform_target
+# The op timeline dump and the compile stats. The C++ side reads the normalized value.
+_op_timeline_enabled = _read_boolean_environment("TORCH_NEURONX_OP_TIMELINE", "0")
+os.environ["TORCH_NEURONX_OP_TIMELINE"] = "1" if _op_timeline_enabled else "0"
 
-    platform_target = get_platform_target()
-    if platform_target in ("trn2", "trn3"):
-        if os.environ.get(_dma_transpose_env, "").lower() == "false":
-            raise RuntimeError(
-                "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE=false is incompatible with "
-                f"host collectives on {platform_target}. This "
-                "combination can lead to a hang. Remove the "
-                "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE=false setting or select a "
-                "configuration with TORCH_NEURONX_ENABLE_HOST_CC=0."
-            )
-        # HostCC hangs on these platforms without this NKI setting. The setting
-        # restricts every kernel to psum_banks=7, which costs kernel performance,
-        # so only HostCC turns it on.
-        os.environ.setdefault(_dma_transpose_env, "true")
+if _host_cc_enabled:
     os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "300")
-else:
-    if os.environ.get(_dma_transpose_env, "").lower() == "true":
-        raise RuntimeError(
-            "TORCH_NEURONX_ENABLE_HOST_CC=0 does not support "
-            "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE=true. Remove "
-            "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE or set TORCH_NEURONX_ENABLE_HOST_CC=1."
-        )
 
 # Default to C++ NeuronBackend process group
 os.environ.setdefault("TORCH_NEURONX_CPP_PROCESS_GROUP", "1")
@@ -177,6 +157,14 @@ try:
 
     _C._register_device()
     _C._register_profiler()
+    _C._init_op_timeline(__version__)
+
+    # Install before neuron_dynamo_backend.metrics registers its atexit handler. atexit runs the
+    # handlers in reverse order, so the stats include the ops of its synchronize() at exit.
+    if _op_timeline_enabled:
+        from torch_neuronx._compile_stats import install as _install_compile_stats
+
+        _install_compile_stats(__version__)
 
     # Initialize per-op int64 policy tables in C++ (lock-free after this).
     from torch_neuronx.int64_policy import init_cpp_policy
@@ -213,7 +201,8 @@ if "NEURON_LOGICAL_NC_CONFIG" not in os.environ:
 # Import the neuron submodule
 # Import and register Python operations
 # Import profiling functionality
-from . import distributed, neuron, profiling, python_ops
+# precompiled sets the root of the pre-compiled packs, so import it before any compile
+from . import distributed, neuron, precompiled, profiling, python_ops
 
 # Import memory apis
 from .memory import (
@@ -222,6 +211,7 @@ from .memory import (
     _snapshot,
     max_memory_allocated,
     max_memory_reserved,
+    mem_get_info,
     memory_allocated,
     memory_reserved,
     memory_stats,
@@ -261,6 +251,26 @@ from .profiling import (
 # Import stream and event classes
 from .streams import Event, Stream
 
+
+def _register_fsdp_record_grad_output_stream():
+    # Register the Neuron impl of the FSDP2 fsdp::record_grad_output_stream op.
+    # On Neuron a free releases device memory. Record the consumer stream on the
+    # reduce-scatter output so the free waits for the read. The op is a no-op by
+    # default. Do nothing on a torch that does not define it.
+    try:
+        import torch.distributed.fsdp._fully_shard._fsdp_collectives
+    except Exception:
+        return
+    if not hasattr(torch.ops.fsdp, "record_grad_output_stream"):
+        return
+
+    @torch.library.impl("fsdp::record_grad_output_stream", "privateuseone")
+    def _record_grad_output_stream(buffer, stream_id, device_index, device_type):
+        buffer.record_stream(
+            torch.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
+        )
+
+
 # Register neuron as a custom backend (Python side of the PrivateUse1 surface).
 # Skip if another backend already owns PrivateUse1 (imported first) — re-registering
 # would raise or shadow its device module/ops. Uses the frozen C++ snapshot shared
@@ -271,6 +281,8 @@ if _should_register_device:
     torch.utils.rename_privateuse1_backend("neuron")
 
     torch._register_device_module("neuron", neuron)
+
+    _register_fsdp_record_grad_output_stream()
 
     torch.utils.generate_methods_for_privateuse1_backend(
         for_tensor=True, for_module=True, for_storage=True
@@ -303,7 +315,9 @@ def _lazy_init():
                 "To use Neuron with multiprocessing, use the 'spawn' start method"
             )
 
-        # Initialize the runtime
+        from .distributed.core_reset import wait_core_reset
+
+        wait_core_reset(None)
         _C._neuron_init()
 
         _original_pid = os.getpid()
@@ -346,8 +360,8 @@ os.register_at_fork(
     after_in_child=_handle_neuron_child_after_fork,
 )
 
-# HLO persistent cache configuration (enabled by default, disable with TORCH_NEURONX_HLO_CACHE=0)
-os.environ.setdefault("TORCH_NEURONX_HLO_CACHE", "1")
+# HLO persistent cache mode: read_hint (default), read_hlo, or off.
+os.environ.setdefault("TORCH_NEURONX_HLO_CACHE", "read_hint")
 
 # Register Python operations (aten PrivateUse1 op impls). Skip if another backend
 # owns the device — ours would shadow its kernels and route to our uninitialized
@@ -558,11 +572,11 @@ def get_concatenated_ops() -> dict:
 
     Returns:
         dict: Mapping from concatenated operation names to lists of original operation
-            names, or an empty dictionary if no concatenation occurred.
+            names. The mapping contains the retained group definitions.
 
     Note:
-        When ``TORCH_NEURONX_ENABLE_CONCATENATION=1``, operations may be merged
-        into concatenated groups.
+        Enable collection with ``metrics.set_concatenation_metrics_enabled(True)``.
+        An empty mapping does not prove that no concatenation occurred.
     """
     return _C._get_concatenated_ops()
 
@@ -572,12 +586,12 @@ def get_concatenated_op_execution_counts() -> dict:
 
     Returns:
         dict: Mapping from concatenated operation names to the number of recorded
-            group creations for each name, or an empty dictionary if no
-            concatenation occurred.
+            group creations for each retained definition.
 
     Note:
         Counts describe concatenated-group creation and recording, not
         compilation-cache outcomes or cache hits.
+        Evicted definitions no longer contribute to these counts.
     """
     return _C._get_concatenated_op_execution_counts()
 
@@ -593,6 +607,8 @@ def get_concatenation_profiles() -> dict:
             ``avg_merge_time_ms`` is the mean merge time in milliseconds; and
             ``avg_group_size`` is the mean operation count. Returns an empty
             dictionary when no profiling data exists.
+            Histories are bounded. Averages use retained samples.
+            ``dropped_samples`` counts discarded samples.
     """
     raw = _C._get_concatenation_profiles()
     result = {}
@@ -606,6 +622,7 @@ def get_concatenation_profiles() -> dict:
             "merge_times_ns": merge_times,
             "group_sizes": group_sizes,
             "invocation_count": count,
+            "dropped_samples": profile["dropped_samples"],
             "avg_merge_time_ms": avg_merge_ms,
             "avg_group_size": avg_group,
         }
@@ -697,18 +714,34 @@ def _get_device_index(device, optional=False, allow_cpu=False):
 def synchronize(device=None) -> None:
     """Wait for all kernels in all streams on a Neuron device to complete.
 
+    Also wait for the RDMA P2P Works on the device, because no stream position marks
+    their completion.
+
     Args:
         device (int, str, or torch.device, optional): Device specification to
             synchronize. Defaults to ``None`` (the current device).
 
     Raises:
         ValueError: If ``device`` is not a valid Neuron device specification.
-        RuntimeError: If the resolved device index is less than ``-1``.
+        RuntimeError: If the resolved device index is less than ``-1``, or if a P2P
+            Work failed and no ``wait()`` reported the failure.
     """
     device_index = _get_device_index(device, optional=True)
     if device_index is None:
         device_index = -1
     _C._neuron_synchronize(device_index)
+
+
+def _synchronize_streams(device=None) -> None:
+    """Wait for all streams on a Neuron device, but not for the RDMA P2P Works.
+
+    Use this for an internal sync. It can run while an early irecv waits for a send that
+    this rank has not issued yet.
+    """
+    device_index = _get_device_index(device, optional=True)
+    if device_index is None:
+        device_index = -1
+    _C._neuron_synchronize(device_index, wait_off_stream=False)
 
 
 def current_stream(device=None) -> Stream:

@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "tests/csrc/mocks/MockKernelExecution.h"
@@ -10,6 +12,8 @@
 #include "tests/csrc/mocks/MockOperationExecutionEngine.h"
 #include "torch_neuronx/csrc/core/OperationContext.h"
 #include "torch_neuronx/csrc/core/concatenation/ConcatenationEngine.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
 
 using namespace at::neuron;
@@ -57,6 +61,27 @@ class ConcatenationEngineTest : public ::testing::Test {
     auto mock_kernel =
         std::make_unique<::testing::NiceMock<MockXLACompilableKernelExecution>>(op_name);
     auto* op = new OperationContext(std::move(mock_kernel));
+    op->stream = test_stream_;
+    return op;
+  }
+
+  OperationContext* CreateMockAddOperation(void* input, void* output) {
+    const std::string hlo = R"(
+module {
+  func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> {
+    %0 = stablehlo.add %arg0, %arg0 : tensor<1xf32>
+    return %0 : tensor<1xf32>
+  }
+}
+)";
+    const TensorContext context{
+        1, sizeof(float), sizeof(float), {1}, 0, c10::TensorOptions().dtype(c10::kFloat), true};
+    auto kernel = std::make_unique<::testing::NiceMock<MockXLACompilableKernelExecution>>(
+        "aten::add", std::vector<TensorDataRef>{TensorDataRef(input)},
+        std::vector<TensorDataRef>{TensorDataRef(output)}, std::vector<TensorContext>{context},
+        std::vector<TensorContext>{context}, "add_cache",
+        std::vector<uint8_t>(hlo.begin(), hlo.end()), false, 0);
+    auto* op = new OperationContext(std::move(kernel));
     op->stream = test_stream_;
     return op;
   }
@@ -592,6 +617,81 @@ TEST_F(ConcatenationEngineTest, StateMachine_SecondMatmulFlushesBufferInAccumula
   delete op1;
   delete op2;
   delete matmul_op2;
+}
+
+class NoFusibleBoundaryEngineTest : public ConcatenationEngineTest {
+ protected:
+  static constexpr const char* kDisableFusibleBoundaries =
+      "TORCH_NEURONX_DISABLE_CONCATENATION_FUSIBLE_BOUNDARIES";
+
+  void SetUp() override {
+    if (const char* value = std::getenv(kDisableFusibleBoundaries)) {
+      original_env_ = value;
+    }
+    ASSERT_EQ(setenv(kDisableFusibleBoundaries, "1", 1), 0);
+    ConcatenationEngineTest::SetUp();
+  }
+
+  void TearDown() override {
+    ConcatenationEngineTest::TearDown();
+    if (original_env_) {
+      EXPECT_EQ(setenv(kDisableFusibleBoundaries, original_env_->c_str(), 1), 0);
+    } else {
+      EXPECT_EQ(unsetenv(kDisableFusibleBoundaries), 0);
+    }
+  }
+
+  std::optional<std::string> original_env_;
+};
+
+TEST_F(NoFusibleBoundaryEngineTest, MatmulDoesNotStartAccumulation) {
+  ConcatenationEngine engine;
+  std::unique_ptr<OperationContext> matmul(CreateMockMatmulOperation());
+  std::unique_ptr<OperationContext> add(CreateMockHLOOperation("aten::add"));
+
+  EXPECT_EQ(engine.ProcessConcatenationTask(matmul.get()),
+            (std::list<OperationContext*>{matmul.get()}));
+  EXPECT_EQ(engine.ProcessConcatenationTask(add.get()), (std::list<OperationContext*>{add.get()}));
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0);
+}
+
+TEST_F(NoFusibleBoundaryEngineTest, MatmulStaysBufferedUntilHardBoundary) {
+  ConcatenationEngine engine;
+  std::unique_ptr<OperationContext> start(CreateMockBoundaryOperation());
+  std::unique_ptr<OperationContext> matmul(CreateMockMatmulOperation());
+  std::unique_ptr<OperationContext> end(CreateMockBoundaryOperation());
+
+  EXPECT_EQ(engine.ProcessConcatenationTask(start.get()),
+            (std::list<OperationContext*>{start.get()}));
+  EXPECT_TRUE(engine.ProcessConcatenationTask(matmul.get()).empty());
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 1);
+  EXPECT_EQ(engine.ProcessConcatenationTask(end.get()),
+            (std::list<OperationContext*>{matmul.get(), end.get()}));
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0);
+}
+
+TEST_F(NoFusibleBoundaryEngineTest, ExplicitFlushNeedsHardBoundaryToRestartAccumulation) {
+  ConcatenationEngine engine;
+  std::unique_ptr<OperationContext> start(CreateMockBoundaryOperation());
+  std::unique_ptr<OperationContext> buffered(CreateMockHLOOperation("aten::add"));
+  std::unique_ptr<OperationContext> matmul(CreateMockMatmulOperation());
+  std::unique_ptr<OperationContext> direct(CreateMockHLOOperation("aten::mul"));
+  std::unique_ptr<OperationContext> restart(CreateMockBoundaryOperation());
+  std::unique_ptr<OperationContext> after_restart(CreateMockHLOOperation("aten::sub"));
+
+  engine.ProcessConcatenationTask(start.get());
+  EXPECT_TRUE(engine.ProcessConcatenationTask(buffered.get()).empty());
+  EXPECT_EQ(engine.Flush(1), (std::list<OperationContext*>{buffered.get()}));
+  EXPECT_EQ(engine.ProcessConcatenationTask(matmul.get()),
+            (std::list<OperationContext*>{matmul.get()}));
+  EXPECT_EQ(engine.ProcessConcatenationTask(direct.get()),
+            (std::list<OperationContext*>{direct.get()}));
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0);
+
+  engine.ProcessConcatenationTask(restart.get());
+  EXPECT_TRUE(engine.ProcessConcatenationTask(after_restart.get()).empty());
+  EXPECT_EQ(engine.Flush(1), (std::list<OperationContext*>{after_restart.get()}));
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0);
 }
 
 // =============================================================================
@@ -1133,46 +1233,51 @@ TEST_F(ConcatenationEngineTest, MaybeTryConcatenate_SingleOperation) {
 }
 
 // ============================================================================
-// Reorder-on-flush — partition into allocs → compute → deallocs (lazy alloc).
+// Flush order depends on attached concatenation state.
 // ============================================================================
 
-TEST_F(ConcatenationEngineTest, FlushReordersAllocsBeforeComputeBeforeDeallocs) {
+TEST_F(ConcatenationEngineTest, FlushReordersAllocsBeforeAcceptedMergedGroup) {
   ConcatenationEngine engine;
 
-  // matmul flips accumulation on and is emitted on its own.
   OperationContext* matmul = CreateMockMatmulOperation();
   engine.ProcessConcatenationTask(matmul);
 
+  auto input = torch::zeros({1});
   OperationContext* d1 = CreateMockDeallocOperation("dealloc1");
-  OperationContext* hlo_a = CreateMockHLOOperation("aten::add");
   OperationContext* a1 = CreateMockAllocOperation("alloc1");
-  OperationContext* hlo_b = CreateMockHLOOperation("aten::mul");
+  OperationContext* hlo_a =
+      CreateMockAddOperation(input.data_ptr(), a1->kernel_execution->GetDstPtrs()[0]);
   OperationContext* a2 = CreateMockAllocOperation("alloc2");
+  OperationContext* hlo_b =
+      CreateMockAddOperation(input.data_ptr(), a2->kernel_execution->GetDstPtrs()[0]);
   OperationContext* d2 = CreateMockDeallocOperation("dealloc2");
-  OperationContext* hlo_c = CreateMockHLOOperation("aten::sub");
 
   engine.ProcessConcatenationTask(d1);
-  engine.ProcessConcatenationTask(hlo_a);
   engine.ProcessConcatenationTask(a1);
-  engine.ProcessConcatenationTask(hlo_b);
+  engine.ProcessConcatenationTask(hlo_a);
+  // The merged computation needs a2 before its first constituent executes.
   engine.ProcessConcatenationTask(a2);
+  engine.ProcessConcatenationTask(hlo_b);
   engine.ProcessConcatenationTask(d2);
-  engine.ProcessConcatenationTask(hlo_c);
 
-  // Non-fusible boundary triggers the flush; boundary is appended after.
   OperationContext* boundary = CreateMockBoundaryOperation();
   auto result = engine.ProcessConcatenationTask(boundary);
 
-  ASSERT_EQ(result.size(), 8u);
-  auto it = result.begin();
-  EXPECT_EQ(*it++, a1);
-  EXPECT_EQ(*it++, a2);
-  EXPECT_EQ(*it++, hlo_a);
-  EXPECT_EQ(*it++, hlo_b);
-  EXPECT_EQ(*it++, hlo_c);
-  EXPECT_EQ(*it++, d1);
-  EXPECT_EQ(*it++, d2);
-  EXPECT_EQ(*it++, boundary);
+  EXPECT_EQ(result, (std::list<OperationContext*>{a1, a2, hlo_a, hlo_b, d1, d2, boundary}));
+  ASSERT_NE(hlo_a->GetConcatenationState(), nullptr);
+  EXPECT_EQ(hlo_a->GetConcatenationState(), hlo_b->GetConcatenationState());
+  EXPECT_EQ(a1->GetConcatenationState(), nullptr);
+  EXPECT_EQ(a2->GetConcatenationState(), nullptr);
+  EXPECT_EQ(d1->GetConcatenationState(), nullptr);
+  auto* merged = hlo_a->GetConcatenatedOperation();
+  EXPECT_EQ(merged->GetConcatenationState(), hlo_a->GetConcatenationState());
+  EXPECT_EQ(merged->kernel_execution->GetDstPtrs(),
+            (std::vector<void*>{a1->kernel_execution->GetDstPtrs()[0],
+                                a2->kernel_execution->GetDstPtrs()[0]}));
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0u);
+  for (auto* op : result) {
+    EXPECT_NE(op->concat_end.time_since_epoch().count(), 0);
+  }
 
   delete matmul;
   delete d1;
@@ -1181,8 +1286,92 @@ TEST_F(ConcatenationEngineTest, FlushReordersAllocsBeforeComputeBeforeDeallocs) 
   delete hlo_b;
   delete a2;
   delete d2;
-  delete hlo_c;
   delete boundary;
+}
+
+TEST_F(ConcatenationEngineTest, FlushPreservesOrderAfterSynchronousFallback) {
+  const char* skip_env = std::getenv("TORCH_NEURONX_APPLY_SKIP_INTERMEDIATE");
+  const std::string saved_skip = skip_env ? skip_env : "1";
+  setenv("TORCH_NEURONX_APPLY_SKIP_INTERMEDIATE", "0", 1);
+  ConcatenationEngine engine;
+  if (skip_env) {
+    setenv("TORCH_NEURONX_APPLY_SKIP_INTERMEDIATE", saved_skip.c_str(), 1);
+  } else {
+    unsetenv("TORCH_NEURONX_APPLY_SKIP_INTERMEDIATE");
+  }
+  auto& concat_metrics = torch_neuronx::ConcatenationMetrics::getInstance();
+  auto old_enabled = concat_metrics.is_enabled();
+  concat_metrics.configure(true);
+
+  auto boundary = std::unique_ptr<OperationContext>(CreateMockBoundaryOperation());
+  engine.ProcessConcatenationTask(boundary.get());
+  auto input = torch::zeros({1});
+  auto output = torch::zeros({1});
+  for (int drain = 0; drain < 2; ++drain) {
+    SCOPED_TRACE(drain);
+    const auto fallbacks_before = concat_metrics.counters().at("Concatenation.Fallbacks");
+    std::vector<std::unique_ptr<OperationContext>> ops;
+    ops.emplace_back(CreateMockAllocOperation());
+    ops.emplace_back(CreateMockAddOperation(input.data_ptr(), output.data_ptr()));
+    ops.emplace_back(CreateMockDeallocOperation());
+    ops.emplace_back(CreateMockAllocOperation());
+    ops.emplace_back(
+        CreateMockAddOperation(input.data_ptr(), ops.back()->kernel_execution->GetDstPtrs()[0]));
+    ops.emplace_back(CreateMockDeallocOperation());
+    // The third HLO has no input bindings. The earlier pair can merge first.
+    ops.emplace_back(CreateMockHLOOperation("aten::sub"));
+
+    std::list<OperationContext*> expected;
+    for (const auto& op : ops) {
+      EXPECT_TRUE(engine.ProcessConcatenationTask(op.get()).empty());
+      expected.push_back(op.get());
+    }
+    EXPECT_EQ(engine.GetBufferedOperationsCount(), ops.size());
+    expected.push_back(boundary.get());
+    auto result = engine.ProcessConcatenationTask(boundary.get());
+    EXPECT_EQ(result, expected);
+    EXPECT_EQ(concat_metrics.counters().at("Concatenation.Fallbacks"), fallbacks_before + 1);
+    EXPECT_EQ(engine.GetBufferedOperationsCount(), 0u);
+    for (const auto& op : ops) {
+      EXPECT_EQ(op->GetConcatenationState(), nullptr);
+      EXPECT_GE(op->concat_end, op->concat_start);
+      EXPECT_NE(op->concat_end.time_since_epoch().count(), 0);
+    }
+    EXPECT_EQ(engine.ProcessConcatenationTask(boundary.get()),
+              (std::list<OperationContext*>{boundary.get()}));
+  }
+  EXPECT_TRUE(engine.Flush(100).empty());
+  concat_metrics.configure(old_enabled);
+}
+
+TEST_F(ConcatenationEngineTest, FlushPreservesOrderAfterOutputMappingRejection) {
+  ConcatenationEngine engine;
+  auto boundary = std::unique_ptr<OperationContext>(CreateMockBoundaryOperation());
+  engine.ProcessConcatenationTask(boundary.get());
+  auto input = torch::zeros({1});
+  std::vector<std::unique_ptr<OperationContext>> ops;
+  ops.emplace_back(CreateMockAllocOperation());
+  void* output = ops.back()->kernel_execution->GetDstPtrs()[0];
+  ops.emplace_back(CreateMockAddOperation(input.data_ptr(), output));
+  ops.emplace_back(CreateMockDeallocOperation());
+  ops.emplace_back(CreateMockAllocOperation());
+  ops.emplace_back(
+      CreateMockAddOperation(input.data_ptr(), ops.back()->kernel_execution->GetDstPtrs()[0]));
+  // The final mapping has duplicate outputs without an input-output alias.
+  ops.emplace_back(CreateMockAddOperation(input.data_ptr(), output));
+
+  std::list<OperationContext*> expected;
+  for (const auto& op : ops) {
+    EXPECT_TRUE(engine.ProcessConcatenationTask(op.get()).empty());
+    expected.push_back(op.get());
+  }
+  expected.push_back(boundary.get());
+  EXPECT_EQ(engine.ProcessConcatenationTask(boundary.get()), expected);
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0u);
+  for (const auto& op : ops) {
+    EXPECT_EQ(op->GetConcatenationState(), nullptr);
+    EXPECT_NE(op->concat_end.time_since_epoch().count(), 0);
+  }
 }
 
 // All-compute buffer: partition is a no-op, ops emit in submission order.
@@ -1280,9 +1469,7 @@ TEST_F(ConcatenationEngineTest, FlushReorderDeallocsOnly) {
   delete boundary;
 }
 
-// Allocs and deallocs only (no compute): partition emits all allocs first,
-// then all deallocs, each preserving submission order.
-TEST_F(ConcatenationEngineTest, FlushReorderAllocsThenDeallocs) {
+TEST_F(ConcatenationEngineTest, FlushPreservesSingleHLOUnitOrder) {
   ConcatenationEngine engine;
 
   OperationContext* matmul = CreateMockMatmulOperation();
@@ -1290,27 +1477,39 @@ TEST_F(ConcatenationEngineTest, FlushReorderAllocsThenDeallocs) {
 
   OperationContext* d1 = CreateMockDeallocOperation("dealloc1");
   OperationContext* a1 = CreateMockAllocOperation("alloc1");
+  auto input = torch::zeros({1});
+  OperationContext* hlo =
+      CreateMockAddOperation(input.data_ptr(), a1->kernel_execution->GetDstPtrs()[0]);
   OperationContext* d2 = CreateMockDeallocOperation("dealloc2");
   OperationContext* a2 = CreateMockAllocOperation("alloc2");
   engine.ProcessConcatenationTask(d1);
   engine.ProcessConcatenationTask(a1);
+  engine.ProcessConcatenationTask(hlo);
   engine.ProcessConcatenationTask(d2);
   engine.ProcessConcatenationTask(a2);
 
   OperationContext* boundary = CreateMockBoundaryOperation();
   auto result = engine.ProcessConcatenationTask(boundary);
 
-  ASSERT_EQ(result.size(), 5u);
+  ASSERT_EQ(result.size(), 6u);
   auto it = result.begin();
-  EXPECT_EQ(*it++, a1);
-  EXPECT_EQ(*it++, a2);
   EXPECT_EQ(*it++, d1);
+  EXPECT_EQ(*it++, a1);
+  EXPECT_EQ(*it++, hlo);
   EXPECT_EQ(*it++, d2);
+  EXPECT_EQ(*it++, a2);
   EXPECT_EQ(*it++, boundary);
+  EXPECT_EQ(engine.GetBufferedOperationsCount(), 0u);
+  for (auto* op : result) {
+    EXPECT_EQ(op->GetConcatenationState(), nullptr);
+    EXPECT_NE(op->concat_end.time_since_epoch().count(), 0);
+  }
+  EXPECT_TRUE(engine.Flush(100).empty());
 
   delete matmul;
   delete d1;
   delete a1;
+  delete hlo;
   delete d2;
   delete a2;
   delete boundary;

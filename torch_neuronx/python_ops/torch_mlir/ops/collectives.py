@@ -186,7 +186,16 @@ def get_all_to_all_kernel() -> TorchMlirKernel:
 
 def _all_gather_into_tensor(input, *, group_size, group_name):
     """All-gather returning a single concatenated tensor."""
-    return torch.ops._c10d_functional.all_gather_into_tensor(input, group_size, group_name)
+    # The all-gather lowering gathers on dim 0, so a 0-d input needs shape [1].
+    return torch.ops._c10d_functional.all_gather_into_tensor(
+        torch.atleast_1d(input), group_size, group_name
+    )
+
+
+def _split_gathered(gathered, input, group_size):
+    """Split a gathered tensor into group_size pieces with the shape of input."""
+    pieces = gathered.split(gathered.shape[0] // group_size, dim=0)
+    return [t.reshape(input.shape) for t in pieces]
 
 
 def _all_gather_sliced(input, *, group_size, group_name):
@@ -195,14 +204,14 @@ def _all_gather_sliced(input, *, group_size, group_name):
     The split produces N outputs in the compiled NEFF so C++ can map each
     user output tensor directly to a NEFF output slot — zero copy.
     """
-    gathered = torch.ops._c10d_functional.all_gather_into_tensor(input, group_size, group_name)
-    return gathered.split(input.shape[0], dim=0)
+    gathered = _all_gather_into_tensor(input, group_size=group_size, group_name=group_name)
+    return tuple(_split_gathered(gathered, input, group_size))
 
 
 def _all_gather_coalesced(inputs, *, group_size, group_name):
     """Coalesced all-gather returning concatenated tensors (one per input)."""
     return torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
-        inputs, group_size, group_name
+        [torch.atleast_1d(t) for t in inputs], group_size, group_name
     )
 
 
@@ -212,12 +221,10 @@ def _all_gather_coalesced_sliced(inputs, *, group_size, group_name):
     Each gathered tensor is split into group_size pieces, producing
     N * group_size total outputs.
     """
-    gathered_list = torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
-        inputs, group_size, group_name
-    )
+    gathered_list = _all_gather_coalesced(inputs, group_size=group_size, group_name=group_name)
     results = []
-    for i, gathered in enumerate(gathered_list):
-        results.extend(gathered.split(inputs[i].shape[0], dim=0))
+    for input, gathered in zip(inputs, gathered_list, strict=True):
+        results.extend(_split_gathered(gathered, input, group_size))
     return tuple(results)
 
 

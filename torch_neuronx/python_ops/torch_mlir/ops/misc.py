@@ -1,5 +1,7 @@
 """Miscellaneous operations that don't fit into other categories."""
 
+import math
+
 import torch
 
 from ..operation_registry import Preprocessing, register_aten
@@ -223,6 +225,20 @@ def torch_lerp(start, end, weight, out=None):
     return torch.ops.aten.lerp(start, end, weight)
 
 
+def check_histc_range(min, max):
+    """Raise the ATen error for a non-finite histc range.
+
+    Args:
+        min (Number): Lower histogram bound.
+        max (Number): Upper histogram bound.
+
+    Raises:
+        RuntimeError: If ``min`` or ``max`` is infinite or NaN.
+    """
+    if not (math.isfinite(min) and math.isfinite(max)):
+        raise RuntimeError(f"torch.histc: range of [{min:g}, {max:g}] is not finite")
+
+
 def _validate_histc(
     input: torch.Tensor, bins: int = 100, min: float = 0.0, max: float = 0.0, out=None
 ):
@@ -274,24 +290,29 @@ def torch_histc(
         tuple: Lowering callable, positional arguments, and adjusted static arguments.
 
     Raises:
-        RuntimeError: If ``bins`` is nonpositive, ``max`` is below ``min``, or ``input`` and
-            ``out`` have different dtypes.
+        RuntimeError: If ``bins`` is nonpositive, ``max`` is below ``min``, the range is not
+            finite, or ``input`` and ``out`` have different dtypes.
 
     Note:
         For nonempty input, equal boundaries are replaced by its minimum and maximum; a still-equal
-        range expands by 0.5. Automatic range selection relowers every call.
+        range expands by 1. Automatic range selection relowers every call.
     """
     # Handle auto range — CPU auto-ranges whenever min == max (not just 0==0)
     if min == max and input.numel() > 0:
-        min = input.min().item()
-        max = input.max().item()
+        # Neuron min()/max() skip NaN, and ATen's range from NaN data is [nan, nan].
+        if input.is_floating_point() and torch.isnan(input).any().item():
+            min = max = math.nan
+        else:
+            min = input.min().item()
+            max = input.max().item()
+    check_histc_range(min, max)
 
     # Handle special case where min == max
-    range_min = min - 0.5 if min == max else min
-    range_max = max + 0.5 if min == max else max
+    range_min = min - 1 if min == max else min
+    range_max = max + 1 if min == max else max
 
     def efficient_histc(input, bins, range_min, range_max, out=None):
-        """Count flattened input values within a fixed histogram range.
+        """Count input values within a fixed histogram range.
 
         Args:
             input (torch.Tensor): Values to count.
@@ -303,19 +324,7 @@ def torch_histc(
         Returns:
             torch.Tensor: Per-bin counts in the input dtype.
         """
-        data = input.flatten()
-        # Linear interpolation
-        bin_idx = ((data - range_min) * bins / (range_max - range_min)).to(torch.int32)
-        # Clamp to valid range and handle edge cases
-        in_range = (data >= range_min) & (data <= range_max)
-        bin_idx = torch.where(bin_idx >= bins, bins - 1, bin_idx)
-        bin_idx = torch.where(bin_idx < 0, 0, bin_idx)
-        # Vectorized counting without scatter
-        bin_indices = torch.arange(bins, device=data.device)
-        matches = bin_idx.unsqueeze(1) == bin_indices.unsqueeze(0)
-        valid_matches = matches & in_range.unsqueeze(1)
-        counts = valid_matches.sum(dim=0, dtype=input.dtype)
-        return counts
+        return torch.ops.aten.histc(input, bins, range_min, range_max)
 
     return (
         efficient_histc,

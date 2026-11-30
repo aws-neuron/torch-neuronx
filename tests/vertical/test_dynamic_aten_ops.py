@@ -89,6 +89,12 @@ _CSV_COLUMNS = [
 ]
 
 
+# These ops register their dynamic NKI impl only if TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1
+# at import. The driver process runs without the flag, so discovery cannot see the impl.
+# Sweep them by name. The dynamic worker still checks that the NKI impl serves the call.
+_USE_DYNAMIC_NKI_KERNELS_GATED_OPS = frozenset({"aten::_grouped_mm"})
+
+
 def _neuron_op_nki_impl(full_op: str):
     """Highest-priority @neuron_op impl for ``full_op`` that routes to a dynamic
     NKI kernel (``get_lower_func`` returns non-None, or an ``*NKIImpl``), else None.
@@ -164,12 +170,15 @@ def _discover_ops() -> tuple[dict[str, str], set[str]]:
         # neuron_op-registry sweep and keep the adapter-registry ops.
         neuron_op_registry = {}
 
-    for full_op in sorted(neuron_op_registry):
+    for full_op in sorted(set(neuron_op_registry) | _USE_DYNAMIC_NKI_KERNELS_GATED_OPS):
         short = base(full_op)
         if short in ops:  # adapter already covers it — don't double-count
             continue
-        if _neuron_op_nki_impl(full_op) is None:  # no dynamic-NKI impl
-            continue
+        if (
+            full_op not in _USE_DYNAMIC_NKI_KERNELS_GATED_OPS
+            and _neuron_op_nki_impl(full_op) is None
+        ):
+            continue  # no dynamic-NKI impl
         full = _match(short)
         if full:
             ops[short] = full
@@ -331,7 +340,7 @@ def _neuron_op_routes_to_nki(op: str, dev_inputs, dev_kwargs) -> bool | None:
     signal that ``_exec_count > before`` gives for adapter ops. Returns None if
     the dynamic-NKI flag is off or the impl can't be resolved.
     """
-    if os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS") != "1":
+    if os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1") == "0":
         return None
     inst = _neuron_op_nki_impl(_OPS[op])
     if inst is None:
@@ -494,9 +503,10 @@ def worker() -> None:
 # Driver: one cold subprocess per (op, shape, dtype, mode); merge into the CSV.
 # ══════════════════════════════════════════════════════════════════════════════
 def _apply_mode_env(env: dict, mode: str) -> None:
-    """dynamic -> export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 (adapters register
-    at import) and add the dynamic-kernel compile flag; static -> unset the flag
-    (default MLIR lowering) and strip the dynamic compile flag."""
+    """dynamic -> export TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1 and
+    TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST=0 (every adapter registers at import) and add the
+    dynamic-kernel compile flag; static -> set the flag to 0 (default MLIR lowering) and
+    strip the dynamic compile flag."""
     env.pop("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", None)
     # Strip our dynamic CC flag from any inherited NEURON_CC_FLAGS, then re-add for
     # dynamic mode only.
@@ -504,8 +514,9 @@ def _apply_mode_env(env: dict, mode: str) -> None:
     for tok in _DYN_CC_FLAGS:
         cc = cc.replace(tok, "")
     cc = " ".join(cc.split())
+    env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1" if mode == "dynamic" else "0"
     if mode == "dynamic":
-        env["TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS"] = "1"
+        env["TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST"] = "0"
         for tok in _DYN_CC_FLAGS:
             if tok not in cc:
                 cc = (cc + " " + tok).strip()

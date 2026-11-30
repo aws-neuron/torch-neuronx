@@ -238,7 +238,7 @@ def get_dynamo_metrics() -> list[NeuronCompilationMetrics]:
         Synchronizes the Neuron device, then populates unresolved NEFF timings in the
         stored metric objects before returning aliases to those objects.
     """
-    torch_neuronx.synchronize()
+    torch_neuronx._synchronize_streams()
     with _lock:
         for m in _compilation_metrics:
             if m.torch_neuronx_compile_us == 0:
@@ -258,7 +258,7 @@ def _write_csv_at_exit() -> None:
         return
 
     # Sync to ensure all compilations complete
-    torch_neuronx.synchronize()
+    torch_neuronx._synchronize_streams()
 
     with _lock:
         if "graph_stats" in enabled and _compilation_metrics:
@@ -287,7 +287,7 @@ atexit.register(_write_csv_at_exit)
 
 def _resolve_compile_timing() -> list[float]:
     """Resolver for LazyTimingList - syncs and returns timing in seconds."""
-    torch_neuronx.synchronize()
+    torch_neuronx._synchronize_streams()
 
     with _lock:
         result = []

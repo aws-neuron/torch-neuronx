@@ -182,15 +182,15 @@ class ConcatenationCore {
   }
 
   /**
-   * @brief Clear the concatenation cache
+   * @brief Clear cached IR and keys for invalidated merges.
    */
-  void ClearCache() {}
+  void ClearCache();
 
   /**
-   * @brief Get the current size of the concatenation cache
-   * @return Number of cached concatenation results
+   * @brief Count entries across the two concatenation stores.
+   * @return Sum of cached IR nodes and invalidated keys.
    */
-  size_t GetCacheSize() const { return 0; }
+  size_t GetCacheSize() const;
 
   /**
    * @brief Invalidate a cache entry for the given key
@@ -300,7 +300,7 @@ class ConcatenationCore {
   /// Manager for creating and caching IR nodes
   std::unique_ptr<IrNodeManager> ir_node_manager;
 
-  std::mutex invalidated_cache_mutex_;
+  mutable std::mutex invalidated_cache_mutex_;
   std::unordered_set<std::string> invalidated_cache_keys_;
 
   /// Factory has access to private constructor

@@ -1,12 +1,21 @@
 #ifndef TORCH_NEURONX_CSRC_CORE_NEURON_OP_TRACKING_H
 #define TORCH_NEURONX_CSRC_CORE_NEURON_OP_TRACKING_H
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "concatenation/ConcatenationGroupTracking.h"
+
+namespace at::neuron {
+struct OperationContext;
+}
 
 namespace torch_neuronx {
 
@@ -52,31 +61,24 @@ class ExecutedOpTracker : public OpTrackerBase {
   ExecutedOpTracker& operator=(const ExecutedOpTracker&) = delete;
 };
 
-// Singleton tracker for concatenated operations.
-// Maps concatenated op names to their constituent original op names.
-// Does NOT inherit from OpTrackerBase because the data model is different:
-// OpTrackerBase uses an unordered_set<string> for deduplication tracking,
-// while this tracker uses an unordered_map<string, vector<string>> to preserve
-// the mapping between concatenated groups and their original ops, plus
-// per-op execution counts for distinguishing first-time vs cached executions.
+struct ConcatDefinitionRecord {
+  std::string name;
+  std::vector<std::string> original_ops;
+  uint64_t formations = 0;
+};
+
+// Bounded definitions reuse a cached ID. Counts describe group formation, not execution.
 class ConcatenatedOpTracker {
  public:
   static ConcatenatedOpTracker& getInstance();
-
-  // Record a concatenated op and its original constituent ops.
-  // Uses try_emplace to avoid redundant copies in steady-state (same group
-  // executed repeatedly). Also increments the execution count for this op.
-  void record(const std::string& concat_op_name, const std::vector<std::string>& original_ops);
-
-  // Get the full map of concatenated ops -> original ops
+  // A limit change retains the newest definitions and their formation counts.
+  void configure(bool enabled, size_t max_records = kConcatRecordLimit);
+  // Reuse a live ID without copying names. Replace IDs invalidated by eviction or clear.
+  void record_cached(uint64_t& id, const std::string& name,
+                     const std::vector<at::neuron::OperationContext*>& operations);
   std::unordered_map<std::string, std::vector<std::string>> get_concatenated_ops() const;
-
-  // Get per-op execution counts (how many times each concatenated op was executed).
-  // First execution is always uncached (compilation required); subsequent executions
-  // are cache hits. Count of 1 = uncached, count > 1 = (count - 1) cache hits.
   std::unordered_map<std::string, int64_t> get_execution_counts() const;
-
-  // Clear all tracked concatenated operations and execution counts
+  uint64_t dropped_records() const;
   void clear();
 
  private:
@@ -85,8 +87,8 @@ class ConcatenatedOpTracker {
   ConcatenatedOpTracker& operator=(const ConcatenatedOpTracker&) = delete;
 
   mutable std::mutex tracker_mutex_;
-  std::unordered_map<std::string, std::vector<std::string>> concatenated_ops_;
-  std::unordered_map<std::string, int64_t> execution_counts_;
+  at::neuron::metrics::BoundedBuffer<ConcatDefinitionRecord> definitions_;
+  bool enabled_ = false;
 };
 
 // Per-concatenation-type profiling data
@@ -107,11 +109,11 @@ class ConcatenationProfiler {
   // Enable/disable detailed per-type profiling.
   // Default: disabled. Enable via set_enabled(true) or
   // TORCH_NEURONX_CONCATENATION_PROFILING=1 env var.
-  // This is separate from TORCH_NEURONX_METRICS_ENABLED because per-type
-  // profiling stores unbounded per-invocation vectors (memory grows with
-  // unique concat types and invocations), unlike the fixed-size metrics.
+  // Collection is separate from the process-wide metrics switch.
   bool is_enabled() const;
-  void set_enabled(bool enabled);
+  void set_enabled(bool enabled, size_t max_samples = kConcatSampleLimit,
+                   size_t max_types = kConcatProfileTypeLimit);
+  std::map<std::string, uint64_t> status() const;
 
   // Record merge time and group size for a specific concatenation type.
   // Called from ConcatenationCore::ProcessBufferedOperationsImpl.
@@ -125,12 +127,23 @@ class ConcatenationProfiler {
   void clear();
 
  private:
-  ConcatenationProfiler();
+  ConcatenationProfiler() = default;
   ConcatenationProfiler(const ConcatenationProfiler&) = delete;
   ConcatenationProfiler& operator=(const ConcatenationProfiler&) = delete;
 
   mutable std::mutex profiler_mutex_;
-  std::unordered_map<std::string, ConcatTypeProfile> profiles_;
+  struct ProfileSample {
+    double merge_time_ns = 0;
+    int64_t group_size = 0;
+  };
+  struct ProfileHistory {
+    at::neuron::metrics::BoundedBuffer<ProfileSample> samples;
+    int64_t invocation_count = 0;
+  };
+  std::map<std::string, ProfileHistory> profiles_;
+  size_t max_samples_ = kConcatSampleLimit;
+  size_t max_types_ = kConcatProfileTypeLimit;
+  uint64_t dropped_types_ = 0;
 };
 
 // Helper to record per-type profiling data
@@ -148,10 +161,6 @@ void markExecutedLogged(const std::string& op_name);
 
 // Helper function to log operation execution once
 void logOperationExecuted(const std::string& op_name);
-
-// Log a concatenated op execution with its original ops
-void logConcatenatedOpExecuted(const std::string& concat_op_name,
-                               const std::vector<std::string>& original_op_names);
 
 // Functions to get tracked operations for testing
 std::unordered_set<std::string> getFallbackOps();

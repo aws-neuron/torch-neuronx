@@ -13,8 +13,8 @@ SKIP_GROUPS: list[SkipGroup] = [
             " support), not a test change."
         ),
         tests=[
-            "test_microbatch.py::MicrobatchTestsNEURON::test_split_block_mask_neuron",
-            "test_microbatch.py::MicrobatchTestsNEURON::test_split_block_mask_batch_size_one_neuron",
+            "test_microbatch.py::MicrobatchTests*NEURON::test_split_block_mask_neuron",
+            "test_microbatch.py::MicrobatchTests*NEURON::test_split_block_mask_batch_size_one_neuron",
         ],
     ),
 ]

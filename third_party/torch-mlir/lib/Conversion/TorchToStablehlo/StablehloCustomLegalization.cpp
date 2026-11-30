@@ -293,13 +293,11 @@ public:
       // changes the types that downstream ops see.
       normalizeBoolFuncArgs(funcOp);
 
-      // Phase 2: Pattern-based legalization (scatter int→f32 upcast)
+      // Phase 2: Pattern-based legalization (bool scatter -> f32 upcast)
       ConversionTarget target(*context);
       target.addLegalDialect<stablehlo::StablehloDialect>();
       target.addDynamicallyLegalOp<stablehlo::ScatterOp>(
           [](stablehlo::ScatterOp op) {
-            // Mark as illegal if it has integer element types that need
-            // legalization
             if (op.getInputs().empty() || op.getUpdates().empty()) {
               return true; // Legal - empty inputs/updates
             }
@@ -310,8 +308,10 @@ public:
               return true; // Legal - not ranked tensor
             }
 
-            // Illegal if it's an integer type (needs upcasting to F32)
-            return !isa<IntegerType>(inputType.getElementType());
+            // neuronx-cc cannot compile a bool scatter that combines values, so
+            // bool is upcast to f32. Other integer scatters keep their type: the
+            // f32 round trip changes int32 and int64 values above 2^24.
+            return !inputType.getElementType().isInteger(1);
           });
 
       RewritePatternSet patterns(context);

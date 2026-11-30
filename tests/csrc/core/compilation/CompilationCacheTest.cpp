@@ -25,6 +25,29 @@ namespace at::neuron {
 
 class CompilationCacheTestPeer {
  public:
+  static void SetOwnerEnqueueHook(CompilationCache& cache, std::function<void()> hook) {
+    cache.async_owner_enqueue_hook_for_testing_ = std::move(hook);
+  }
+
+  static bool CanAcquireCacheLock(CompilationCache& cache) {
+    std::unique_lock<std::shared_mutex> lock(cache.cache_mutex_, std::try_to_lock);
+    return lock.owns_lock();
+  }
+
+  static size_t WorkerCount(CompilationCache& cache) {
+    return cache.compilation_pool_->GetNumWorkers();
+  }
+
+  static size_t PendingCount(CompilationCache& cache) {
+    std::shared_lock<std::shared_mutex> lock(cache.cache_mutex_);
+    return cache.pending_compilations_.size();
+  }
+
+  static void DrainWorkers(CompilationCache& cache) { cache.compilation_pool_->Shutdown(); }
+  static bool ProbeSubmission(CompilationCache& cache) {
+    return cache.compilation_pool_->Submit([] {});
+  }
+
   static auto SeedPending(CompilationCache& cache, const CompilationCacheKey& key) {
     auto promise = std::make_shared<std::promise<std::shared_ptr<CacheEntry>>>();
     std::unique_lock<std::shared_mutex> lock(cache.cache_mutex_);
@@ -130,9 +153,17 @@ class CompilationCacheTest : public ::testing::Test {
     SaveEnvVar("TORCH_NEURONX_NEFF_DISABLE_CACHE");
     SaveEnvVar("NEURON_COMPILE_SERVICE");
     SaveEnvVar("TORCH_NEURONX_NEFF_KEY_FROM_HLO");
+    SaveEnvVar("TORCH_NEURONX_HLO_CACHE");
+    SaveEnvVar("NEURON_PARALLEL_COMPILE_WORKERS");
 
     // Force local backend for unit tests (service backend calls real neuronx-cc)
     setenv("NEURON_COMPILE_SERVICE", "0", 1);
+
+    // The on-disk key hints are on in the default mode, read_hint. Pin them off here.
+    // PersistentKeyHintTest tests them.
+    setenv("TORCH_NEURONX_HLO_CACHE", "read_hlo", 1);
+
+    setenv("NEURON_PARALLEL_COMPILE_WORKERS", "16", 1);
 
     // Pin the HLO-content keying flag on for these tests. The graceful-skip
     // and cross-commit-reuse cases below assert the new contract; the legacy
@@ -175,7 +206,8 @@ class CompilationCacheTest : public ::testing::Test {
     // appear here, or SetUp()'s value leaks into a later suite in the same binary.
     for (const char* name : {"TORCH_NEURONX_NEFF_CACHE_DIR", "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
                              "TORCH_NEURONX_NEFF_DISABLE_CACHE", "NEURON_COMPILE_SERVICE",
-                             "TORCH_NEURONX_NEFF_KEY_FROM_HLO"}) {
+                             "TORCH_NEURONX_NEFF_KEY_FROM_HLO", "NEURON_PARALLEL_COMPILE_WORKERS",
+                             "TORCH_NEURONX_HLO_CACHE"}) {
       if (saved_env_vars_.find(name) == saved_env_vars_.end()) {
         unsetenv(name);
       }
@@ -187,6 +219,541 @@ class CompilationCacheTest : public ::testing::Test {
   std::unique_ptr<CompilationCache> cache_;
   std::map<std::string, std::string> saved_env_vars_;
 };
+
+// No backend delay: all ordering in these tests comes from explicit gates.
+class ImmediateMockKernelExecution : public MockNeuronKernelExecution {
+ public:
+  using MockNeuronKernelExecution::MockNeuronKernelExecution;
+  std::vector<uint8_t> CompileToNeff() const override {
+    GetCompileCounter()++;
+    return {'N', 'E', 'F', 'F'};
+  }
+};
+
+TEST_F(CompilationCacheTest, AsyncOwnerPublicationCannotBeOvertakenByAllPoolWaiters) {
+  MockNeuronKernelExecution::ResetCompileCounter();
+  const size_t workers = CompilationCacheTestPeer::WorkerCount(*cache_);
+  ASSERT_EQ(workers, 16u);
+  std::vector<std::unique_ptr<ImmediateMockKernelExecution>> kernels;
+  std::vector<std::promise<bool>> results(workers + 1);
+  std::vector<std::future<bool>> futures;
+  for (size_t i = 0; i <= workers; ++i) {
+    kernels.push_back(std::make_unique<ImmediateMockKernelExecution>("owner_publication"));
+    futures.push_back(results[i].get_future());
+  }
+  std::promise<void> registered_promise, release_promise, duplicates_started_promise,
+      duplicates_submitted_promise;
+  auto registered = registered_promise.get_future();
+  auto release = release_promise.get_future().share();
+  auto duplicates_started = duplicates_started_promise.get_future();
+  auto duplicates_submitted = duplicates_submitted_promise.get_future();
+  CompilationCacheTestPeer::SetOwnerEnqueueHook(*cache_, [&] {
+    registered_promise.set_value();
+    release.wait();
+  });
+  std::thread owner([&] {
+    cache_->GetOrCompileNeffAsync(
+        *kernels[0], 0, [&](bool success, const std::string&) { results[0].set_value(success); });
+  });
+  const bool registered_in_time =
+      registered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  // Before any duplicate requester starts, this distinguishes the old
+  // publication gap from the candidate's atomic registration/enqueue section.
+  const bool publication_exposed =
+      registered_in_time && CompilationCacheTestPeer::CanAcquireCacheLock(*cache_);
+  std::thread duplicates([&] {
+    duplicates_started_promise.set_value();
+    for (size_t i = 1; i <= workers; ++i) {
+      cache_->GetOrCompileNeffAsync(*kernels[i], 0, [&, i](bool success, const std::string&) {
+        results[i].set_value(success);
+      });
+    }
+    duplicates_submitted_promise.set_value();
+  });
+  duplicates_started.wait();
+  bool duplicates_overtook_owner = false;
+  if (publication_exposed) {
+    // Old implementation: all sixteen real cache future.get() tasks enter
+    // the production FIFO before the owner. No scheduling sleeps are used.
+    duplicates_overtook_owner =
+        duplicates_submitted.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  }
+  release_promise.set_value();
+  owner.join();
+  duplicates.join();
+  bool completed = true;
+  for (auto& future : futures) {
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      completed = false;
+      break;
+    }
+  }
+  // Always rescue the old implementation before any EXPECT failure can leave
+  // sixteen workers blocked during teardown. This rescue is not the fix.
+  if (!completed) cache_->ClearInMemoryCache();
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  CompilationCacheTestPeer::SetOwnerEnqueueHook(*cache_, {});
+  EXPECT_TRUE(registered_in_time);
+  EXPECT_FALSE(publication_exposed);
+  EXPECT_FALSE(duplicates_overtook_owner);
+  EXPECT_TRUE(completed) << "Owner queued behind all " << workers
+                         << " future waiters; exposed=" << publication_exposed
+                         << " duplicates_overtook=" << duplicates_overtook_owner;
+  if (completed) {
+    for (auto& future : futures) EXPECT_TRUE(future.get());
+    EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter(), 1);
+  }
+}
+
+TEST_F(CompilationCacheTest, AsyncOwnerEnqueueFailureRollsBackPendingAndAllowsRetry) {
+  ImmediateMockKernelExecution first("owner_enqueue_failure");
+  int callbacks = 0;
+  CompilationCacheTestPeer::SetOwnerEnqueueHook(
+      *cache_, [] { throw std::runtime_error("injected owner enqueue failure"); });
+  EXPECT_NO_THROW(
+      cache_->GetOrCompileNeffAsync(first, 0, [&](bool success, const std::string& error) {
+        ++callbacks;
+        EXPECT_FALSE(success);
+        EXPECT_THAT(error, ::testing::HasSubstr("injected owner enqueue failure"));
+        EXPECT_EQ(CompilationCacheTestPeer::PendingCount(*cache_), 0u);
+      }));
+  const size_t pending_after_failure = CompilationCacheTestPeer::PendingCount(*cache_);
+  // Rescue old control before retry; otherwise its ownerless future can also
+  // strand teardown. Candidate must require no such cancellation.
+  if (pending_after_failure != 0) cache_->ClearInMemoryCache();
+  CompilationCacheTestPeer::SetOwnerEnqueueHook(*cache_, {});
+  ImmediateMockKernelExecution retry("owner_enqueue_failure");
+  std::promise<bool> result;
+  auto future = result.get_future();
+  cache_->GetOrCompileNeffAsync(
+      retry, 0, [&](bool success, const std::string&) { result.set_value(success); });
+  const bool completed = future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!completed) cache_->ClearInMemoryCache();
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  EXPECT_EQ(callbacks, 1);
+  EXPECT_EQ(pending_after_failure, 0u);
+  EXPECT_TRUE(completed);
+  if (completed) EXPECT_TRUE(future.get());
+}
+
+class GatedMockKernelExecution : public ImmediateMockKernelExecution {
+ public:
+  explicit GatedMockKernelExecution(const std::string& key, int failure = 0,
+                                    bool without_persistent_key = false)
+      : ImmediateMockKernelExecution(key),
+        started_future_(started_.get_future()),
+        release_future_(release_.get_future().share()),
+        failure_(failure) {
+    if (without_persistent_key) GetCompilationCacheKey().SetHloBytesPtr(nullptr);
+  }
+
+  bool WaitUntilStarted() {
+    return started_future_.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  }
+  void Release() { release_.set_value(); }
+
+  std::vector<uint8_t> CompileToNeff() const override {
+    started_.set_value();
+    release_future_.wait();
+    if (failure_ == 1) throw std::runtime_error("gated compile failed");
+    if (failure_ == 2) throw 42;
+    return ImmediateMockKernelExecution::CompileToNeff();
+  }
+
+ private:
+  mutable std::promise<void> started_;
+  std::future<void> started_future_;
+  std::promise<void> release_;
+  std::shared_future<void> release_future_;
+  int failure_;
+};
+
+TEST_F(CompilationCacheTest, AsyncDuplicatesDoNotBlockIndependentKeys) {
+  GatedMockKernelExecution owner("slow_key");
+  std::atomic<int> completed{0};
+  std::vector<std::unique_ptr<ImmediateMockKernelExecution>> duplicates;
+  cache_->GetOrCompileNeffAsync(owner, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    ++completed;
+  });
+  const bool started = owner.WaitUntilStarted();
+  const size_t workers = CompilationCacheTestPeer::WorkerCount(*cache_);
+  for (size_t i = 0; i < workers; ++i) {
+    duplicates.push_back(std::make_unique<ImmediateMockKernelExecution>("slow_key"));
+    cache_->GetOrCompileNeffAsync(*duplicates.back(), 0, [&](bool success, const std::string&) {
+      EXPECT_TRUE(success);
+      ++completed;
+    });
+  }
+  ImmediateMockKernelExecution independent("independent_key");
+  std::promise<bool> result;
+  auto future = result.get_future();
+  cache_->GetOrCompileNeffAsync(
+      independent, 0, [&](bool success, const std::string&) { result.set_value(success); });
+  const bool independent_completed =
+      future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  owner.Release();
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(independent_completed);
+  EXPECT_TRUE(future.get());
+  EXPECT_EQ(completed.load(), workers + 1);
+}
+
+TEST_F(CompilationCacheTest, AsyncRejectedOwnerCompletesOnceWithoutPending) {
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  ImmediateMockKernelExecution owner("rejected_owner");
+  int callbacks = 0;
+  cache_->GetOrCompileNeffAsync(owner, 0, [&](bool success, const std::string& error) {
+    ++callbacks;
+    EXPECT_FALSE(success);
+    EXPECT_THAT(error, ::testing::HasSubstr("submission rejected"));
+    EXPECT_EQ(CompilationCacheTestPeer::PendingCount(*cache_), 0u);
+  });
+  const size_t pending = CompilationCacheTestPeer::PendingCount(*cache_);
+  // Let the original control finish instead of waiting on its ownerless promise.
+  if (pending != 0) cache_->ClearInMemoryCache();
+  EXPECT_EQ(callbacks, 1);
+  EXPECT_EQ(pending, 0u);
+  ImmediateMockKernelExecution synchronous("rejected_owner");
+  EXPECT_NO_THROW(cache_->GetOrCompileNeff(synchronous, 0));
+  EXPECT_TRUE(synchronous.HasCachedNeff());
+}
+
+TEST_F(CompilationCacheTest, AsyncDuplicatesCompleteWhilePoolDrains) {
+  GatedMockKernelExecution owner("draining_owner");
+  std::atomic<int> callbacks{0};
+  cache_->GetOrCompileNeffAsync(owner, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    ++callbacks;
+  });
+  const bool started = owner.WaitUntilStarted();
+  std::thread shutdown([&] { CompilationCacheTestPeer::DrainWorkers(*cache_); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool rejected = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!CompilationCacheTestPeer::ProbeSubmission(*cache_)) {
+      rejected = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  ImmediateMockKernelExecution duplicate("draining_owner");
+  cache_->GetOrCompileNeffAsync(duplicate, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    ++callbacks;
+  });
+  owner.Release();
+  shutdown.join();
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(rejected);
+  EXPECT_EQ(callbacks.load(), 2);
+  EXPECT_TRUE(duplicate.HasCachedNeff());
+}
+
+TEST_F(CompilationCacheTest, AsyncCallbacksReenterCacheAndIsolateExceptions) {
+  GatedMockKernelExecution owner("callback_owner");
+  std::atomic<int> callbacks{0};
+  cache_->GetOrCompileNeffAsync(owner, 0, [&](bool, const std::string&) {
+    ++callbacks;
+    throw std::runtime_error("owner callback failed");
+  });
+  const bool started = owner.WaitUntilStarted();
+  ImmediateMockKernelExecution throwing("callback_owner");
+  cache_->GetOrCompileNeffAsync(throwing, 0, [&](bool, const std::string&) {
+    ++callbacks;
+    throw std::runtime_error("duplicate callback failed");
+  });
+  ImmediateMockKernelExecution reentrant("callback_owner"), next("callback_next");
+  std::promise<bool> next_result;
+  auto next_future = next_result.get_future();
+  cache_->GetOrCompileNeffAsync(reentrant, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    EXPECT_NE(cache_->GetEntry(reentrant.GetCompileKey()), nullptr);
+    cache_->RegisterPersistentKeyHint("callback_hint", "callback_persistent_hint");
+    cache_->GetOrCompileNeffAsync(next, 0,
+                                  [&](bool ok, const std::string&) { next_result.set_value(ok); });
+    ++callbacks;
+  });
+  auto self_releasing = std::make_unique<ImmediateMockKernelExecution>("callback_owner");
+  cache_->GetOrCompileNeffAsync(*self_releasing, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    self_releasing.reset();
+    ++callbacks;
+  });
+  owner.Release();
+  const bool next_completed =
+      next_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(next_completed);
+  if (next_completed) EXPECT_TRUE(next_future.get());
+  EXPECT_EQ(callbacks.load(), 4);
+  EXPECT_EQ(self_releasing, nullptr);
+}
+
+TEST_F(CompilationCacheTest, AsyncPendingCallbacksReportAllCompilerFailures) {
+  for (int failure : {1, 2}) {
+    CompilationCache cache;
+    const std::string key = "gated_failure_" + std::to_string(failure);
+    GatedMockKernelExecution owner(key, failure);
+    std::atomic<int> callbacks{0};
+    std::promise<void> owner_done;
+    auto owner_future = owner_done.get_future();
+    cache.GetOrCompileNeffAsync(owner, 0, [&](bool success, const std::string& error) {
+      EXPECT_FALSE(success);
+      EXPECT_FALSE(error.empty());
+      ++callbacks;
+      owner_done.set_value();
+    });
+    const bool started = owner.WaitUntilStarted();
+    ImmediateMockKernelExecution first(key), second(key);
+    for (auto* kernel : {&first, &second}) {
+      cache.GetOrCompileNeffAsync(*kernel, 0, [&](bool success, const std::string& error) {
+        EXPECT_FALSE(success);
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(CompilationCacheTestPeer::PendingCount(cache), 0u);
+        ++callbacks;
+      });
+    }
+    owner.Release();
+    const bool completed =
+        owner_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!completed) cache.ClearInMemoryCache();
+    CompilationCacheTestPeer::DrainWorkers(cache);
+    EXPECT_TRUE(started);
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(callbacks.load(), 3);
+  }
+}
+
+// The metrics are process-wide, so the tests compare the values before and after each step.
+static int64_t CounterValue(const char* name) {
+  auto* counter = metrics::NeuronMetricsArena::Get()->GetCounter(name);
+  return counter != nullptr ? counter->Value() : 0;
+}
+
+static size_t MetricSamples(const char* name) {
+  auto* metric = metrics::NeuronMetricsArena::Get()->GetMetric(name);
+  return metric != nullptr ? metric->TotalSamples() : 0;
+}
+
+TEST_F(CompilationCacheTest, AsyncClearDoesNotCompleteReplacementOwner) {
+  const std::string key = "clear_and_replace";
+  const int64_t failures = CounterValue("CompilationCache.CompilationFailures");
+  GatedMockKernelExecution old_owner(key, 0, true);
+  std::promise<bool> old_done, cancelled;
+  auto old_future = old_done.get_future();
+  auto cancelled_future = cancelled.get_future();
+  cache_->GetOrCompileNeffAsync(
+      old_owner, 0, [&](bool success, const std::string&) { old_done.set_value(success); });
+  const bool old_started = old_owner.WaitUntilStarted();
+  ImmediateMockKernelExecution old_duplicate(key);
+  cache_->GetOrCompileNeffAsync(old_duplicate, 0, [&](bool success, const std::string& error) {
+    EXPECT_THAT(error, ::testing::HasSubstr("Cache cleared"));
+    EXPECT_EQ(CompilationCacheTestPeer::PendingCount(*cache_), 0u);
+    cancelled.set_value(success);
+  });
+  cache_->ClearInMemoryCache();
+  const bool cancelled_in_time =
+      cancelled_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  EXPECT_EQ(old_future.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  GatedMockKernelExecution replacement(key, 0, true);
+  std::promise<bool> replacement_done;
+  auto replacement_future = replacement_done.get_future();
+  cache_->GetOrCompileNeffAsync(replacement, 0, [&](bool success, const std::string&) {
+    replacement_done.set_value(success);
+  });
+  const bool replacement_started = replacement.WaitUntilStarted();
+  old_owner.Release();
+  const bool old_completed =
+      old_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const size_t pending_after_old = CompilationCacheTestPeer::PendingCount(*cache_);
+  replacement.Release();
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  EXPECT_TRUE(old_started);
+  EXPECT_TRUE(replacement_started);
+  EXPECT_TRUE(cancelled_in_time);
+  if (cancelled_in_time) EXPECT_FALSE(cancelled_future.get());
+  EXPECT_TRUE(old_completed);
+  if (old_completed) EXPECT_FALSE(old_future.get());
+  EXPECT_EQ(pending_after_old, 1u);
+  EXPECT_TRUE(replacement_future.get());
+  EXPECT_EQ(CompilationCacheTestPeer::PendingCount(*cache_), 0u);
+  // The clear cancels the old owner after its compiler call completes. That is not a failure.
+  EXPECT_EQ(CounterValue("CompilationCache.CompilationFailures"), failures);
+}
+
+TEST_F(CompilationCacheTest, AsyncCompletionBeforeContinuationUsesCachedEntry) {
+  class PendingCompilationTestCache : public CompilationCache {
+   public:
+    using CompilationCache::ContinuePendingCompilationAsync;
+  };
+  PendingCompilationTestCache cache;
+  ImmediateMockKernelExecution owner("completed_before_continuation");
+  cache.GetOrCompileNeff(owner, 0);
+  ImmediateMockKernelExecution duplicate("completed_before_continuation");
+  int callbacks = 0;
+  cache.ContinuePendingCompilationAsync(duplicate, [&](bool success, const std::string&) {
+    ++callbacks;
+    EXPECT_TRUE(success);
+    cache.RegisterPersistentKeyHint("reentrant_hint", "persistent_hint");
+  });
+  EXPECT_EQ(callbacks, 1);
+  EXPECT_TRUE(duplicate.HasCachedNeff());
+}
+
+// The compile stats use these outcome strings to find the ops that wait for a NEFF.
+static std::string Outcome(const CompilableKernelExecution& kernel) {
+  return CompileOutcomeName(kernel.GetTimeline().outcome.load());
+}
+
+TEST_F(CompilationCacheTest, TimelineRecordsCompiledThenMemoryHit) {
+  ImmediateMockKernelExecution owner("timeline_compiled");
+  EXPECT_EQ(Outcome(owner), "unset");
+  const size_t lock_waits = MetricSamples("CompilationCache.LockWaitTime");
+  const size_t compiler_times = MetricSamples("CompilationCache.CompilerTime");
+  const size_t queue_times = MetricSamples("CompilationCache.ServiceQueueTime");
+  cache_->GetOrCompileNeff(owner, 0);
+  EXPECT_EQ(MetricSamples("CompilationCache.LockWaitTime"), lock_waits + 1);
+  EXPECT_EQ(MetricSamples("CompilationCache.CompilerTime"), compiler_times + 1);
+  // Only the compilation service reports a queue time.
+  EXPECT_EQ(MetricSamples("CompilationCache.ServiceQueueTime"), queue_times);
+  const auto& t = owner.GetTimeline();
+  EXPECT_EQ(Outcome(owner), "compiled");
+  EXPECT_GT(t.lock_start_ns.load(), 0);
+  EXPECT_GE(t.lock_acquired_ns.load(), t.lock_start_ns.load());
+  EXPECT_GE(t.backend_start_ns.load(), t.lock_acquired_ns.load());
+  EXPECT_GE(t.backend_end_ns.load(), t.backend_start_ns.load());
+  // The local backend reports its backend span as the compiler time.
+  EXPECT_EQ(t.compiler_ns.load(), t.backend_end_ns.load() - t.backend_start_ns.load());
+  EXPECT_EQ(t.service_queue_ns.load(), 0);
+  EXPECT_NE(t.worker_tid.load(), 0);
+  // A synchronous compilation runs on the caller thread, not in a pool task.
+  EXPECT_EQ(t.pool_start_ns.load(), 0);
+  EXPECT_EQ(t.waits_on_op_id.load(), 0u);
+
+  ImmediateMockKernelExecution hit("timeline_compiled");
+  cache_->GetOrCompileNeff(hit, 0);
+  EXPECT_EQ(Outcome(hit), "memory_hit");
+  EXPECT_EQ(MetricSamples("CompilationCache.LockWaitTime"), lock_waits + 1);
+  EXPECT_EQ(MetricSamples("CompilationCache.CompilerTime"), compiler_times + 1);
+  EXPECT_EQ(hit.GetTimeline().lock_start_ns.load(), 0);
+  EXPECT_EQ(hit.GetTimeline().backend_start_ns.load(), 0);
+}
+
+TEST_F(CompilationCacheTest, TimelineRecordsPersistentHitInANewCache) {
+  ImmediateMockKernelExecution owner("timeline_persistent");
+  cache_->GetOrCompileNeff(owner, 0);
+  ASSERT_EQ(Outcome(owner), "compiled");
+  // A new cache has no memory entry, so it reads the NEFF from the persistent cache.
+  CompilationCache fresh;
+  ImmediateMockKernelExecution hit("timeline_persistent");
+  fresh.GetOrCompileNeff(hit, 0);
+  EXPECT_EQ(Outcome(hit), "persistent_hit");
+  EXPECT_EQ(hit.GetTimeline().lock_start_ns.load(), 0);
+  EXPECT_EQ(hit.GetTimeline().backend_start_ns.load(), 0);
+}
+
+TEST_F(CompilationCacheTest, TimelineRecordsPersistentHitAfterTheFileLock) {
+  // The other cache holds the file lock of the key during its compilation, as another rank does.
+  CompilationCache other;
+  GatedMockKernelExecution owner("timeline_lock_wait");
+  const size_t lock_waits = MetricSamples("CompilationCache.LockWaitTime");
+  const size_t compiler_times = MetricSamples("CompilationCache.CompilerTime");
+  std::thread compile([&] { other.GetOrCompileNeff(owner, 0); });
+  const bool started = owner.WaitUntilStarted();
+  ImmediateMockKernelExecution waiter("timeline_lock_wait");
+  std::thread lookup([&] { cache_->GetOrCompileNeff(waiter, 0); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (waiter.GetTimeline().lock_start_ns.load() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  const bool waited_for_lock = waiter.GetTimeline().lock_start_ns.load() > 0;
+  owner.Release();
+  compile.join();
+  lookup.join();
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(waited_for_lock);
+  EXPECT_EQ(Outcome(owner), "compiled");
+  EXPECT_EQ(Outcome(waiter), "persistent_hit");
+  EXPECT_GE(waiter.GetTimeline().lock_acquired_ns.load(),
+            owner.GetTimeline().backend_end_ns.load());
+  EXPECT_EQ(waiter.GetTimeline().backend_start_ns.load(), 0);
+  // The owner and the waiter each wait for the file lock. Only the owner runs the compiler.
+  EXPECT_EQ(MetricSamples("CompilationCache.LockWaitTime"), lock_waits + 2);
+  EXPECT_EQ(MetricSamples("CompilationCache.CompilerTime"), compiler_times + 1);
+}
+
+TEST_F(CompilationCacheTest, TimelineRecordsWaitedPendingWithTheOwnerOpId) {
+  GatedMockKernelExecution owner("timeline_pending");
+  owner.GetTimeline().op_id.store(21);
+  std::promise<int64_t> owner_pool_end;
+  auto owner_pool_end_future = owner_pool_end.get_future();
+  cache_->GetOrCompileNeffAsync(owner, 0, [&](bool success, const std::string&) {
+    EXPECT_TRUE(success);
+    // The pool task marks its end before the callback, because the callback can complete the op.
+    owner_pool_end.set_value(owner.GetTimeline().pool_end_ns.load());
+  });
+  const bool started = owner.WaitUntilStarted();
+  ImmediateMockKernelExecution waiter("timeline_pending");
+  waiter.GetTimeline().op_id.store(22);
+  std::promise<bool> waiter_done;
+  auto waiter_future = waiter_done.get_future();
+  const int64_t waited_pending = CounterValue("CompilationCache.WaitedPending");
+  cache_->GetOrCompileNeffAsync(
+      waiter, 0, [&](bool success, const std::string&) { waiter_done.set_value(success); });
+  EXPECT_EQ(CounterValue("CompilationCache.WaitedPending"), waited_pending + 1);
+  EXPECT_EQ(Outcome(waiter), "waited_pending");
+  EXPECT_EQ(waiter.GetTimeline().waits_on_op_id.load(), 21u);
+  owner.Release();
+  const bool owner_completed =
+      owner_pool_end_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const bool waiter_completed =
+      waiter_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!owner_completed || !waiter_completed) cache_->ClearInMemoryCache();
+  CompilationCacheTestPeer::DrainWorkers(*cache_);
+  EXPECT_TRUE(started);
+  ASSERT_TRUE(owner_completed);
+  ASSERT_TRUE(waiter_completed);
+  EXPECT_TRUE(waiter_future.get());
+  const auto& t = owner.GetTimeline();
+  EXPECT_EQ(Outcome(owner), "compiled");
+  EXPECT_GT(t.pool_start_ns.load(), 0);
+  EXPECT_LE(t.pool_start_ns.load(), t.backend_start_ns.load());
+  EXPECT_GE(owner_pool_end_future.get(), t.backend_end_ns.load());
+  // A waiter adds a callback to the pending entry and holds no pool task, so it has no pool span.
+  EXPECT_EQ(Outcome(waiter), "waited_pending");
+  EXPECT_EQ(waiter.GetTimeline().pool_start_ns.load(), 0);
+  EXPECT_EQ(waiter.GetTimeline().pool_end_ns.load(), 0);
+  EXPECT_EQ(waiter.GetTimeline().backend_start_ns.load(), 0);
+}
+
+TEST_F(CompilationCacheTest, TimelineRecordsFailedCompileAndClosesTheBackendSpan) {
+  // Failure 1 throws a std::exception and failure 2 throws an int. CompilationCache::Compile
+  // catches each one.
+  for (int failure : {1, 2}) {
+    const std::string key = "timeline_failed_" + std::to_string(failure);
+    GatedMockKernelExecution failing(key, failure);
+    failing.Release();
+    const int64_t failures = CounterValue("CompilationCache.CompilationFailures");
+    EXPECT_ANY_THROW(cache_->GetOrCompileNeff(failing, 0));
+    EXPECT_EQ(CounterValue("CompilationCache.CompilationFailures"), failures + 1)
+        << "failure " << failure;
+    const auto& t = failing.GetTimeline();
+    EXPECT_EQ(Outcome(failing), "failed") << "failure " << failure;
+    EXPECT_GT(t.backend_start_ns.load(), 0) << "failure " << failure;
+    EXPECT_GE(t.backend_end_ns.load(), t.backend_start_ns.load()) << "failure " << failure;
+    // The cache keeps the error, so a later lookup of the key throws it without a compilation.
+    ImmediateMockKernelExecution again(key);
+    EXPECT_ANY_THROW(cache_->GetOrCompileNeff(again, 0));
+    EXPECT_EQ(Outcome(again), "failed") << "failure " << failure;
+    EXPECT_EQ(CounterValue("CompilationCache.CompilationFailures"), failures + 1)
+        << "failure " << failure;
+    EXPECT_EQ(again.GetTimeline().backend_start_ns.load(), 0) << "failure " << failure;
+  }
+}
 
 // Test basic cache functionality
 TEST_F(CompilationCacheTest, BasicCacheHitMiss) {
@@ -1901,9 +2468,13 @@ TEST_F(CompilationCacheTest, VersionChangeInvalidatesPersistentCacheOnly) {
   MockNeuronKernelExecution::ResetCompileCounter();
 
   // Simulate old toolchain compilation
-  MockNeuronKernelExecution old_kernel("version_invalidation_test_old");
-  cache_->GetOrCompileNeff(old_kernel, stream_id);
-  EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
+  {
+    // The kernel ends before the cache is replaced: its CacheEntryGuard holds a raw pointer to that
+    // cache.
+    MockNeuronKernelExecution old_kernel("version_invalidation_test_old");
+    cache_->GetOrCompileNeff(old_kernel, stream_id);
+    EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
+  }
 
   // Simulate process restart (destroy and recreate cache)
   cache_.reset();
@@ -2170,6 +2741,64 @@ TEST_F(CompilationCacheTest, FileLockRecoveryAfterCompilationFailure) {
   thread_success.join();
 
   EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
+}
+
+TEST_F(CompilationCacheTest, LockTimeoutKeepsTheKeyCompilable) {
+  // A lock timeout means the holder can still publish the NEFF. The cache must not
+  // record it as a compilation failure, or the key fails for the process lifetime.
+  const std::string cache_key = "lock_timeout_no_memoize";
+
+  class LockTimeoutCompile : public MockNeuronKernelExecution {
+   public:
+    explicit LockTimeoutCompile(const std::string& key) : MockNeuronKernelExecution(key) {}
+
+    std::vector<uint8_t> CompileToNeff() const override {
+      throw LockTimeoutError("FileLockGuard: no lock for /tmp/x in 12000s.");
+    }
+  };
+
+  MockNeuronKernelExecution::ResetCompileCounter();
+
+  LockTimeoutCompile timed_out(cache_key);
+  EXPECT_THROW(cache_->GetOrCompileNeff(timed_out, 1), torch_neuronx::CompilationRuntimeException);
+  EXPECT_EQ(cache_->GetAllCacheKeys().size(), 0) << "A lock timeout must leave no cache entry";
+
+  // A later request for the same key compiles instead of a fast-fail.
+  MockNeuronKernelExecution retry(cache_key);
+  cache_->GetOrCompileNeff(retry, 2);
+  EXPECT_TRUE(retry.HasCachedNeff());
+  EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
+}
+
+TEST_F(CompilationCacheTest, DisabledPersistentCacheTakesNoFileLock) {
+  // Without a persistent cache, a waiter can never read the holder's result. The lock
+  // then only serializes the ranks, so take no lock.
+  const std::filesystem::path lock_dir = local_cache_dir_->fs_path() / "locks";
+  ASSERT_FALSE(std::filesystem::exists(lock_dir));
+
+  MockNeuronKernelExecution::ResetCompileCounter();
+
+  // Each kernel stays in its own scope. CreateNeffBytesPtr gives the kernel a
+  // CacheEntryGuard that holds a raw cache pointer, so a kernel must not outlive the
+  // cache that compiled it.
+  setenv("TORCH_NEURONX_NEFF_DISABLE_CACHE", "1", 1);
+  cache_ = std::make_unique<CompilationCache>();
+  {
+    MockNeuronKernelExecution disabled_kernel("disabled_cache_no_lock");
+    cache_->GetOrCompileNeff(disabled_kernel, 1);
+    EXPECT_TRUE(disabled_kernel.HasCachedNeff());
+  }
+  EXPECT_FALSE(std::filesystem::exists(lock_dir));
+
+  // The lock comes back when the persistent cache can share the NEFF.
+  unsetenv("TORCH_NEURONX_NEFF_DISABLE_CACHE");
+  cache_ = std::make_unique<CompilationCache>();
+  {
+    MockNeuronKernelExecution enabled_kernel("enabled_cache_takes_lock");
+    cache_->GetOrCompileNeff(enabled_kernel, 2);
+    EXPECT_TRUE(enabled_kernel.HasCachedNeff());
+  }
+  EXPECT_TRUE(std::filesystem::exists(lock_dir));
 }
 
 TEST_F(CompilationCacheTest, FileLockStressTestManyThreadsSameKey) {
@@ -2636,8 +3265,9 @@ class NoHloKernelExecution : public CompilableKernelExecution {
 
   static void ResetCompileCounter() { GetCompileCounter().store(0); }
 
-  explicit NoHloKernelExecution(const std::string& cache_key)
-      : CompilableKernelExecution(cache_key, "", "", false) {
+  explicit NoHloKernelExecution(const std::string& cache_key,
+                                const std::string& additional_args = "")
+      : CompilableKernelExecution(cache_key, additional_args, "", false) {
     // Intentionally do NOT call SetHloBytesPtr — persistent key is unavailable.
   }
 
@@ -2734,6 +3364,72 @@ TEST_F(CompilationCacheTest, KeyHint_NoHloKernelResolvesPersistentKeyFromCompile
   EXPECT_TRUE(no_hlo.HasCachedNeff());
   EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 0);
   EXPECT_EQ(no_hlo.GetCachedNeff(), compiled_neff);
+}
+
+TEST_F(CompilationCacheTest, KeyHint_InMemoryClearKeepsTheHint) {
+  // ClearInMemoryCache() drops the NEFF but keeps the hint, because the NEFF stays on disk.
+  // An IR-less execution with the same base key must still resolve the key and read the NEFF.
+  MockNeuronKernelExecution::ResetCompileCounter();
+  NoHloKernelExecution::ResetCompileCounter();
+  const std::string base_key = "base_key_kept_across_memory_clear";
+
+  std::vector<uint8_t> compiled_neff;
+  {
+    MockNeuronKernelExecution with_hlo(base_key);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+    EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
+    compiled_neff = with_hlo.GetCachedNeff();
+  }
+
+  cache_->ClearInMemoryCache();
+
+  NoHloKernelExecution no_hlo(base_key);
+  cache_->GetOrCompileNeff(no_hlo, /*stream_id=*/1);
+
+  EXPECT_TRUE(no_hlo.HasCachedNeff());
+  EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 0);
+  EXPECT_EQ(no_hlo.GetCachedNeff(), compiled_neff);
+}
+
+TEST_F(CompilationCacheTest, StageNeff_SurvivesAPersistentCacheClear) {
+  // put_neff_cache() stages a NEFF in memory as well as on disk. Another process can clear
+  // the on-disk cache, so the in-memory entry is what keeps the execution safe.
+  NoHloKernelExecution::ResetCompileCounter();
+  const std::string base_key = "staged_base_key";
+  const std::string staged_neff_content = "STAGED_NEFF_BYTES";
+  const std::vector<uint8_t> staged_neff(staged_neff_content.begin(), staged_neff_content.end());
+
+  cache_->StageNeff(base_key, "staged_persistent_key", staged_neff);
+
+  // Simulates the concurrent wipe: every NEFF file goes away.
+  cache_->ClearPersistentCache();
+
+  NoHloKernelExecution no_hlo(base_key);
+  cache_->GetOrCompileNeff(no_hlo, /*stream_id=*/1);
+
+  EXPECT_TRUE(no_hlo.HasCachedNeff());
+  EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 0);
+  EXPECT_EQ(no_hlo.GetCachedNeff(), staged_neff);
+}
+
+TEST_F(CompilationCacheTest, StageNeff_KeepsALiveEntry) {
+  // A second stage of the same base key must keep the first entry. An execution holds a raw
+  // pointer into the entry's neff_bytes, and the map holds the last reference to them.
+  NoHloKernelExecution::ResetCompileCounter();
+  const std::string base_key = "restaged_base_key";
+  const std::string first_content = "FIRST_STAGED_NEFF";
+  const std::string second_content = "SECOND_STAGED_NEFF";
+  const std::vector<uint8_t> first_neff(first_content.begin(), first_content.end());
+  const std::vector<uint8_t> second_neff(second_content.begin(), second_content.end());
+
+  cache_->StageNeff(base_key, "restaged_persistent_key", first_neff);
+  cache_->StageNeff(base_key, "restaged_persistent_key", second_neff);
+
+  NoHloKernelExecution no_hlo(base_key);
+  cache_->GetOrCompileNeff(no_hlo, /*stream_id=*/1);
+
+  EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 0);
+  EXPECT_EQ(no_hlo.GetCachedNeff(), first_neff);
 }
 
 TEST_F(CompilationCacheTest, CrossCommitReuse_SameHloDifferentBaseKeyHitsPersistentCache) {
@@ -2886,6 +3582,203 @@ TEST_F(CompilationCacheTest, GetWrappedNeffHloWaitsForAsyncRegistration) {
   auto sidecar = cache_->GetWrappedNeffHlo(wlo.GetCompileKey(), std::chrono::seconds(10));
   producer.join();
   EXPECT_EQ(sidecar, std::vector<uint8_t>(32, 0xAB));
+}
+
+// On-disk key hints (on by default). A fresh CompilationCache
+// on the same directories stands in for a new process.
+
+// Holds its IR outside the kernel until MaterializeIr(), as a kernel that is built from a
+// persisted dispatch entry does.
+class DeferredIrKernelExecution : public CompilableKernelExecution {
+ public:
+  DeferredIrKernelExecution(const std::string& cache_key, std::vector<uint8_t> ir)
+      : CompilableKernelExecution(CompilationCacheKey(cache_key, "", ""), "", "", false),
+        deferred_ir_(std::move(ir)) {
+    GetCompilationCacheKey().SetHloBytesPtr(&hlo_bytes_);
+  }
+
+  bool MaterializeIr() const override {
+    if (hlo_bytes_.empty()) {
+      ++materialize_count;
+      hlo_bytes_ = deferred_ir_;
+      GetCompilationCacheKey().InvalidateCachedStrings();
+    }
+    return true;
+  }
+
+  std::vector<uint8_t> CompileToNeff() const override {
+    ++compile_count;
+    std::string neff_content = "NEFF_DEFERRED_" + GetCompileKey();
+    return std::vector<uint8_t>(neff_content.begin(), neff_content.end());
+  }
+
+  const std::vector<uint8_t>& GetHloBytes() const override { return hlo_bytes_; }
+
+  mutable int materialize_count = 0;
+  mutable int compile_count = 0;
+
+ private:
+  std::vector<uint8_t> deferred_ir_;
+  mutable std::vector<uint8_t> hlo_bytes_;
+};
+
+size_t CountFilesWithExtension(const std::filesystem::path& dir, const std::string& extension) {
+  size_t count = 0;
+  for (const auto& file : std::filesystem::recursive_directory_iterator(dir)) {
+    if (file.is_regular_file() && file.path().extension() == extension) ++count;
+  }
+  return count;
+}
+
+TEST_F(CompilationCacheTest, KeyHint_NotWrittenWhenDisabled) {
+  MockNeuronKernelExecution kernel("hint_off_key");
+  cache_->GetOrCompileNeff(kernel, /*stream_id=*/1);
+  EXPECT_EQ(CountFilesWithExtension(temp_dir_->path(), ".hint"), 0u);
+}
+
+class PersistentKeyHintTest : public CompilationCacheTest {
+ protected:
+  void SetUp() override {
+    CompilationCacheTest::SetUp();
+    // Unset is the default, so every test below also checks that the default is on.
+    unsetenv("TORCH_NEURONX_HLO_CACHE");
+    cache_ = std::make_unique<CompilationCache>();
+  }
+};
+
+TEST_F(PersistentKeyHintTest, NoHloKernelResolvesNeffInANewProcess) {
+  NoHloKernelExecution::ResetCompileCounter();
+  const std::string base_key = "hint_across_processes";
+
+  std::vector<uint8_t> compiled_neff;
+  {
+    MockNeuronKernelExecution with_hlo(base_key);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+    compiled_neff = with_hlo.GetCachedNeff();
+  }
+  EXPECT_EQ(CountFilesWithExtension(temp_dir_->path(), ".hint"), 1u);
+
+  auto fresh_cache = std::make_unique<CompilationCache>();
+  NoHloKernelExecution no_hlo(base_key);
+  fresh_cache->GetOrCompileNeff(no_hlo, /*stream_id=*/1);
+
+  EXPECT_TRUE(no_hlo.HasCachedNeff());
+  EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 0);
+  EXPECT_EQ(no_hlo.GetCachedNeff(), compiled_neff);
+}
+
+TEST_F(PersistentKeyHintTest, HintKeyedByCompilerConfig) {
+  // The same compile key under other compiler args needs another NEFF.
+  NoHloKernelExecution::ResetCompileCounter();
+  const std::string base_key = "hint_per_compiler_config";
+  {
+    MockNeuronKernelExecution with_hlo(base_key);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+  }
+
+  auto fresh_cache = std::make_unique<CompilationCache>();
+  NoHloKernelExecution other_args(base_key, "--other-flag");
+  fresh_cache->GetOrCompileNeff(other_args, /*stream_id=*/1);
+  EXPECT_EQ(NoHloKernelExecution::GetCompileCounter().load(), 1);
+}
+
+TEST_F(PersistentKeyHintTest, ClearPersistentCacheRemovesHints) {
+  MockNeuronKernelExecution kernel("hint_cleared_key");
+  cache_->GetOrCompileNeff(kernel, /*stream_id=*/1);
+  ASSERT_EQ(CountFilesWithExtension(temp_dir_->path(), ".hint"), 1u);
+
+  cache_->ClearPersistentCache();
+  EXPECT_EQ(CountFilesWithExtension(temp_dir_->path(), ".hint"), 0u);
+}
+
+TEST_F(PersistentKeyHintTest, DeferredIrNotReadOnNeffHit) {
+  const std::string base_key = "deferred_ir_hit";
+  const std::vector<uint8_t> ir = {0x10, 0x20, 0x30};
+  std::vector<uint8_t> compiled_neff;
+  {
+    MockNeuronKernelExecution with_hlo(base_key, ir);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+    compiled_neff = with_hlo.GetCachedNeff();
+  }
+
+  auto fresh_cache = std::make_unique<CompilationCache>();
+  DeferredIrKernelExecution deferred(base_key, ir);
+  fresh_cache->GetOrCompileNeff(deferred, /*stream_id=*/1);
+
+  EXPECT_TRUE(deferred.HasCachedNeff());
+  EXPECT_EQ(deferred.materialize_count, 0);
+  EXPECT_EQ(deferred.compile_count, 0);
+  EXPECT_EQ(deferred.GetCachedNeff(), compiled_neff);
+}
+
+TEST_F(PersistentKeyHintTest, DeferredIrWithNoHintFindsNeffByContent) {
+  // Another compile key compiled the same IR, so the content key finds its NEFF.
+  const std::vector<uint8_t> ir = {0x11, 0x22, 0x33};
+  std::vector<uint8_t> compiled_neff;
+  {
+    MockNeuronKernelExecution with_hlo("compiled_under_this_key", ir);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+    compiled_neff = with_hlo.GetCachedNeff();
+  }
+
+  auto fresh_cache = std::make_unique<CompilationCache>();
+  DeferredIrKernelExecution deferred("key_with_no_hint", ir);
+  fresh_cache->GetOrCompileNeff(deferred, /*stream_id=*/1);
+
+  EXPECT_TRUE(deferred.HasCachedNeff());
+  EXPECT_EQ(deferred.materialize_count, 1);
+  EXPECT_EQ(deferred.compile_count, 0);
+  EXPECT_EQ(deferred.GetCachedNeff(), compiled_neff);
+}
+
+TEST_F(PersistentKeyHintTest, DeferredIrCompilesWhenHintedNeffGone) {
+  const std::string base_key = "deferred_ir_stale_hint";
+  const std::vector<uint8_t> ir = {0x44, 0x55, 0x66};
+  {
+    MockNeuronKernelExecution with_hlo(base_key, ir);
+    cache_->GetOrCompileNeff(with_hlo, /*stream_id=*/1);
+  }
+  // Remove the NEFF files only. The hint stays and names a NEFF that is not on disk.
+  PersistentCacheBackend(temp_dir_->path(), ".neff").Clear();
+  ASSERT_EQ(CountFilesWithExtension(temp_dir_->path(), ".hint"), 1u);
+
+  auto fresh_cache = std::make_unique<CompilationCache>();
+  DeferredIrKernelExecution deferred(base_key, ir);
+  fresh_cache->GetOrCompileNeff(deferred, /*stream_id=*/1);
+
+  EXPECT_TRUE(deferred.HasCachedNeff());
+  EXPECT_EQ(deferred.materialize_count, 1);
+  EXPECT_EQ(deferred.compile_count, 1);
+}
+
+// Its HLO cache entry is gone after the dispatch record loaded.
+class MissingDeferredIrKernelExecution : public CompilableKernelExecution {
+ public:
+  explicit MissingDeferredIrKernelExecution(const std::string& cache_key)
+      : CompilableKernelExecution(CompilationCacheKey(cache_key, "", ""), "", "", false) {}
+
+  bool MaterializeIr() const override { throw DeferredHloError("test: the HLO is gone"); }
+
+  std::vector<uint8_t> CompileToNeff() const override {
+    ADD_FAILURE() << "A kernel with no IR must not reach CompileToNeff()";
+    return {};
+  }
+};
+
+TEST_F(PersistentKeyHintTest, MissingDeferredIrDoesNotFailTheKeyForTheProcess) {
+  // No NEFF and no hint exist, so the compile needs the IR, and the IR read fails.
+  const std::string base_key = "deferred_ir_gone";
+  MissingDeferredIrKernelExecution missing(base_key);
+  EXPECT_THROW(cache_->GetOrCompileNeff(missing, /*stream_id=*/1),
+               torch_neuronx::CompilationRuntimeException);
+  EXPECT_EQ(cache_->GetEntry(base_key), nullptr);
+
+  // The next dispatch lowers the op again, so its kernel has the IR under the same key.
+  MockNeuronKernelExecution::ResetCompileCounter();
+  MockNeuronKernelExecution relowered(base_key, std::vector<uint8_t>{0x77, 0x88});
+  cache_->GetOrCompileNeff(relowered, /*stream_id=*/1);
+  EXPECT_TRUE(relowered.HasCachedNeff());
+  EXPECT_EQ(MockNeuronKernelExecution::GetCompileCounter().load(), 1);
 }
 
 int main(int argc, char** argv) {

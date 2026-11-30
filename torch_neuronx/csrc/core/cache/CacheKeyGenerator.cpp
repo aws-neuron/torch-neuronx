@@ -1,5 +1,6 @@
 #include "torch_neuronx/csrc/core/cache/CacheKeyGenerator.h"
 
+#include <c10/core/DefaultDtype.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/strides.h>
 #include <torch/csrc/Device.h>
@@ -224,6 +225,20 @@ void CacheKeyGenerator::AppendIValue(std::ostringstream& key, const c10::IValue&
   }
 }
 
+namespace {
+
+// The default dtype sets the result dtype of some ops (true division and sqrt of integers, for
+// example), so entries made under different default dtypes must not share a key. The usual
+// default, float32, adds nothing.
+void AppendDefaultDtype(std::ostringstream& key) {
+  const auto default_dtype = c10::get_default_dtype_as_scalartype();
+  if (default_dtype != c10::ScalarType::Float) {
+    key << "dd" << c10::toString(default_dtype) << "--";
+  }
+}
+
+}  // namespace
+
 std::string CacheKeyGenerator::Generate(const std::string& op_name,
                                         const c10::FunctionSchema& schema,
                                         const std::vector<c10::IValue>& args,
@@ -242,6 +257,7 @@ std::string CacheKeyGenerator::Generate(const std::string& op_name,
   } else if (int64_mode == torch_neuronx::dispatch::Int64Mode::kCpuFallback) {
     key << "cf64--";
   }
+  AppendDefaultDtype(key);
 
   const auto& schema_args = schema.arguments();
   const auto& filtered = FilteredKwargs();
@@ -377,6 +393,7 @@ std::string CacheKeyGenerator::GenerateFromPython(
   } else if (int64_mode == torch_neuronx::dispatch::Int64Mode::kCpuFallback) {
     key << "cf64--";
   }
+  AppendDefaultDtype(key);
 
   const auto& filtered = FilteredKwargs();
 

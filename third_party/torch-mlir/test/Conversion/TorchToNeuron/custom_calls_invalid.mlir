@@ -261,4 +261,98 @@ module {
     return %0 : !torch.vtensor<[64,256],bf16>
   }
 
+  // Invalid: mxfp8_scaled_mm with out_dtype=float16. neuronx-cc supports only a BF16 or F32 output.
+  func.func @test_mxfp8_scaled_mm_out_dtype_f16(
+      %arg0: !torch.vtensor<[64,128],f8E4M3FN>,
+      %arg1: !torch.vtensor<[128,256],f8E4M3FN>,
+      %arg2: !torch.vtensor<[64,4],f8E8M0FNU>,
+      %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],f16> {
+    %int5 = torch.constant.int 5
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int5)
+        : (!torch.vtensor<[64,128],f8E4M3FN>, !torch.vtensor<[128,256],f8E4M3FN>,
+           !torch.vtensor<[64,4],f8E8M0FNU>, !torch.vtensor<[256,4],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[64,256],f16>
+    return %0 : !torch.vtensor<[64,256],f16>
+  }
+
+  // Invalid: mxfp8_scaled_mm with out_dtype=None.
+  func.func @test_mxfp8_scaled_mm_out_dtype_none(
+      %arg0: !torch.vtensor<[64,128],f8E4M3FN>,
+      %arg1: !torch.vtensor<[128,256],f8E4M3FN>,
+      %arg2: !torch.vtensor<[64,4],f8E8M0FNU>,
+      %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],bf16> {
+    %none = torch.constant.none
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %none)
+        : (!torch.vtensor<[64,128],f8E4M3FN>, !torch.vtensor<[128,256],f8E4M3FN>,
+           !torch.vtensor<[64,4],f8E8M0FNU>, !torch.vtensor<[256,4],f8E8M0FNU>, !torch.none)
+        -> !torch.vtensor<[64,256],bf16>
+    return %0 : !torch.vtensor<[64,256],bf16>
+  }
+
+  // Invalid: mxfp8_scaled_mm with different FP8 types for self and mat2.
+  func.func @test_mxfp8_scaled_mm_mixed_fp8(
+      %arg0: !torch.vtensor<[64,128],f8E4M3FN>,
+      %arg1: !torch.vtensor<[128,256],f8E5M2>,
+      %arg2: !torch.vtensor<[64,4],f8E8M0FNU>,
+      %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],bf16> {
+    %int15 = torch.constant.int 15
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int15)
+        : (!torch.vtensor<[64,128],f8E4M3FN>, !torch.vtensor<[128,256],f8E5M2>,
+           !torch.vtensor<[64,4],f8E8M0FNU>, !torch.vtensor<[256,4],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[64,256],bf16>
+    return %0 : !torch.vtensor<[64,256],bf16>
+  }
+
+  // Padding must not hide unequal contracting dimensions.
+  func.func @test_mxfp8_scaled_mm_mismatched_small_k(
+      %arg0: !torch.vtensor<[16,64],f8E4M3FN>,
+      %arg1: !torch.vtensor<[32,24],f8E4M3FN>,
+      %arg2: !torch.vtensor<[16,2],f8E8M0FNU>,
+      %arg3: !torch.vtensor<[24,1],f8E8M0FNU>) -> !torch.vtensor<[16,24],bf16> {
+    %int15 = torch.constant.int 15
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int15)
+        : (!torch.vtensor<[16,64],f8E4M3FN>, !torch.vtensor<[32,24],f8E4M3FN>,
+           !torch.vtensor<[16,2],f8E8M0FNU>, !torch.vtensor<[24,1],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[16,24],bf16>
+    return %0 : !torch.vtensor<[16,24],bf16>
+  }
+
+  // Invalid: neuron._scaled_mm with out_dtype=float16. It shares the out_dtype check of mxfp8_scaled_mm.
+  func.func @test_neuron_scaled_mm_out_dtype_f16(
+      %arg0: !torch.vtensor<[64,128],f8E5M2>,
+      %arg1: !torch.vtensor<[64,4],f8E8M0FNU>,
+      %arg2: !torch.vtensor<[256,128],f8E5M2>,
+      %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],f16> {
+    %none = torch.constant.none
+    %int5 = torch.constant.int 5
+    %int23 = torch.constant.int 23
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron._scaled_mm"(%arg0, %arg1, %arg2, %arg3, %none, %none, %int5, %int23)
+        : (!torch.vtensor<[64,128],f8E5M2>, !torch.vtensor<[64,4],f8E8M0FNU>,
+           !torch.vtensor<[256,128],f8E5M2>, !torch.vtensor<[256,4],f8E8M0FNU>,
+           !torch.none, !torch.none, !torch.int, !torch.int)
+        -> !torch.vtensor<[64,256],f16>
+    return %0 : !torch.vtensor<[64,256],f16>
+  }
+
+  // Invalid: fused_quantize_mx_scaled_mm with out_dtype=float16. It shares the out_dtype check of mxfp8_scaled_mm.
+  func.func @test_fused_quantize_mx_scaled_mm_out_dtype_f16(
+      %arg0: !torch.vtensor<[64,128],bf16>,
+      %arg1: !torch.vtensor<[256,128],bf16>) -> !torch.vtensor<[64,256],f16> {
+    %none = torch.constant.none
+    %int5 = torch.constant.int 5
+    %int23 = torch.constant.int 23
+    // expected-error @+1 {{failed to legalize operation 'torch.operator'}}
+    %0 = torch.operator "torch.neuron.fused_quantize_mx_scaled_mm"(
+        %arg0, %arg1, %none, %none, %int5, %int23)
+        : (!torch.vtensor<[64,128],bf16>, !torch.vtensor<[256,128],bf16>,
+           !torch.none, !torch.none, !torch.int, !torch.int)
+        -> !torch.vtensor<[64,256],f16>
+    return %0 : !torch.vtensor<[64,256],f16>
+  }
+
 }

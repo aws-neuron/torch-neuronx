@@ -33,6 +33,7 @@ VocabShardingSPMD rewrites the constants to expressions of that placeholder.
 
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx import Graph, GraphModule, Node
@@ -46,6 +47,7 @@ from torch_neuronx.neuron_dynamo_backend.fx.passes.vocab_sharding_spmd import (
     VocabTriad,
     find_backward_slices,
     find_flat_offset_adds,
+    find_vocab_range_masks,
     find_vocab_triads,
 )
 
@@ -625,6 +627,17 @@ class TestVocabShardingSPMD:
         gm = _build_single_triad(rank=0)
         result = VocabShardingSPMD()(gm)
         assert not result.modified
+
+    def test_ge_before_lt(self):
+        """The rewrite must lint when the trace puts ge before lt."""
+        for rank in range(4):
+            gm = _build_single_triad(rank=rank)
+            nodes = {n.target: n for n in gm.graph.nodes}
+            nodes[torch.ops.aten.lt.Scalar].prepend(nodes[torch.ops.aten.ge.Scalar])
+            gm.graph.lint()
+            gm = _apply_both_passes(gm)
+            gm.graph.lint()
+            assert _get_scalar_constants(gm) == []
 
     def test_rewrites_single_triad(self):
         gm = _build_single_triad(rank=0)
@@ -1457,3 +1470,105 @@ class TestFallbackWithInjectedInputs:
         assert len(fallback_inputs) == len(original_inputs)
         result = gm.forward(*fallback_inputs)
         assert result is not None
+
+
+# ============================================================
+# In-range mask embedding
+# ============================================================
+
+
+def _build_range_mask_embedding(
+    rank: int, tp_size: int = 4, vocab_size: int = 64, lt_first: bool = False
+):
+    """Vocab-parallel embedding that masks in-range ids, as TorchTitan's Embedding writes it.
+
+    mask = (ids >= offset) & (ids < offset + V); local = (ids - offset).clamp(0, V - 1).
+    With lt_first, the mask is (ids < offset + V) & (ids >= offset), and the trace has lt first.
+    """
+    shard = vocab_size // tp_size
+    offset = rank * shard
+    g = Graph()
+    ids = g.placeholder("ids")
+    ids.meta["val"] = _meta((2, 8), torch.int64)
+    table = g.placeholder("table")
+    table.meta["val"] = _meta((shard, 4), torch.float32)
+    bounds = [(torch.ops.aten.ge.Scalar, offset), (torch.ops.aten.lt.Scalar, offset + shard)]
+    compares = []
+    for op, bound in reversed(bounds) if lt_first else bounds:
+        compares.append(g.call_function(op, (ids, bound)))
+        compares[-1].meta["val"] = _meta((2, 8), torch.bool)
+    mask = g.call_function(torch.ops.aten.bitwise_and.Tensor, tuple(compares))
+    mask.meta["val"] = _meta((2, 8), torch.bool)
+    sub = g.call_function(torch.ops.aten.sub.Tensor, (ids, offset))
+    sub.meta["val"] = _meta((2, 8), torch.int64)
+    clamped = g.call_function(torch.ops.aten.clamp.default, (sub, 0, shard - 1))
+    clamped.meta["val"] = _meta((2, 8), torch.int64)
+    rows = g.call_function(torch.ops.aten.embedding.default, (table, clamped))
+    rows.meta["val"] = _meta((2, 8, 4), torch.float32)
+    keep = g.call_function(torch.ops.aten.unsqueeze.default, (mask, -1))
+    keep.meta["val"] = _meta((2, 8, 1), torch.bool)
+    out = g.call_function(torch.ops.aten.mul.Tensor, (rows, keep))
+    out.meta["val"] = _meta((2, 8, 4), torch.float32)
+    g.output(out)
+    g.lint()
+    return GraphModule(torch.nn.Module(), g)
+
+
+def _build_index_range_check():
+    """An index bounds check: same bounds on every rank and no offset subtraction."""
+    g = Graph()
+    idx = g.placeholder("idx")
+    idx.meta["val"] = _meta((8,), torch.int64)
+    ge = g.call_function(torch.ops.aten.ge.Scalar, (idx, 0))
+    ge.meta["val"] = _meta((8,), torch.bool)
+    lt = g.call_function(torch.ops.aten.lt.Scalar, (idx, 16))
+    lt.meta["val"] = _meta((8,), torch.bool)
+    ok = g.call_function(torch.ops.aten.bitwise_and.Tensor, (ge, lt))
+    ok.meta["val"] = _meta((8,), torch.bool)
+    g.output(ok)
+    g.lint()
+    return GraphModule(torch.nn.Module(), g)
+
+
+class TestVocabRangeMask:
+    """In-range masks (ge/lt/bitwise_and + sub) of a vocab-parallel embedding."""
+
+    def test_detected_on_every_rank(self):
+        for rank in range(4):
+            masks = find_vocab_range_masks(_build_range_mask_embedding(rank).graph)
+            assert len(masks) == 1
+            assert masks[0].lower_bound // masks[0].shard_size == rank
+
+    def test_index_range_check_not_detected(self):
+        assert find_vocab_range_masks(_build_index_range_check().graph) == []
+
+    def test_all_ranks_identical(self):
+        codes = {
+            _apply_both_passes(_build_range_mask_embedding(rank)).graph.python_code("self").src
+            for rank in range(4)
+        }
+        assert len(codes) == 1
+
+    @pytest.mark.parametrize("lt_first", [False, True])
+    def test_numerical_correctness(self, lt_first):
+        ids = torch.randint(0, 64, (2, 8))
+        for rank in range(4):
+            table = torch.randn(16, 4)
+            want = _build_range_mask_embedding(rank, lt_first=lt_first)(ids, table)
+            got = _apply_both_passes(_build_range_mask_embedding(rank, lt_first=lt_first))(
+                ids, table, torch.tensor(rank, dtype=torch.int64)
+            )
+            assert torch.equal(want, got)
+
+    def test_lt_before_ge(self):
+        """The trace of (ids < hi) & (ids >= lo) has lt first. The rewrite must still lint."""
+        codes = set()
+        for rank in range(4):
+            gm = _apply_both_passes(_build_range_mask_embedding(rank, lt_first=True))
+            gm.graph.lint()
+            assert not any(
+                n.target in (torch.ops.aten.ge.Scalar, torch.ops.aten.lt.Scalar)
+                for n in gm.graph.nodes
+            )
+            codes.add(gm.graph.python_code("self").src)
+        assert len(codes) == 1

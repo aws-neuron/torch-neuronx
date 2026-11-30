@@ -60,6 +60,7 @@ def all_gather_into_tensor(input, group_size, group_name):
         ``wait_tensor`` rather than ``future.value()``.
     """
     group = _resolve_process_group(group_name)
+    input = torch.atleast_1d(input)
     output = input.new_empty(input.shape[0] * group_size, *input.shape[1:])
 
     opts = torch._C._distributed_c10d.AllgatherOptions()

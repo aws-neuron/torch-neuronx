@@ -8,6 +8,7 @@
 
 #include "tests/csrc/mocks/MockCPUFallbackExecutor.h"
 #include "tests/csrc/mocks/MockKernelExecution.h"
+#include "torch_neuronx/csrc/core/dispatch/DispatchUtils.h"
 #include "torch_neuronx/csrc/core/utils/CPUFallbackExecutor.h"
 
 using namespace at::neuron;
@@ -166,6 +167,39 @@ TEST_F(CPUFallbackExecutorTest, ConfigurationLoading) {
 
     unsetenv("TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS");
   }
+}
+
+class StackCPUFallbackExecutor : public CPUFallbackExecutor {
+ public:
+  using CPUFallbackExecutor::ConstructNativeStack;
+};
+
+// A Neuron device argument must become CPU. Else aten::zeros dispatches back to Neuron.
+TEST_F(CPUFallbackExecutorTest, ConstructNativeStackRunsFactoryOpOnCpu) {
+  const auto zeros = c10::Dispatcher::singleton().findSchemaOrThrow("aten::zeros", "");
+  const c10::Device neuron_device(c10::DeviceType::PrivateUse1, 0);
+
+  auto mock_kernel = std::make_unique<mock::MockNeuronKernelExecution>("aten::zeros");
+  EXPECT_CALL(*mock_kernel, RequiresCompilation()).WillRepeatedly(::testing::Return(false));
+  EXPECT_CALL(*mock_kernel, ValidateImpl()).WillRepeatedly(::testing::Return(true));
+  OperationContext op(std::move(mock_kernel), "test_stack_trace");
+
+  // zeros([1], device=neuron:0), as the dispatcher passes it to the CPU fallback.
+  const std::vector<c10::IValue> args = {c10::IValue(std::vector<int64_t>{1}), c10::IValue(),
+                                         c10::IValue(), c10::IValue(neuron_device), c10::IValue()};
+  op.cpu_fallback_context = torch_neuronx::dispatch::BuildCPUFallbackContext(args, zeros.schema());
+
+  StackCPUFallbackExecutor executor;
+  auto stack = executor.ConstructNativeStack({}, {}, zeros.schema(), false, &op);
+  ASSERT_EQ(stack.size(), 5u);
+  ASSERT_TRUE(stack[3].isDevice());
+  EXPECT_TRUE(stack[3].toDevice().is_cpu());
+
+  zeros.callBoxed(&stack);
+  ASSERT_EQ(stack.size(), 1u);
+  const auto result = stack[0].toTensor();
+  EXPECT_TRUE(result.device().is_cpu());
+  EXPECT_TRUE(torch::equal(result, torch::zeros({1})));
 }
 
 int main(int argc, char** argv) {

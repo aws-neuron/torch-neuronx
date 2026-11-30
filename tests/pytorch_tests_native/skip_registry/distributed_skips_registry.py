@@ -1,6 +1,17 @@
+import os
+
 from tests.pytorch_tests_native.neuron_test_registry import SkipGroup
 
 SKIP_GROUPS: list[SkipGroup] = [
+    SkipGroup(
+        reason=(
+            "Unwaited collective stress test times out and emits excessive allocation failure"
+            " logs. Skip to avoid CI host OOM during report processing."
+        ),
+        tests=[
+            "test_c10d_nccl.py::CommTest::test_unwaited",
+        ],
+    ),
     SkipGroup(
         reason=(
             "Flaky HSDP hybrid-shard parity: it can pass, fail gracefully (SDPA"
@@ -471,3 +482,40 @@ SKIP_GROUPS: list[SkipGroup] = [
         ],
     ),
 ]
+
+if (
+    os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC") == "1"
+    and os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") == "2"
+):
+    from torch_neuronx.utils import get_platform_target
+
+    if get_platform_target() == "trn2":
+        SKIP_GROUPS.append(
+            SkipGroup(
+                reason="Trn2 HostCC cannot initialize this eight-core group at LNC=2: "
+                "Ring has no path and Mesh/RDH fallbacks are disabled.",
+                tests=[
+                    "test_fully_shard_comm.py::TestFullyShardAllocFromPG::test_exception_when_used_together_with_comm_hooks",
+                    "test_fully_shard_grad_scaler.py::TestFullyShardGradientScaler::test_gradient_scaler",
+                    "test_fully_shard_ignore_params.py::TestFullyShardIgnoreParams::test_ddp_A_fsdp_B_ddp_C",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_2d_state_dict_correctness",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_cached_state_dict",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_dp_state_dict_cpu_offload",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_dp_state_dict_save_load",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_dp_tp_state_dict_save_load",
+                    "test_fully_shard_state_dict.py::TestFullyShardStateDictMultiProcess::test_hsdp_tp_state_dict_save_load",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_explicit_prefetching",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_multi_forward_module",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_non_root_forward_backward",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_post_optim_event",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_train_parity_multi_group",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_train_parity_multi_group_cpu_offload_eager",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_train_parity_multi_group_unshard_async_op",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_train_parity_single_group_shard_dim0",
+                    "test_fully_shard_training.py::TestFullyShard1DTrainingCore::test_train_parity_single_group_shard_largest_dim",
+                    "test_fully_shard_training.py::TestFullyShardNDTraining::test_2d_mlp_with_nd_mesh",
+                    "test_fully_shard_training.py::TestFullyShardShardPlacementFnMultiProcess::test_train_parity_shard_placement_fn_shard_largest_dim",
+                    "test_random_ops.py::DistTensorRandomOpsTest3D::test_hsdp_tp_model_meta_init",
+                ],
+            )
+        )

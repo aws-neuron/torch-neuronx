@@ -17,6 +17,8 @@ from torch.fx.passes.pass_manager import PassManager
 from tests.neuron_dynamo_backend.unit.utils.test_utils import get_aot_graphs
 from torch_neuronx.kernels.cache_utils import CompilationJob
 from torch_neuronx.neuron_dynamo_backend import backend
+from torch_neuronx.neuron_dynamo_backend.cache_artifact import NeuronOutputCode
+from torch_neuronx.neuron_dynamo_backend.compile import _compiler_args_text
 from torch_neuronx.neuron_dynamo_backend.fx.io_mutation import (
     IOMutation,
     MutationKind,
@@ -292,9 +294,29 @@ class TestDumpAfterPass:
         if self.temp_dir.exists():
             shutil.rmtree(self.temp_dir)
 
+    def _post_aot_pass_files(self, env):
+        from torch_neuronx.neuron_dynamo_backend.fx.pipelines.post_aot_processing_pipeline import (
+            post_aot_processing,
+        )
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        x = gm.graph.placeholder("x")
+        gm.graph.output((gm.graph.call_function(torch.add, (x, x)),))
+        gm.recompile()
+        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir), **env}):
+            post_aot_processing(
+                gm, job=CompilationJob(op_name="test_model"), model_name="test_model"
+            )
+        return list(self.temp_dir.glob("**/transformed_fx/*.pass_*.fx.txt"))
+
+    def test_no_pass_artifacts_without_dump_pass_fx(self):
+        """Preserve alone keeps the compile artifacts but writes no per-pass FX graphs."""
+        env = {"TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "true"}
+        assert self._post_aot_pass_files(env) == []
+
     def test_pass_artifacts_dumped_when_preserve_enabled(self):
-        """When TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS is set, post_aot_processing
-        should dump an FX graph file after each pass under transformed_fx/."""
+        """With TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS and TORCH_NEURONX_DUMP_PASS_FX=1,
+        post_aot_processing dumps an FX graph file after each pass under transformed_fx/."""
         from torch_neuronx.neuron_dynamo_backend.fx.pipelines.post_aot_processing_pipeline import (
             post_aot_processing,
         )
@@ -313,6 +335,7 @@ class TestDumpAfterPass:
             {
                 "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
                 "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "true",
+                "TORCH_NEURONX_DUMP_PASS_FX": "1",
             },
         ):
             job = CompilationJob(op_name=model_name)
@@ -1426,6 +1449,29 @@ class TestNeuronBackendFxCompiler:
         assert not backend._is_trivial_graph(mock_gm)
 
 
+class TestGraphOutputDevices:
+    """Test _graph_output_devices, the traced output devices for the retain-device mode."""
+
+    def test_reads_traced_device_of_each_output(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        x.meta["val"] = torch.empty(2)
+        y.meta["val"] = torch.empty(2, device="meta")
+        graph.output((x, y, None))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        assert backend._graph_output_devices(gm) == ["cpu", "meta", None]
+
+    def test_single_output_and_missing_meta(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(x)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        assert backend._graph_output_devices(gm) == [None]
+
+
 class TestIsTrivialGraph:
     """Test _is_trivial_graph helper function."""
 
@@ -2092,3 +2138,169 @@ class TestWloIndexRemap:
                 {0: 1, 1: 2},
             )
         assert all_aliased is None, "no eligible weight left means WLO is off"
+
+
+class TestCompilerArgsOption:
+    """The torch.compile option compiler_args reaches the graph compile."""
+
+    def _analysis(self):
+        return SimpleNamespace(
+            stablehlo_mlir=b"mlir",
+            segment_id="s",
+            graph_name="g",
+            has_collectives=False,
+            cache_key="",
+            compiler_args="",
+        )
+
+    @patch("torch_neuronx.neuron_dynamo_backend.backend.CompileGraph")
+    def test_compiler_args_option_reaches_compile_graph(self, mock_compile_graph):
+        mock_compile_graph.return_value.compile.return_value = "key|cc=1"
+        analysis = backend._lower_stablehlo_to_neff(
+            self._analysis(),
+            model_name="m",
+            options={"compiler_args": ["--model-type=generic", "-O1", "--x", "a b"]},
+        )
+
+        assert mock_compile_graph.call_args.kwargs["compiler_args"] == (
+            "--model-type=generic -O1 --x 'a b'"
+        )
+        assert analysis.compiler_args == "--model-type=generic -O1 --x 'a b'"
+        assert analysis.cache_key == "key|cc=1"
+
+    @patch("torch_neuronx.neuron_dynamo_backend.backend.CompileGraph")
+    def test_no_compiler_args_option(self, mock_compile_graph):
+        analysis = backend._lower_stablehlo_to_neff(self._analysis(), model_name="m", options={})
+
+        assert mock_compile_graph.call_args.kwargs["compiler_args"] == ""
+        assert analysis.compiler_args == ""
+
+
+class _CpuOutputCode(NeuronOutputCode):
+    """A NeuronOutputCode that computes ``x * 2`` on the CPU, so the AOT cache can save and restore
+    it without a device or neuronx-cc."""
+
+    def __call__(self, inputs):
+        return (inputs[0] * 2,)
+
+
+class TestCompilerArgsAotCache:
+    """The bundled AOTAutograd cache must not give one graph the compiler_args of another."""
+
+    def test_other_compiler_args_miss_the_aot_cache(self, monkeypatch):
+        from torch._inductor.utils import fresh_cache
+
+        compiled_with = []
+
+        def fake_make_compiler(analysis_info, options=None, **kwargs):
+            def fw_compiler(gm, example_inputs):
+                args = _compiler_args_text((options or {}).get("compiler_args"))
+                compiled_with.append(args)
+                return _CpuOutputCode(graph_name="g", compiler_args=args)
+
+            return fw_compiler
+
+        def fn(x):
+            return x * 2
+
+        monkeypatch.setattr(backend, "make_compiler", fake_make_compiler)
+        x = torch.randn(4)
+        with (
+            fresh_cache(),
+            torch._functorch.config.patch(enable_autograd_cache=True, bundled_autograd_cache=True),
+            torch._inductor.config.patch(fx_graph_cache=True),
+        ):
+            for compiler_args in ("-O1", "--model-type=generic", "-O1", None, None):
+                torch._dynamo.reset()
+                options = {"compiler_args": compiler_args} if compiler_args else {}
+                compiled = torch.compile(
+                    fn, backend=backend.create_neuron_backend(), options=options
+                )
+                assert torch.equal(compiled(x), x * 2)
+        torch._dynamo.reset()
+
+        # Other flags compile again; the same flags, and no flags, hit the AOT cache.
+        assert compiled_with == ["-O1", "--model-type=generic", ""]
+
+
+def _double_with_flags(x):
+    return x * 2
+
+
+def _double_without_flags(x):
+    return x * 2
+
+
+def _double_then_with_flags(x):
+    return x * 2
+
+
+class TestCompilerArgsDynamoPackage:
+    """A caching_precompile Dynamo package must not give a graph the compiler_args of another."""
+
+    def _compile_each(self, monkeypatch, cases):
+        """Compile each (function, compiler_args) through torch.compile on the CPU. After each
+        compile, save the Dynamo package and reset Dynamo, as a new process would. Return the
+        compiler_args of each compile that ran the backend's compiler."""
+        from torch._dynamo.precompile_context import PrecompileContext
+        from torch._inductor.utils import fresh_cache
+
+        compiled_with = []
+
+        def fake_make_compiler(analysis_info, options=None, **kwargs):
+            def fw_compiler(gm, example_inputs):
+                args = _compiler_args_text((options or {}).get("compiler_args"))
+                compiled_with.append(args)
+                return _CpuOutputCode(graph_name="g", compiler_args=args)
+
+            return fw_compiler
+
+        monkeypatch.setattr(backend, "make_compiler", fake_make_compiler)
+        x = torch.randn(4)
+        # The packages go to the temporary cache directory of fresh_cache, which it deletes.
+        with (
+            fresh_cache(),
+            torch._dynamo.config.patch(caching_precompile=True, enable_aot_compile=True),
+            torch._functorch.config.patch(enable_autograd_cache=True),
+        ):
+            try:
+                for fn, compiler_args in cases:
+                    torch._dynamo.reset()
+                    options = {"compiler_args": compiler_args} if compiler_args else {}
+                    compiled = torch.compile(
+                        fn, backend=backend.create_neuron_backend(), options=options
+                    )
+                    assert torch.equal(compiled(x), x * 2)
+                    PrecompileContext.save_to_dynamo_cache()
+                    PrecompileContext.clear()
+            finally:
+                torch._dynamo.reset()
+                PrecompileContext.clear()
+        return compiled_with
+
+    def test_graph_with_compiler_args_is_not_restored_from_a_package(self, monkeypatch):
+        compiled_with = self._compile_each(
+            monkeypatch,
+            [
+                (_double_with_flags, "-O1"),
+                (_double_with_flags, "--model-type=generic"),
+                (_double_without_flags, None),
+                (_double_without_flags, None),
+            ],
+        )
+
+        # A graph with compiler_args compiles again; a graph without them is restored.
+        assert compiled_with == ["-O1", "--model-type=generic", ""]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known limit: torch.compile restores the package of a function before it calls the "
+        "backend, and the package key holds no backend options. So a package of a graph without "
+        "compiler_args serves a later compile of the same function with compiler_args.",
+    )
+    def test_package_without_compiler_args_is_not_restored_for_compiler_args(self, monkeypatch):
+        compiled_with = self._compile_each(
+            monkeypatch, [(_double_then_with_flags, None), (_double_then_with_flags, "-O1")]
+        )
+
+        assert compiled_with == ["", "-O1"]

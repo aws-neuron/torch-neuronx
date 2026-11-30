@@ -1460,3 +1460,215 @@ func.func @empty_strided_non_default_stride() -> !torch.vtensor<[2,3],f32> {
   %0 = torch.aten.empty_strided %size, %stride, %int6, %none, %none, %none : !torch.list<int>, !torch.list<int>, !torch.int, !torch.none, !torch.none, !torch.none -> !torch.vtensor<[2,3],f32>
   return %0 : !torch.vtensor<[2,3],f32>
 }
+
+// -----
+
+// A shift outside [0, dimSize) is normalized. A full-turn shift is a no-op.
+// CHECK-LABEL:   func.func @torch.aten.roll$large_shift(
+// CHECK-SAME:        %[[ARG0:.*]]: !torch.vtensor<[4,4],f32>) -> !torch.vtensor<[4,4],f32> {
+// CHECK-DAG:       %[[NEG1:.*]] = torch.constant.int -1
+// CHECK-DAG:       %[[DIM1:.*]] = torch.constant.int 1
+// CHECK:           %[[S0:.*]] = torch.aten.slice.Tensor %[[ARG0]], %[[DIM1]], %[[NEG1]]
+// CHECK:           %[[S1:.*]] = torch.aten.slice.Tensor %[[ARG0]], %[[DIM1]], %{{.*}}, %[[NEG1]]
+// CHECK:           %[[LIST:.*]] = torch.prim.ListConstruct %[[S0]], %[[S1]]
+// CHECK:           %[[CAT:.*]] = torch.aten.cat %[[LIST]], %[[DIM1]]
+// CHECK-NOT:       torch.aten.cat
+// CHECK:           return %[[CAT]]
+func.func @torch.aten.roll$large_shift(%arg0: !torch.vtensor<[4,4],f32>) -> !torch.vtensor<[4,4],f32> {
+  %int8 = torch.constant.int 8
+  %int5 = torch.constant.int 5
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %0 = torch.prim.ListConstruct %int8, %int5 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.roll %arg0, %0, %1 : !torch.vtensor<[4,4],f32>, !torch.list<int>, !torch.list<int> -> !torch.vtensor<[4,4],f32>
+  return %2 : !torch.vtensor<[4,4],f32>
+}
+
+// -----
+
+// Non-constant slope: decomposes.
+// CHECK-LABEL:   func.func @leaky_relu_backward$nonconst_slope(
+// CHECK-DAG:       %[[ZERO:.*]] = torch.constant.float 0.000000e+00
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %[[ZERO]] : !torch.vtensor<[4,5],f32>, !torch.float -> !torch.vtensor<[4,5],i1>
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %arg2 : !torch.vtensor<[4,5],f32>, !torch.float -> !torch.vtensor<[4,5],f32>
+// CHECK:           %[[OUT:.*]] = torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]] : !torch.vtensor<[4,5],i1>, !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32> -> !torch.vtensor<[4,5],f32>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[4,5],f32>
+func.func @leaky_relu_backward$nonconst_slope(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>, %slope: !torch.float) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Constant slope: decomposes.
+// CHECK-LABEL:   func.func @leaky_relu_backward$const_slope(
+// CHECK-NOT:       torch.aten.leaky_relu_backward
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}}
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}}
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]]
+func.func @leaky_relu_backward$const_slope(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %slope = torch.constant.float 1.000000e-02
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Negative slope: decomposes.
+// CHECK-LABEL:   func.func @leaky_relu_backward$negative_slope(
+// CHECK-NOT:       torch.aten.leaky_relu_backward
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}}
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}}
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]]
+func.func @leaky_relu_backward$negative_slope(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %slope = torch.constant.float -5.000000e-01
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Broadcast self: the mask keeps self's shape.
+// CHECK-LABEL:   func.func @leaky_relu_backward$broadcast_self(
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}} : !torch.vtensor<[1,5],f32>, !torch.float -> !torch.vtensor<[1,5],i1>
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}} : !torch.vtensor<[4,5],f32>, !torch.float -> !torch.vtensor<[4,5],f32>
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]] : !torch.vtensor<[1,5],i1>, !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32> -> !torch.vtensor<[4,5],f32>
+func.func @leaky_relu_backward$broadcast_self(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[1,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %slope = torch.constant.float 1.000000e-02
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[4,5],f32>, !torch.vtensor<[1,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Broadcast grad_output: the scaled grad keeps grad_output's shape.
+// CHECK-LABEL:   func.func @leaky_relu_backward$broadcast_grad(
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}} : !torch.vtensor<[4,5],f32>, !torch.float -> !torch.vtensor<[4,5],i1>
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}} : !torch.vtensor<[1,5],f32>, !torch.float -> !torch.vtensor<[1,5],f32>
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]] : !torch.vtensor<[4,5],i1>, !torch.vtensor<[1,5],f32>, !torch.vtensor<[1,5],f32> -> !torch.vtensor<[4,5],f32>
+func.func @leaky_relu_backward$broadcast_grad(%grad: !torch.vtensor<[1,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %slope = torch.constant.float 1.000000e-02
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[1,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// bf16: the select runs in f32.
+// CHECK-LABEL:   func.func @leaky_relu_backward$bf16(
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}} : !torch.vtensor<[4,5],bf16>, !torch.float -> !torch.vtensor<[4,5],i1>
+// CHECK:           %[[WIDE:.*]] = torch.aten.to.dtype %arg0, {{.*}} -> !torch.vtensor<[4,5],f32>
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %[[WIDE]], %{{.*}} : !torch.vtensor<[4,5],f32>, !torch.float -> !torch.vtensor<[4,5],f32>
+// CHECK:           %[[OUT:.*]] = torch.aten.where.self %[[MASK]], %[[WIDE]], %[[SCALED]] : !torch.vtensor<[4,5],i1>, !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32> -> !torch.vtensor<[4,5],f32>
+// CHECK:           torch.aten.to.dtype %[[OUT]], {{.*}} -> !torch.vtensor<[4,5],bf16>
+func.func @leaky_relu_backward$bf16(%grad: !torch.vtensor<[4,5],bf16>, %self: !torch.vtensor<[4,5],bf16>) -> !torch.vtensor<[4,5],bf16> {
+  %false = torch.constant.bool false
+  %slope = torch.constant.float 1.000000e-02
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %false : !torch.vtensor<[4,5],bf16>, !torch.vtensor<[4,5],bf16>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],bf16>
+  return %0 : !torch.vtensor<[4,5],bf16>
+}
+
+// -----
+
+// self_is_result, slope > 0: decomposes.
+// CHECK-LABEL:   func.func @leaky_relu_backward$self_is_result(
+// CHECK-NOT:       torch.aten.leaky_relu_backward
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}}
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}}
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]]
+func.func @leaky_relu_backward$self_is_result(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %true = torch.constant.bool true
+  %slope = torch.constant.float 1.000000e-02
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %true : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// self_is_result, slope 0: decomposes.
+// CHECK-LABEL:   func.func @leaky_relu_backward$self_is_result_zero_slope(
+// CHECK-NOT:       torch.aten.leaky_relu_backward
+// CHECK:           %[[MASK:.*]] = torch.aten.gt.Scalar %arg1, %{{.*}}
+// CHECK:           %[[SCALED:.*]] = torch.aten.mul.Scalar %arg0, %{{.*}}
+// CHECK:           torch.aten.where.self %[[MASK]], %arg0, %[[SCALED]]
+func.func @leaky_relu_backward$self_is_result_zero_slope(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %true = torch.constant.bool true
+  %slope = torch.constant.float 0.000000e+00
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %true : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// self_is_result, slope < 0: left intact.
+// CHECK-LABEL:   func.func @leaky_relu_backward$self_is_result_negative_slope(
+// CHECK:           torch.aten.leaky_relu_backward
+// CHECK-NOT:       torch.aten.where.self
+func.func @leaky_relu_backward$self_is_result_negative_slope(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %true = torch.constant.bool true
+  %slope = torch.constant.float -5.000000e-01
+  %0 = torch.aten.leaky_relu_backward %grad, %self, %slope, %true : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// Eval-mode rrelu rewrites to leaky_relu_backward, which decomposes.
+// CHECK-LABEL:   func.func @rrelu_with_noise_backward$eval(
+// CHECK-NOT:       torch.aten.leaky_relu_backward
+// CHECK:           torch.aten.where.self
+func.func @rrelu_with_noise_backward$eval(%grad: !torch.vtensor<[4,5],f32>, %self: !torch.vtensor<[4,5],f32>, %noise: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %false = torch.constant.bool false
+  %lower = torch.constant.float 1.000000e-01
+  %upper = torch.constant.float 3.000000e-01
+  %0 = torch.aten.rrelu_with_noise_backward %grad, %self, %noise, %lower, %upper, %false, %false : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.float, !torch.float, !torch.bool, !torch.bool -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// x < -lambd must give x + lambd, and only the dead zone [-lambd, lambd] is
+// zeroed, so a NaN takes the x + lambd branch and stays NaN.
+// CHECK-LABEL:   func.func @torch.aten.softshrink$float_lambd(
+// CHECK-SAME:      %[[X:.*]]: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+// CHECK:           %[[ZERO:.*]] = torch.vtensor.literal(dense<0.000000e+00> : tensor<f32>) : !torch.vtensor<[],f32>
+// CHECK:           %[[NEG:.*]] = torch.constant.float -5.000000e-01
+// CHECK:           %[[POS:.*]] = torch.constant.float 5.000000e-01
+// CHECK:           %[[ONE:.*]] = torch.constant.float 1.000000e+00
+// CHECK:           %[[GE:.*]] = torch.aten.ge.Scalar %[[X]], %[[NEG]] : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],i1>
+// CHECK:           %[[LE:.*]] = torch.aten.le.Scalar %[[X]], %[[POS]] : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],i1>
+// CHECK:           %[[DEAD:.*]] = torch.aten.logical_and %[[GE]], %[[LE]] : !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1> -> !torch.vtensor<[4],i1>
+// CHECK:           %[[GT:.*]] = torch.aten.gt.Scalar %[[X]], %[[POS]] : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],i1>
+// CHECK:           %[[SUB:.*]] = torch.aten.sub.Scalar %[[X]], %[[POS]], %[[ONE]] : !torch.vtensor<[4],f32>, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+// CHECK:           %[[ADD:.*]] = torch.aten.add.Scalar %[[X]], %[[POS]], %[[ONE]] : !torch.vtensor<[4],f32>, !torch.float, !torch.float -> !torch.vtensor<[4],f32>
+// CHECK:           %[[SHRUNK:.*]] = torch.aten.where.self %[[GT]], %[[SUB]], %[[ADD]] : !torch.vtensor<[4],i1>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+// CHECK:           %[[RES:.*]] = torch.aten.where.self %[[DEAD]], %[[ZERO]], %[[SHRUNK]] : !torch.vtensor<[4],i1>, !torch.vtensor<[],f32>, !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+// CHECK:           return %[[RES]] : !torch.vtensor<[4],f32>
+func.func @torch.aten.softshrink$float_lambd(%arg0: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %0 = torch.aten.softshrink %arg0, %float5.000000e-01 : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// An int lambd (lambd is a Scalar) decomposes like a float one.
+// CHECK-LABEL:   func.func @torch.aten.softshrink$int_lambd(
+// CHECK-SAME:      %[[X:.*]]: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+// CHECK:           %[[NEG:.*]] = torch.constant.float -2.000000e+00
+// CHECK:           %[[POS:.*]] = torch.constant.float 2.000000e+00
+// CHECK:           torch.aten.ge.Scalar %[[X]], %[[NEG]]
+// CHECK:           torch.aten.le.Scalar %[[X]], %[[POS]]
+// CHECK:           torch.aten.add.Scalar %[[X]], %[[POS]]
+// CHECK-NOT:       torch.aten.softshrink
+func.func @torch.aten.softshrink$int_lambd(%arg0: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+  %int2 = torch.constant.int 2
+  %0 = torch.aten.softshrink %arg0, %int2 : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}

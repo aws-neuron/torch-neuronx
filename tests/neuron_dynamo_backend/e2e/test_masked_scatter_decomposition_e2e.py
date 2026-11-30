@@ -35,6 +35,7 @@ MASKED_SCATTER_CONFIGS = [
     # Cover a leading- and a trailing-broadcast mask.
     pytest.param((4, 3), (1, 3), (12,), 2, torch.float32, 1e-4, id="bcast-row-partial-f32"),
     pytest.param((4, 3), (4, 1), (12,), 3, torch.float32, 1e-4, id="bcast-col-partial-f32"),
+    pytest.param((4, 3, 2), (4, 1, 2), (24,), 3, torch.float32, 1e-4, id="bcast-mid-partial-f32"),
     pytest.param((4, 5), (4, 5), (20,), 0, torch.float32, 1e-4, id="empty-mask-f32"),
 ]
 
@@ -96,3 +97,30 @@ class TestMaskedScatterDecompositionE2E:
         torch.testing.assert_close(neuron_out.cpu(), cpu_out, rtol=tol, atol=tol)
         torch.testing.assert_close(neuron_gsrc.cpu(), cpu_gsrc, rtol=tol, atol=tol)
         torch.testing.assert_close(neuron_gself.cpu(), cpu_gself, rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize("onehot_max", [None, 0], ids=["onehot", "index_add"])
+    def test_row_mask_expanded_in_graph(self, onehot_max, monkeypatch):
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        if onehot_max is not None:
+            monkeypatch.setattr(decompositions, "_ROW_ONEHOT_MAX_NUMEL", onehot_max)
+        torch.manual_seed(0)
+        rows = _build_mask((2, 6), 5, seed=123)
+        base_self = torch.randn(2, 6, 8, dtype=torch.bfloat16)
+        base_source = torch.randn(5 * 8 + 3, dtype=torch.bfloat16)
+        grad_out = torch.randn(2, 6, 8, dtype=torch.bfloat16)
+
+        def fn(t, r, s):
+            return t.masked_scatter(r.unsqueeze(-1).expand_as(t), s)
+
+        def fwd_bwd(fn, device):
+            self_g = base_self.clone().to(device).requires_grad_(True)
+            source_g = base_source.clone().to(device).requires_grad_(True)
+            out = fn(self_g, rows.to(device), source_g)
+            out.backward(grad_out.to(device))
+            return out, self_g.grad, source_g.grad
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="neuron", fullgraph=True)
+        for got, want in zip(fwd_bwd(compiled, "neuron"), fwd_bwd(fn, "cpu"), strict=True):
+            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)

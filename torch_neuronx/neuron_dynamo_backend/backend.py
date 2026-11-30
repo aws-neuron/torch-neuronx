@@ -23,14 +23,17 @@ from torch._guards import TracingContext
 from torch.utils._filelock import FileLock
 
 from torch_neuronx.kernels.cache_utils import CompilationJob, compilation_job, get_lock_timeout
-from torch_neuronx.neuron_dynamo_backend.compile import CompileGraph
+from torch_neuronx.neuron_dynamo_backend.compile import CompileGraph, _compiler_args_text
 from torch_neuronx.neuron_dynamo_backend.compile_only import build_compile_only_handle
 
 # Do not call get_model_name() directly in this file; use _resolve_model_name(options) instead.
 from torch_neuronx.neuron_dynamo_backend.config import (
     get_model_name,
 )
-from torch_neuronx.neuron_dynamo_backend.decompositions import get_compile_decomposition_table
+from torch_neuronx.neuron_dynamo_backend.decompositions import (
+    get_compile_decomposition_table,
+    library_op_decompositions,
+)
 from torch_neuronx.neuron_dynamo_backend.fx.fx_transform import (
     convert_fx_to_stablehlo,
 )
@@ -44,6 +47,13 @@ from torch_neuronx.neuron_dynamo_backend.fx.io_mutation import (
     get_mutation_copy_back_inputs,
     translate_input_indices_to_neff,
 )
+from torch_neuronx.neuron_dynamo_backend.fx.passes.grouped_mm_weight_inputs import (
+    read_transposed_weights_in_place,
+    take_stored_layout,
+)
+from torch_neuronx.neuron_dynamo_backend.fx.passes.inline_invoke_subgraph import (
+    check_no_functionalized_invoke_subgraph,
+)
 from torch_neuronx.neuron_dynamo_backend.fx.pipelines.post_aot_processing_pipeline import (
     post_aot_processing,
 )
@@ -55,6 +65,7 @@ from torch_neuronx.neuron_dynamo_backend.metrics import (
 )
 from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool
 from torch_neuronx.neuron_dynamo_backend.stablehlo_executor import StableHLOInterpreterExecutor
+from torch_neuronx.python_ops.nki_kernels import _flex_document_route as _flex_route
 
 logger = logging.getLogger(__name__)
 _PRESERVE_ACT_INPUT_GRAD_LOCK = threading.RLock()
@@ -642,7 +653,11 @@ def _has_collectives_in_graph(gm: torch.fx.GraphModule) -> bool:
 
     collective_ops = {"all_reduce", "all_gather", "reduce_scatter", "all_to_all"}
 
-    for node in gm.graph.nodes:
+    # Also look in the HOP subgraphs: an outlined invoke_subgraph body, and a cond or
+    # while_loop branch. The runtime must load a NEFF with a collective in any of them
+    # as a collectives model.
+    nodes = (n for m in gm.modules() if isinstance(m, torch.fx.GraphModule) for n in m.graph.nodes)
+    for node in nodes:
         if node.op == "call_function":
             if node.target is nki_kernel_wrapper and node.kwargs.get("has_collectives", False):
                 logger.info("Detected collective NKI kernel")
@@ -656,6 +671,19 @@ def _has_collectives_in_graph(gm: torch.fx.GraphModule) -> bool:
                 return True
 
     return False
+
+
+def _graph_output_devices(gm: torch.fx.GraphModule) -> list[str | None]:
+    """Return the traced device type of each graph output, or ``None`` for a non-tensor."""
+    (output_node,) = gm.graph.find_nodes(op="output")
+    outputs = output_node.args[0]
+    if not isinstance(outputs, list | tuple):
+        outputs = (outputs,)
+    devices = []
+    for out in outputs:
+        val = out.meta.get("val") if isinstance(out, torch.fx.Node) else None
+        devices.append(val.device.type if isinstance(val, torch.Tensor) else None)
+    return devices
 
 
 def _count_compute_nodes(gm: torch.fx.GraphModule) -> int:
@@ -817,6 +845,14 @@ def _is_dynamo_graph_break(gm: torch.fx.GraphModule) -> bool:
     return getattr(reason, "graph_break", False) is True
 
 
+def _eager_flex_graph(gm: torch.fx.GraphModule) -> Callable | None:
+    try:
+        return _flex_route.eager_graph(gm)
+    except Exception as e:
+        logger.warning(f"Compiling the graph: the eager flex_attention check failed: {e}")
+        return None
+
+
 def _is_trivial_graph(gm: torch.fx.GraphModule) -> bool:
     """Check if graph has no computation (only placeholders, output, get_attr).
 
@@ -877,6 +913,8 @@ class _Lowering:
     # Ordered per-pass IO mutations; alias_buffer_map derived from these.
     pass_mutations: list[PassMutations] = field(default_factory=list)
     alias_buffer_map: dict[int, int] = field(default_factory=dict)
+    # neuronx-cc flags of this graph (the "compiler_args" option); a warm load sends them again.
+    compiler_args: str = ""
 
 
 def _make_graph_name(model_name: str) -> str:
@@ -976,6 +1014,9 @@ def _lower_fx_to_stablehlo(
     )
 
     try:
+        # The importer cannot import this form. Raise a clear error, which follows the
+        # eager fallback setting like the other lowering failures.
+        check_no_functionalized_invoke_subgraph(gm)
         stablehlo_mlir, _, io_spec, cast_spec = _compile_fx_to_stablehlo(
             gm,
             example_inputs,
@@ -1006,6 +1047,7 @@ def _lower_stablehlo_to_neff(analysis: _Lowering, *, model_name: str, options=No
     carries; `CompileGraph` accepts either.
     """
     use_tensorizer_backend = options.get("use_tensorizer_backend", False) if options else False
+    analysis.compiler_args = _compiler_args_text(options.get("compiler_args") if options else None)
     compile_graph = CompileGraph(
         analysis.stablehlo_mlir,
         model_name,
@@ -1013,6 +1055,7 @@ def _lower_stablehlo_to_neff(analysis: _Lowering, *, model_name: str, options=No
         analysis.graph_name,
         analysis.has_collectives,
         use_tensorizer=use_tensorizer_backend,
+        compiler_args=analysis.compiler_args,
     )
     analysis.cache_key = compile_graph.compile()
     # WLO weight transforms are not recovered here: for a WLO graph compile() submits async and
@@ -1396,6 +1439,23 @@ def neuron_backend_fx_compiler(
         _record_autocompile_fallback(autocompile_attempt, autocompile_phase, "trivial_graph")
         return make_boxed_func(gm.forward)
 
+    # Graph-level rules of the per-op contract (see op_contract.py): run the graph
+    # through eager dispatch, as eager does for the same values.
+    from torch_neuronx.neuron_dynamo_backend.op_contract import (
+        GRAPH_RULES_BY_NAME,
+        graph_runs_in_eager,
+    )
+
+    eager_rule = graph_runs_in_eager(gm)
+    if eager_rule is not None:
+        logger.log(
+            GRAPH_RULES_BY_NAME[eager_rule].log_level,
+            "Op contract graph rule %s: the graph runs in eager mode, not on the Neuron compiler",
+            eager_rule,
+        )
+        _record_autocompile_fallback(autocompile_attempt, autocompile_phase, "op_contract")
+        return make_boxed_func(gm.forward)
+
     from torch_neuronx.neuron_dynamo_backend.fx.passes.complex_decomposition import (
         maybe_decompose_complex,
     )
@@ -1420,6 +1480,7 @@ def neuron_backend_fx_compiler(
     )
 
     retain_device = os.environ.get("TORCH_NEURONX_RETAIN_DEVICE_MODE", "0") == "1"
+    output_devices = _graph_output_devices(gm) if retain_device else None
 
     # Create a CompilationJob for this compilation using context manager for automatic cleanup
     with compilation_job(op_name=model_name) as job:
@@ -1553,11 +1614,13 @@ def neuron_backend_fx_compiler(
             output_code = NeuronOutputCode(
                 graph_name=model_name,
                 cache_key=low.cache_key,
+                compiler_args=low.compiler_args,
                 hlo_bytes=hlo_bytes_raw,
                 io_spec=low.io_spec,
                 cast_spec=low.cast_spec,
                 has_collectives=low.has_collectives,
                 retain_device=retain_device,
+                output_devices=output_devices,
                 pass_mutations=low.pass_mutations,
                 alias_buffer_map=low.alias_buffer_map,
                 dump_dir=job.get_dump_dir(),
@@ -1782,6 +1845,44 @@ def _preserve_act_input_grad():
                 _aot_autograd.process_inputs = original
 
 
+@contextlib.contextmanager
+def _compiler_args_in_aot_cache_key(options):
+    """Put the compiler_args option of this compile into the AOTAutograd cache key.
+
+    The AOTAutograd cache key holds the graph and torch's own config, not the options of a
+    backend. A hit of the bundled cache gives back the NeuronOutputCode of the entry, with the
+    compiler_args of the entry, and the compiler of this request does not run. The key holds
+    torch.compiler.config.cache_key_tag, so the flags go into that tag for the AOTAutograd call.
+    Without compiler_args the tag, and so the key, does not change.
+
+    Args:
+        options (dict | None): The torch.compile options of this compile.
+    """
+    compiler_args = _compiler_args_text(options.get("compiler_args") if options else None)
+    if not compiler_args:
+        yield
+        return
+    tag = f"{torch.compiler.config.cache_key_tag}|neuron_compiler_args={compiler_args}"
+    with torch.compiler.config.patch(cache_key_tag=tag):
+        yield
+
+
+def _can_save_in_dynamo_package(options) -> bool:
+    """Return False for a graph with compiler_args when caching_precompile is on.
+
+    A Dynamo package is keyed by the function name and first line, and a restore installs its
+    backend entries without a call to this backend, so the package cannot tell two compiler_args
+    apart. Without a serializable compiler the package does not hold the graph, and a later
+    compile of the function compiles it again with the flags of that compile.
+
+    Args:
+        options (dict | None): The torch.compile options of this compile.
+    """
+    if not torch._dynamo.config.caching_precompile:
+        return True
+    return not _compiler_args_text(options.get("compiler_args") if options else None)
+
+
 def _autocompile_partition(
     attempt: _AutoCompileBackendAttempt,
     joint_module: torch.fx.GraphModule,
@@ -1861,12 +1962,20 @@ def _create_neuron_backend(
             options = {}
         options.setdefault("dynamic", False)
 
+        eager_flex = _eager_flex_graph(gm)
+        if eager_flex is not None:
+            logger.info("A flex_attention graph runs eagerly: its calls share the mask metadata.")
+            return eager_flex
+
         if autocompile_attempt is not None and _is_dynamo_graph_break(gm):
             logger.debug("AutoCompile rejected a graph-break segment before AOT")
             _record_autocompile_fallback(autocompile_attempt, "forward", "graph_break")
             return gm.forward
 
+        example_inputs, stored_layout = read_transposed_weights_in_place(gm, example_inputs)
         fallback_gm = gm
+        # A library can register its ops after the backend is created.
+        decomposition_table.update(library_op_decompositions())
         try:
             gm, analysis_results = preprocess_graph(gm)
 
@@ -1882,7 +1991,7 @@ def _create_neuron_backend(
                 autocompile_attempt=autocompile_attempt,
                 autocompile_phase="backward",
             )
-            if autocompile_attempt is None:
+            if autocompile_attempt is None and _can_save_in_dynamo_package(options):
                 # Explicit compilation can use the bundled AOT cache. AutoCompile
                 # needs execution callbacks that cache rehydration cannot restore.
                 from torch_neuronx.neuron_dynamo_backend.cache_artifact import NeuronOutputCode
@@ -1902,8 +2011,8 @@ def _create_neuron_backend(
                     autocompile_attempt,
                 )
             aot_backend = aot_autograd(**aot_kwargs)
-            with _preserve_act_input_grad():
-                return aot_backend(gm, example_inputs)
+            with _preserve_act_input_grad(), _compiler_args_in_aot_cache_key(options):
+                return take_stored_layout(aot_backend(gm, example_inputs), stored_layout)
         except Exception as error:
             if not _autocompile_compile_fallback_enabled(options, autocompile_attempt):
                 raise
@@ -1916,7 +2025,7 @@ def _create_neuron_backend(
                 "forward",
                 "aot_setup",
             )
-            return fallback_gm.forward
+            return take_stored_layout(fallback_gm.forward, stored_layout)
 
     return neuron_backend_wrapper
 

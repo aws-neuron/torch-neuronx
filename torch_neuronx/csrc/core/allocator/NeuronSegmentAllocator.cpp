@@ -7,6 +7,7 @@
 #include <torch_neuronx/csrc/core/metrics/NeuronMetrics.h>
 #include <torch_neuronx/csrc/core/runtime/NRTHandler.h>
 #include <torch_neuronx/csrc/core/runtime/NRTUtils.h>
+#include <torch_neuronx/csrc/core/utils/Environment.h>
 #include <torch_neuronx/csrc/core/utils/NeuronExceptions.h>
 
 #include <algorithm>
@@ -143,10 +144,10 @@ void ApplyOverride(AllocatorConfig& cfg, std::string_view key, std::string_view 
 
 // Parse "a=1048576,b=67108864,..." into a sequence of ApplyOverride calls.
 void ApplyEnvOverrides(AllocatorConfig& cfg) {
-  const char* env = std::getenv(AllocatorConfig::kEnvVarName);
-  if (!env || !*env) return;
+  const auto env = at::neuron::utils::GetEnv(AllocatorConfig::kEnvVarName);
+  if (!env || env->empty()) return;
 
-  std::string_view spec(env);
+  std::string_view spec(*env);
   while (!spec.empty()) {
     auto comma = spec.find(',');
     std::string_view kv = (comma == std::string_view::npos) ? spec : spec.substr(0, comma);
@@ -369,7 +370,17 @@ void NeuronSegmentPool::Free(Block* block) {
                                 " size=", block->size, " is_root=", block->is_root());
 }
 
-Block* NeuronSegmentPool::FindFreeBlock(size_t size) {
+bool NeuronSegmentPool::PredictNrtFailure(size_t requested_size) const {
+  if (requested_size == 0 || nrt_fail_segment_size_.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  size_t fail_size = nrt_fail_segment_size_.load(std::memory_order_relaxed);
+  size_t size = RoundSize(requested_size);
+  return fail_size != 0 && ComputeSegmentSize(size) >= fail_size && !PeekFreeBlock(size);
+}
+
+Block* NeuronSegmentPool::PeekFreeBlock(size_t size) const {
   bool is_small = size < config_.kPoolBoundary;
 
   // Create a search key block on stack
@@ -378,29 +389,32 @@ Block* NeuronSegmentPool::FindFreeBlock(size_t size) {
   search_key.offset = 0;
 
   // Best-fit search within the matching pool.
-  auto& free_set = pools_[is_small ? kSmallPool : kLargePool];
+  const auto& free_set = pools_[is_small ? kSmallPool : kLargePool];
   auto it = free_set.lower_bound(&search_key);
-  if (it != free_set.end()) {
-    Block* block = *it;
-    // Non-split-reuse policy: when a free block is above the
-    // configured split cap (kMaxSplitSizeBytes), reject if the
-    // implied waste exceeds kMaxNonSplitRoundingBytes
-    // and let the caller allocate a fresh segment instead.
-    if (block->size > config_.kMaxSplitSizeBytes &&
-        block->size - size > config_.kMaxNonSplitRoundingBytes) {
-      TORCH_NEURONX_ALLOCATOR_DEBUG(
-          "FindFreeBlock rejecting non-split block: block_size=", block->size, " request=", size,
-          " waste=", block->size - size,
-          " kMaxNonSplitRoundingBytes=", config_.kMaxNonSplitRoundingBytes);
-      return nullptr;
-    }
-    free_set.erase(it);
+  if (it == free_set.end()) return nullptr;
+  Block* block = *it;
+  // Non-split-reuse policy: when a free block is above the
+  // configured split cap (kMaxSplitSizeBytes), reject if the
+  // implied waste exceeds kMaxNonSplitRoundingBytes
+  // and let the caller allocate a fresh segment instead.
+  if (block->size > config_.kMaxSplitSizeBytes &&
+      block->size - size > config_.kMaxNonSplitRoundingBytes) {
+    TORCH_NEURONX_ALLOCATOR_DEBUG("FindFreeBlock rejecting non-split block: block_size=",
+                                  block->size, " request=", size, " waste=", block->size - size,
+                                  " kMaxNonSplitRoundingBytes=", config_.kMaxNonSplitRoundingBytes);
+    return nullptr;
+  }
+  return block;
+}
+
+Block* NeuronSegmentPool::FindFreeBlock(size_t size) {
+  Block* block = PeekFreeBlock(size);
+  if (block) {
+    RemoveFromFreeSet(block);
     TORCH_NEURONX_ALLOCATOR_DEBUG("FindFreeBlock hit size=", block->size);
     at::neuron::metrics::RecordAllocatorCacheHit(device_id_);
-    return block;
   }
-
-  return nullptr;
+  return block;
 }
 
 Block* NeuronSegmentPool::AllocateSegment(size_t size, bool is_small) {
@@ -408,8 +422,18 @@ Block* NeuronSegmentPool::AllocateSegment(size_t size, bool is_small) {
 
   // Throws ExecutionRuntimeException on OOM. The runtime
   // worker's ErrorRecovery catches this for OOM recovery.
-  nrt_tensor_t* raw_tensor = at::neuron::NRTHandler::AllocateTensor(
-      NRT_TENSOR_PLACEMENT_DEVICE, c10_neuron::get_vnc_id(device_id_), segment_size, nullptr);
+  nrt_tensor_t* raw_tensor = nullptr;
+  try {
+    raw_tensor = at::neuron::NRTHandler::AllocateTensor(
+        NRT_TENSOR_PLACEMENT_DEVICE, c10_neuron::get_vnc_id(device_id_), segment_size, nullptr);
+  } catch (const torch_neuronx::ExecutionRuntimeException& e) {
+    if (e.HasNRTStatus() && e.GetNRTStatus() == NRT_RESOURCE &&
+        (nrt_fail_segment_size_ == 0 || segment_size < nrt_fail_segment_size_)) {
+      nrt_fail_segment_size_ = segment_size;
+    }
+    throw;
+  }
+  if (segment_size >= nrt_fail_segment_size_) nrt_fail_segment_size_ = 0;
 
   void* base_addr = at::neuron::nrt::GetTensorVA(raw_tensor);
   if (C10_UNLIKELY(base_addr == nullptr)) {
@@ -562,11 +586,6 @@ void NeuronSegmentPool::EmptyCache() {
 void NeuronSegmentPool::EmptyCacheInternal() {
   TORCH_NEURONX_ALLOCATOR_DEBUG("EmptyCache starting total_blocks=", all_blocks_.size());
 
-  // Clear both pools' free sets
-  for (int i = 0; i < kNumPools; ++i) {
-    pools_[i].clear();
-  }
-
   // Identify root segments that have no active sub-blocks
   std::unordered_set<Block*> freeable_roots;
   {
@@ -583,14 +602,17 @@ void NeuronSegmentPool::EmptyCacheInternal() {
     }
   }
 
-  // Collect every block belonging to a freeable root
+  // Remove only released blocks from the free sets, before their addresses change.
   std::vector<Block*> dead_blocks;
   dead_blocks.reserve(all_blocks_.size());
   for (const auto& bp : all_blocks_) {
     if (freeable_roots.count(bp->root)) {
+      RemoveFromFreeSet(bp.get());
       dead_blocks.push_back(bp.get());
     }
   }
+
+  if (!freeable_roots.empty()) nrt_fail_segment_size_ = 0;
 
   // Release NRT tensors for the freeable roots
   for (Block* root : freeable_roots) {

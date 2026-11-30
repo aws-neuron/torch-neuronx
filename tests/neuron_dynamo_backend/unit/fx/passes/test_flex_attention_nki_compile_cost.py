@@ -301,15 +301,16 @@ def _count_flex_nodes(gm: fx.GraphModule, name: str) -> int:
 def _run_pass(gm, tile_info=None):
     """Run the pass with a fixed tile classification and a recording rewrite.
 
-    tile_info=None makes _maybe_build_tile_info report that it has no tile types.
+    tile_info=None makes _maybe_build_tile_info report that it has no tile types. The real
+    rewrite then declines the node (TestMaskWithoutTileTypes). Here the mocked rewrite only
+    shows that the budget did not bail.
     Returns (PassResult, forward rewrite mock, backward rewrite mock). The rewrites leave
     the graph alone, so the operators survive whether or not the budget fires. The mock
     call counts tell the two cases apart.
     """
-    build_result = (False, None) if tile_info is None else (True, tile_info)
     flex_pass = FlexAttentionNKILowering()
     with (
-        patch.object(FlexAttentionNKILowering, "_maybe_build_tile_info", return_value=build_result),
+        patch.object(FlexAttentionNKILowering, "_maybe_build_tile_info", return_value=tile_info),
         patch.object(
             FlexAttentionNKILowering, "_legalize_flex_forward", return_value=True
         ) as fwd_rewrite,
@@ -546,3 +547,19 @@ class TestCompileBudgetOnBothDirections:
         assert bwd_rewrite.call_count == 0
         assert _count_flex_nodes(result.graph_module, "flex_attention") == 1
         assert _count_flex_nodes(result.graph_module, "flex_attention_backward") == 1
+
+
+class TestMaskWithoutTileTypes:
+    """The kernels need the tile types, so a mask_mod that the host cannot replay is decomposed."""
+
+    @pytest.mark.parametrize("backward", [False, True])
+    def test_the_pass_leaves_the_operator(self, backward):
+        gm = _capture_flex_backward_graph() if backward else _capture_flex_graph()
+        name = "flex_attention_backward" if backward else "flex_attention"
+        with patch(
+            f"{_LOWERING_LOGGER}._generate_tile_types", side_effect=RuntimeError("no host replay")
+        ) as replay:
+            result = FlexAttentionNKILowering()(gm)
+        assert replay.call_count == 1
+        assert result.modified is False
+        assert _count_flex_nodes(result.graph_module, name) == 1

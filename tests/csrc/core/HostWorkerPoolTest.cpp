@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -369,6 +370,58 @@ TEST(HostWorkerPoolTest, ShutdownIsIdempotent) {
   EXPECT_NO_THROW(pool.Shutdown());
 }
 
+// A failed stream rejects a queued host job but still completes its callback.
+TEST(HostWorkerPoolTest, FailedStreamSkipsQueuedHostJobAndCompletes) {
+  std::promise<void> first_started_promise;
+  auto first_started = first_started_promise.get_future();
+  std::promise<void> release_first_promise;
+  auto release_first = release_first_promise.get_future().share();
+  std::atomic<bool> second_ran{false};
+  std::atomic<int> completion_count{0};
+  std::exception_ptr second_error;
+  std::mutex second_error_mutex;
+  CompletionLatch latch;
+
+  auto stream = std::make_shared<StreamImpl>(0, 1);
+  auto first = MakeHostOp("blocked", [&] {
+    first_started_promise.set_value();
+    release_first.wait();
+  });
+  auto second = MakeHostOp("queued", [&] { second_ran.store(true); });
+  first->stream = stream.get();
+  second->stream = stream.get();
+
+  HostWorkerPool pool(
+      /*num_threads=*/1, [&](OperationContext* op, std::exception_ptr error) {
+        if (op == second.get()) {
+          std::lock_guard<std::mutex> lock(second_error_mutex);
+          second_error = error;
+        }
+        completion_count.fetch_add(1);
+        latch.Complete(op);
+      });
+
+  latch.Register(first.get());
+  latch.Register(second.get());
+  pool.Submit(first.get());
+  ASSERT_EQ(first_started.wait_for(2s), std::future_status::ready);
+  pool.Submit(second.get());
+
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream failed."));
+  ASSERT_TRUE(stream->Fail(failure));
+  release_first_promise.set_value();
+
+  latch.ExpectDone(first.get(), 2s, "blocked");
+  latch.ExpectDone(second.get(), 2s, "queued");
+  EXPECT_FALSE(second_ran.load());
+  EXPECT_EQ(completion_count.load(), 2);
+  {
+    std::lock_guard<std::mutex> lock(second_error_mutex);
+    EXPECT_EQ(second_error, failure);
+  }
+  pool.Shutdown();
+}
+
 // ── Constructor argument validation ─────────────────────────────────────────
 TEST(HostWorkerPoolTest, ConstructorRejectsZeroThreads) {
   EXPECT_THROW(HostWorkerPool(0, [](OperationContext*, std::exception_ptr) {}), std::exception);
@@ -383,6 +436,122 @@ TEST(HostWorkerPoolTest, SubmitNullThrows) {
   HostWorkerPool pool(
       /*num_threads=*/1, [](OperationContext*, std::exception_ptr) {});
   EXPECT_THROW(pool.Submit(nullptr), std::exception);
+  pool.Shutdown();
+}
+
+// ── Host progress callback ───────────────────────────────────────────────────
+namespace {
+
+std::atomic<int> g_progress_calls{0};
+std::atomic<int> g_progress_true_left{0};
+
+// Returns true for the first g_progress_true_left calls, which keeps the worker polling.
+bool CountingProgress() {
+  g_progress_calls.fetch_add(1);
+  return g_progress_true_left.fetch_sub(1) > 0;
+}
+
+bool ThrowingProgress() {
+  g_progress_calls.fetch_add(1);
+  throw std::runtime_error("progress failed");
+}
+
+void ResetProgress(int true_calls) {
+  g_progress_calls.store(0);
+  g_progress_true_left.store(true_calls);
+}
+
+bool WaitForProgressCalls(int count, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (g_progress_calls.load() < count) {
+    if (std::chrono::steady_clock::now() > deadline) return false;
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
+
+// Runs one host job to completion, so the worker makes its first progress pass.
+void RunOneJob(HostWorkerPool& pool, CompletionLatch& latch, const std::string& name) {
+  auto op = MakeHostOp(name);
+  latch.Register(op.get());
+  pool.Submit(op.get());
+  latch.ExpectDone(op.get(), 2s, name);
+}
+
+}  // namespace
+
+// The timer passes alone finish the work: no job arrives after the first one.
+TEST(HostWorkerPoolTest, ProgressPollsWithoutJobsWhileCallbackReportsWork) {
+  CompletionLatch latch;
+  HostWorkerPool pool(
+      /*num_threads=*/1, [&](OperationContext* op, std::exception_ptr) { latch.Complete(op); });
+  ResetProgress(/*true_calls=*/5);
+  SetHostProgressFn(&CountingProgress);
+
+  RunOneJob(pool, latch, "kick");
+  // Five passes return true and keep the timer on. The sixth returns false and stops it.
+  ASSERT_TRUE(WaitForProgressCalls(6, 2s)) << "calls=" << g_progress_calls.load();
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(g_progress_calls.load(), 6);
+
+  SetHostProgressFn(nullptr);
+  pool.Shutdown();
+}
+
+TEST(HostWorkerPoolTest, ProgressRunsAfterEachJob) {
+  CompletionLatch latch;
+  HostWorkerPool pool(
+      /*num_threads=*/1, [&](OperationContext* op, std::exception_ptr) { latch.Complete(op); });
+  ResetProgress(/*true_calls=*/0);
+  SetHostProgressFn(&CountingProgress);
+
+  for (int i = 0; i < 3; ++i) RunOneJob(pool, latch, "job" + std::to_string(i));
+  // The pass runs after on_complete_, so wait for it. No timer pass follows a false return.
+  ASSERT_TRUE(WaitForProgressCalls(3, 2s)) << "calls=" << g_progress_calls.load();
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(g_progress_calls.load(), 3);
+
+  SetHostProgressFn(nullptr);
+  pool.Shutdown();
+}
+
+// After SetHostProgressFn(nullptr) returns, no pass calls the old callback.
+TEST(HostWorkerPoolTest, ClearingProgressStopsLaterCalls) {
+  CompletionLatch latch;
+  HostWorkerPool pool(
+      /*num_threads=*/1, [&](OperationContext* op, std::exception_ptr) { latch.Complete(op); });
+  ResetProgress(/*true_calls=*/1 << 30);
+  SetHostProgressFn(&CountingProgress);
+
+  RunOneJob(pool, latch, "kick");
+  ASSERT_TRUE(WaitForProgressCalls(3, 2s)) << "calls=" << g_progress_calls.load();
+  SetHostProgressFn(nullptr);
+  const int calls = g_progress_calls.load();
+  std::this_thread::sleep_for(50ms);
+  RunOneJob(pool, latch, "after_clear");
+  EXPECT_EQ(g_progress_calls.load(), calls);
+
+  pool.Shutdown();
+}
+
+TEST(HostWorkerPoolTest, ThrowingProgressDoesNotStopLaterJobs) {
+  std::atomic<int> ran{0};
+  CompletionLatch latch;
+  HostWorkerPool pool(
+      /*num_threads=*/1, [&](OperationContext* op, std::exception_ptr) { latch.Complete(op); });
+  ResetProgress(/*true_calls=*/0);
+  SetHostProgressFn(&ThrowingProgress);
+
+  for (int i = 0; i < 2; ++i) {
+    auto op = MakeHostOp("job" + std::to_string(i), [&ran] { ran.fetch_add(1); });
+    latch.Register(op.get());
+    pool.Submit(op.get());
+    latch.ExpectDone(op.get(), 2s, "job" + std::to_string(i));
+  }
+  EXPECT_EQ(ran.load(), 2);
+  EXPECT_TRUE(WaitForProgressCalls(2, 2s)) << "calls=" << g_progress_calls.load();
+
+  SetHostProgressFn(nullptr);
   pool.Shutdown();
 }
 

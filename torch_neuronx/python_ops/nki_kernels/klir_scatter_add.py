@@ -30,6 +30,7 @@ def _validate_scatter_add_inputs(input, dim, index, src, num_shards):
         index.shape[0] == k
     ), f"Index and src must have same dimension 0, got index {index.shape[0]}, src {k}"
     assert d == d_src, f"Dimension mismatch: input has {d}, src has {d_src}"
+    assert n <= 2**24, f"input has {n} rows. The kernel supports at most 2**24 rows."
     assert (
         d % num_shards == 0
     ), f"dimension 1 ({d}) must be divisible by num_shards ({num_shards}) for LNC sharding"
@@ -52,8 +53,9 @@ def scatter_add(input, dim, index, src):
         AssertionError: If ranks, dimensions, or launch sharding are unsupported.
 
     Note:
-        Each program owns disjoint columns. Indices within each 128-row tile must be
-        unique because the kernel uses a gather-add-scatter update.
+        Each program owns disjoint columns. Duplicate indices are allowed: rows in a
+        128-row tile that share a target are summed in ``float32`` before the update,
+        and tiles update ``input`` in order.
     """
     k, d = src.shape
 
@@ -62,7 +64,8 @@ def scatter_add(input, dim, index, src):
     _validate_scatter_add_inputs(input, dim, index, src, num_shards)
 
     k_tile_size = nl.tile_size.pmax
-    d_tile_size = nl.tile_size.psum_fmax * 4
+    matmul_n = nl.tile_size.psum_fmax
+    d_tile_size = matmul_n * 4
     num_k_tiles = div_ceil(k, k_tile_size)
 
     # LNC Sharding: shard over dimension 1 to avoid write conflicts
@@ -70,15 +73,26 @@ def scatter_add(input, dim, index, src):
     d_offset = shard_id * d_per_shard
     num_d_tiles_per_shard = div_ceil(d_per_shard, d_tile_size)
 
-    for k_tile_idx in nl.affine_range(num_k_tiles):
+    for k_tile_idx in nl.sequential_range(num_k_tiles):
         k_valid = min(k_tile_size, k - k_tile_idx * k_tile_size)
+        k_offset = k_tile_idx * k_tile_size
 
         # Load index tile
         idx_tile = nl.ndarray((k_valid, 1), dtype=index.dtype, buffer=nl.sbuf)
         nisa.dma_copy(
             dst=idx_tile,
-            src=index.ap(pattern=[[1, k_valid], [1, 1]], offset=k_tile_idx * k_tile_size),
+            src=index.ap(pattern=[[1, k_valid], [1, 1]], offset=k_offset),
         )
+
+        # same[i, j] = 1 when rows i and j of the tile have the same target.
+        idx_cols = nl.ndarray((k_valid, k_valid), dtype=index.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=idx_cols, src=index.ap(pattern=[[0, k_valid], [1, k_valid]], offset=k_offset)
+        )
+        idx_f = nl.ndarray((k_valid, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=idx_f, src=idx_tile)
+        same = nl.ndarray((k_valid, k_valid), dtype=src.dtype, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=same, data=idx_cols, op0=nl.equal, operand0=idx_f)
 
         for local_d_tile_idx in nl.affine_range(num_d_tiles_per_shard):
             d_tile_offset = d_offset + local_d_tile_idx * d_tile_size
@@ -106,9 +120,22 @@ def scatter_add(input, dim, index, src):
                 ),
             )
 
-            # Add in SBUF
+            # Duplicate rows all get their group sum, so their writes agree.
             result_tile = nl.ndarray((k_valid, d_valid), dtype=input.dtype, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=result_tile, data1=existing_tile, data2=src_tile, op=nl.add)
+            for n_offset in range(0, d_valid, matmul_n):
+                n_valid = min(matmul_n, d_valid - n_offset)
+                merged = nl.ndarray((k_valid, n_valid), dtype=nl.float32, buffer=nl.psum)
+                nisa.nc_matmul(
+                    dst=merged,
+                    stationary=same,
+                    moving=src_tile[0:k_valid, n_offset : n_offset + n_valid],
+                )
+                nisa.tensor_tensor(
+                    dst=result_tile[0:k_valid, n_offset : n_offset + n_valid],
+                    data1=existing_tile[0:k_valid, n_offset : n_offset + n_valid],
+                    data2=merged,
+                    op=nl.add,
+                )
 
             # Scatter write back
             nisa.dma_copy(

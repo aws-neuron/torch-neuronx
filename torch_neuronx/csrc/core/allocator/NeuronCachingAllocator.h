@@ -93,6 +93,9 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
 namespace lazy {
 // Bind physical memory to a lazy allocation VA.
 void AllocBind(void* ptr, size_t size, int device_id);
+// Return true if AllocBind(ptr, size) is expected to fail with NRT_RESOURCE.
+// See NeuronSegmentPool::PredictNrtFailure.
+bool PredictAllocFailure(void* ptr, size_t size, int device_id);
 // Release physical memory for a lazy allocation VA.
 void DeallocRelease(void* ptr, size_t size, int device_id, c10::StreamId stream_id);
 // Largest single physical binding observed (bytes).

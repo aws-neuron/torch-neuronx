@@ -26,24 +26,35 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 logger = logging.getLogger(__name__)
 
 
+# Default cap on shape-registry entries swept per op. The single source for the
+# test suites. The workflow input default in _reusable-vertical-tests.yml must
+# match this value.
+DEFAULT_MAX_SHAPES_PER_OP = 6
+
+
 # ── Worst-case ranking when aggregating per-shape statuses into one CSV row ──
 
 STATUS_RANK = {
-    # Eager-path statuses
+    # Clean results.
     "runs_on_neuron": 0,
-    "cpu_fallback": 2,
-    # Compile-path statuses
     "supported": 0,
-    "graph_break": 2,
-    # Shared (both paths)
-    "no_input_sample": 1,
-    # Sample is invalid
-    "invalid_sample": 1,
-    "unresolved": 2,
-    "failed_lowering": 3,
-    # Cold compile ran past the time limit (see compile_time_limit). Ranks as a
-    # hard gap so one timed-out shape marks the whole op.
-    "compile_timeout": 3,
+    # A runtime device fault (NRT execution error), not an op property. Rank it
+    # just above a clean result but below every real gap. A transient fault on an
+    # otherwise-clean op then surfaces in the aggregation, so flakiness is
+    # visible, but a real gap on another shape still wins and is never masked.
+    # The gate fails an infra_error op that is not a known gap. The op was not tested.
+    "infra_error": 1,
+    # No sample built, or the sample was invalid.
+    "no_input_sample": 2,
+    "invalid_sample": 2,
+    # Ran, but not fully on Neuron.
+    "cpu_fallback": 3,
+    "graph_break": 3,
+    "unresolved": 3,
+    # Hard gaps. A cold compile that ran past the time limit (see
+    # compile_time_limit) ranks here so one timed-out shape marks the whole op.
+    "failed_lowering": 4,
+    "compile_timeout": 4,
 }
 
 
@@ -52,6 +63,34 @@ STATUS_RANK = {
 # xdist worker for the rest of the run. The limit bounds one compile so the run
 # continues. Set NEURON_COMPILE_TIMEOUT_S=0 to disable the limit.
 COMPILE_TIMEOUT_S = int(os.environ.get("NEURON_COMPILE_TIMEOUT_S", "600"))
+
+# Ops whose cold compile takes 10-18 minutes under the gate's load (trn2, 11/3: igammac 1086 s,
+# unfold_copy.out 1026 s; the same op can take a third of that in a quiet run). They get a longer
+# limit, so that load does not decide whether they are tested.
+SLOW_COMPILE_TIMEOUT_S = 1800
+SLOW_COMPILE_OPS = frozenset(
+    {
+        "aten::igamma",
+        "aten::igamma_",
+        "aten::igamma.out",
+        "aten::igammac",
+        "aten::igammac_",
+        "aten::igammac.out",
+        "aten::special_gammainc",
+        "aten::special_gammainc.out",
+        "aten::special_gammaincc",
+        "aten::special_gammaincc.out",
+        "aten::unfold_copy",
+        "aten::unfold_copy.out",
+    }
+)
+
+
+def compile_timeout_for(op_name: str) -> int:
+    """Return the cold-compile limit for ``op_name``. A limit of 0 (no limit) stays 0."""
+    if COMPILE_TIMEOUT_S > 0 and op_name in SLOW_COMPILE_OPS:
+        return max(COMPILE_TIMEOUT_S, SLOW_COMPILE_TIMEOUT_S)
+    return COMPILE_TIMEOUT_S
 
 
 class CompileTimeoutError(Exception):
@@ -299,6 +338,15 @@ def gate_enabled() -> bool:
     return os.environ.get("NEURON_COVERAGE_GATE", "") == "1"
 
 
+def fail_device_fault(op_name: str, error: str) -> None:
+    """Gate: fail an op that a device fault stopped. A skip would hide the untested op."""
+    pytest.fail(
+        f"{op_name}: device fault, the op was not tested ({error}). Rerun the gate. If the op "
+        "faults again on a healthy device, add it to the known gaps with a ticket.",
+        pytrace=False,
+    )
+
+
 # ── Exception classification ────────────────────────────────────────────────
 
 
@@ -314,6 +362,9 @@ def classify_error(exc_str: str) -> str:
       - ``"pending_registry"`` — the test supplied inputs incompatible with
                                  the op's schema (type mismatch, wrong arg
                                  count, etc.); the op itself may still work.
+      - ``"infra_error"``      — a runtime device fault (NRT execution or model
+                                 scheduling error). A host or core problem, not
+                                 an op property.
 
     The returned label is an error *cause*, not a test-path status. Callers
     map cause → status in their own vocabulary (e.g. eager path maps
@@ -335,6 +386,12 @@ def classify_error(exc_str: str) -> str:
         return "failed_lowering"
     if "Compilation error occurred on Neuron" in exc_str:
         return "failed_lowering"
+    # A runtime execution fault poisons the worker's NRT context, so later ops
+    # on the same worker fail the same way. Not an op property. The coverage run
+    # forks each op into its own process to stop the fault from crossing ops.
+    # This rank keeps a clean sibling shape ahead of the fault in the aggregation.
+    if "NRT Execution error" in exc_str or "NRT model scheduling failed" in exc_str:
+        return "infra_error"
     if "only supports CPU" in exc_str:
         return "unsupported"
     # Type mismatches from wrong sample inputs — not a real failure
@@ -418,25 +475,6 @@ def count_input_elems(sample) -> int:
     except Exception as e:
         logger.debug("count_input_elems failed: %s", e)
         return 0
-
-
-def sample_inputs_have_nan(sample) -> bool:
-    """Return True if a positional float input tensor holds a NaN.
-
-    Scan ``sample.input`` and each positional arg. This is the same scope as
-    ``count_input_elems``. Do not scan kwargs. The write-alias ``out=`` slot is
-    an uninitialized buffer, and its bytes can read as NaN. A NaN input makes
-    the correctness compare not meaningful, so the caller skips that check.
-    """
-    try:
-        for t in (sample.input, *sample.args):
-            items = t if isinstance(t, list | tuple) else (t,)
-            for x in items:
-                if isinstance(x, torch.Tensor) and x.is_floating_point() and torch.isnan(x).any():
-                    return True
-    except Exception as e:
-        logger.debug("sample_inputs_have_nan failed: %s", e)
-    return False
 
 
 def probe_output_meta(op, sample):

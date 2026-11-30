@@ -6,7 +6,10 @@ _apply_precompile_patches gating logic.
 """
 
 import dataclasses
+import os
 import pickle
+import sys
+from typing import NamedTuple
 from unittest.mock import patch
 
 import pytest
@@ -20,9 +23,12 @@ from torch_neuronx.neuron_dynamo_backend.cache_artifact import (
     _install_fsdp_module_restore,
     _install_fsdp_module_type_rebuild,
     _install_guarded_function_reducer,
+    _install_inlined_source_dedup,
     _install_per_rank_package_dir,
     _install_process_group_reducer,
+    _install_pytree_registry_guard_drop,
     _install_transport_reducer,
+    _install_unnamed_scope_binding,
     _rebuild_process_group,
     _rebuild_unresolved,
     _resolve_package_element,
@@ -140,6 +146,17 @@ class TestNeuronOutputCode:
             oc._ensure_neff_loaded()
             mock_compile.assert_called_once_with("key123", b"embedded", False, wlo=False)
             mock_hlo_get.assert_not_called()
+
+    def test_ensure_neff_loaded_sends_compiler_args_again(self):
+        """A warm load must compile with the graph flags that the tagged cache key names."""
+        oc = self._make_output_code(
+            cache_key="key123|cc=abc", compiler_args="-O1", hlo_bytes=b"embedded"
+        )
+        with patch("torch_neuronx._C.compile_graph") as mock_compile:
+            oc._ensure_neff_loaded()
+        mock_compile.assert_called_once_with(
+            "key123|cc=abc", b"embedded", False, wlo=False, compiler_args="-O1"
+        )
 
     def test_ensure_neff_loaded_falls_back_to_hlo_cache(self):
         """_ensure_neff_loaded should fall back to HLO cache when hlo_bytes is empty.
@@ -300,6 +317,11 @@ class TestLoadGuardsStateTracingFix:
 class TestResolvePackageElement:
     """Per-rank package directory element from the environment."""
 
+    @pytest.fixture(autouse=True)
+    def _no_local_rank(self, monkeypatch):
+        monkeypatch.delenv("LOCAL_RANK", raising=False)
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+
     def test_cores(self, monkeypatch):
         monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "8,9")
         assert _resolve_package_element() == "cores_8_9"
@@ -311,6 +333,55 @@ class TestResolvePackageElement:
 
     def test_cores_range(self, monkeypatch):
         monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-3")
+        assert _resolve_package_element() == "cores_0_3"
+
+    @pytest.mark.parametrize(
+        ("visible_cores", "local_rank", "expected"),
+        [("0-7", 3, "cores_3"), ("8-15", 2, "cores_10"), ("4,5, 6", 2, "cores_6")],
+    )
+    def test_full_range_uses_local_rank_core(
+        self, monkeypatch, visible_cores, local_rank, expected
+    ):
+        """Before process-group init the element is the core the rank will get."""
+        monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", visible_cores)
+        monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        assert _resolve_package_element() == expected
+
+    @pytest.mark.parametrize("visible_cores", ["0-7", None])
+    def test_lookup_and_save_use_one_dir(self, monkeypatch, visible_cores):
+        """Import-time lookup and the save after resolve_visible_cores match."""
+        from torch_neuronx.distributed.backend import resolve_visible_cores
+
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        for local_rank in range(8):
+            monkeypatch.setenv("RANK", str(local_rank))
+            if visible_cores is None:
+                monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+            else:
+                monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", visible_cores)
+            monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+            at_import = _resolve_package_element()
+            resolve_visible_cores(os.environ.get("NEURON_RT_VISIBLE_CORES"), local_rank)
+            assert os.environ["NEURON_RT_VISIBLE_CORES"] == str(local_rank)
+            assert _resolve_package_element() == at_import == f"cores_{local_rank}"
+
+    def test_single_core_ignores_local_rank(self, monkeypatch):
+        monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "5")
+        monkeypatch.setenv("LOCAL_RANK", "2")
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        assert _resolve_package_element() == "cores_5"
+
+    def test_range_without_local_world_size_keeps_range(self, monkeypatch):
+        """Without LOCAL_WORLD_SIZE the process group picks the core another way."""
+        monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-7")
+        monkeypatch.setenv("LOCAL_RANK", "3")
+        assert _resolve_package_element() == "cores_0_7"
+
+    def test_local_rank_past_range_keeps_range(self, monkeypatch):
+        monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-3")
+        monkeypatch.setenv("LOCAL_RANK", "4")
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
         assert _resolve_package_element() == "cores_0_3"
 
     def test_rank_fallback(self, monkeypatch):
@@ -740,3 +811,228 @@ class TestInstallBuiltinsDictShare:
         fake = SimpleNamespace(global_scope=scope)
         name = OutputGraph.install_builtins_dict_in_fglobals(fake)
         assert name == "__builtins_dict___0"
+
+
+class _Request(NamedTuple):
+    lse: bool = False
+    max_scores: bool = False
+
+
+def _scale_by_request(x):
+    return x.sin() * (2 if _Request(lse=True).lse else 3)
+
+
+def _flatten_and_sum(x):
+    leaves, _ = torch.utils._pytree.tree_flatten({"a": x, "b": [x, x]})
+    return sum(leaf.sin() for leaf in leaves)
+
+
+@dataclasses.dataclass
+class _RegisteredLater:
+    value: int
+
+
+def _flex_with_aux(x):
+    from torch.nn.attention.flex_attention import AuxRequest, flex_attention
+
+    q = x.view(1, 1, 4, 1).expand(1, 1, 4, 8).contiguous()
+    out, aux = flex_attention(q, q, q, return_aux=AuxRequest(lse=True))
+    return out.sum() + aux.lse.sum()
+
+
+class TestInstallUnnamedScopeBinding:
+    """A package of a frame that inlines a NamedTuple constructor serves in a fresh process."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_dynamo(self, monkeypatch):
+        import torch._dynamo.guards as dynamo_guards
+        import torch._dynamo.package as dynamo_package
+        from torch._dynamo.symbolic_convert import InliningInstructionTranslator
+
+        for owner, name in (
+            (InliningInstructionTranslator, "get_globals_source_and_value"),
+            (dynamo_guards, "pickle_guards_state"),
+            (dynamo_package, "load_guard_manager"),
+        ):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+        torch._dynamo.reset()
+        with torch._dynamo.config.patch(caching_precompile=True):
+            yield
+        torch._dynamo.reset()
+
+    def _save(self, fn, path, x):
+        from torch._dynamo.package import CompilePackage, DiskDynamoStore, load_guards_state
+
+        package = CompilePackage(fn)
+        torch._dynamo.optimize(backend="eager", package=package)(fn)(x)
+        keys = {
+            key
+            for entry in package.cache_entry().codes
+            for guarded in entry.guarded_codes
+            for key in load_guards_state(guarded.guards_state).output_graph.global_scope
+            if key.startswith("___unnamed_scope")
+        }
+        store = DiskDynamoStore()
+        for backend_id, backend in package.cached_backends.items():
+            store.record_eager_backend(backend_id, backend)
+        store.save_package(package, path)
+        return keys
+
+    def _serve_in_fresh_process(self, fn, path, keys, x, after_install=None):
+        """Install the package with no key bound, as in a new process, and call it."""
+        from torch._dynamo.package import DiskDynamoStore
+
+        torch._dynamo.reset()
+        for key in keys:
+            fn.__globals__.pop(key, None)
+        package, backends = DiskDynamoStore().load_package(fn, path)
+        compiled = torch._dynamo.optimize(package=package)(fn)
+        package.install(backends)
+        if after_install is not None:
+            after_install()
+        expected = fn(x)
+        try:
+            with torch.compiler.set_stance("fail_on_recompile"):
+                torch.testing.assert_close(compiled(x), expected)
+        finally:
+            package.uninstall()
+            for key in keys:
+                fn.__globals__.pop(key, None)
+
+    @pytest.mark.parametrize("fn", [_scale_by_request, _flex_with_aux])
+    def test_package_serves_without_recompile(self, fn, tmp_path):
+        _install_unnamed_scope_binding()
+        x = torch.randn(4)
+        keys = self._save(fn, str(tmp_path / "pkg"), x)
+        assert keys
+        self._serve_in_fresh_process(fn, str(tmp_path / "pkg"), keys, x)
+
+    def test_package_serves_after_a_later_pytree_registration(self, tmp_path):
+        """A pytree type registered after torch.compile() does not reject the entry."""
+        import torch.utils._pytree as pytree
+
+        _install_unnamed_scope_binding()
+        _install_pytree_registry_guard_drop()
+        x = torch.randn(4)
+        self._save(_flatten_and_sum, str(tmp_path / "pkg"), x)
+        try:
+            self._serve_in_fresh_process(
+                _flatten_and_sum,
+                str(tmp_path / "pkg"),
+                set(),
+                x,
+                after_install=lambda: pytree.register_dataclass(_RegisteredLater),
+            )
+        finally:
+            if _RegisteredLater in pytree.SUPPORTED_NODES:
+                pytree._deregister_pytree_node(_RegisteredLater)
+
+
+def _inlined_a(x):
+    return x + 1
+
+
+def _inlined_b(x):
+    return x * 2
+
+
+def _inlined_c(x):
+    return x - 3
+
+
+class TestInstallInlinedSourceDedup:
+    @pytest.fixture
+    def package(self, monkeypatch):
+        from torch._dynamo.package import CompilePackage, SourceInfo
+
+        monkeypatch.setattr(CompilePackage, "add_inlined_source", CompilePackage.add_inlined_source)
+        _install_inlined_source_dedup()
+        added = []
+        original_add_code = SourceInfo.add_code
+
+        def add_code(self, code):
+            added.append(code)
+            return original_add_code(self, code)
+
+        monkeypatch.setattr(SourceInfo, "add_code", add_code)
+        return CompilePackage(_inlined_a), added
+
+    def test_records_each_code_once(self, package):
+        from torch._dynamo.package import SourceInfo
+
+        pkg, added = package
+        a, b, c = _inlined_a.__code__, _inlined_b.__code__, _inlined_c.__code__
+        with pkg.code_context(a):
+            pkg.add_inlined_source([b, c, b, b, c])
+            pkg.add_inlined_source([c, b])
+        assert added == [b, c]
+
+        expected = SourceInfo(inlined_sources=set())
+        expected.add_code(b)
+        expected.add_code(c)
+        assert pkg._source_info.inlined_sources == expected.inlined_sources
+
+    def test_equal_code_from_two_modules_records_both(self, package, tmp_path, monkeypatch):
+        import importlib
+
+        src = "def f(x):\n    return x + 1\n"
+        for name in ("_dedup_mod_a", "_dedup_mod_b"):
+            (tmp_path / f"{name}.py").write_text(src)
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        mod_a = importlib.import_module("_dedup_mod_a")
+        mod_b = importlib.import_module("_dedup_mod_b")
+        a, b = mod_a.f.__code__, mod_b.f.__code__
+        assert a == b and a is not b
+
+        pkg, added = package
+        with pkg.code_context(_inlined_a.__code__):
+            pkg.add_inlined_source([a, b, a, b])
+        assert len(added) == 2
+        assert added[0] is a and added[1] is b
+        modules = {s.module for s in pkg._source_info.inlined_sources}
+        assert modules == {"_dedup_mod_a", "_dedup_mod_b"}
+
+    def test_new_source_info_records_again(self, package):
+        from torch._dynamo.package import SourceInfo
+
+        pkg, added = package
+        b = _inlined_b.__code__
+        with pkg.code_context(_inlined_a.__code__):
+            pkg.add_inlined_source([b])
+            pkg._source_info = SourceInfo(inlined_sources=set())
+            pkg.add_inlined_source([b])
+        assert added == [b, b]
+        assert len(pkg._source_info.inlined_sources) == 1
+
+    def test_bypassed_entry_does_not_mark_codes(self, package):
+        pkg, added = package
+        b = _inlined_b.__code__
+        with pkg.code_context(_inlined_a.__code__):
+            pkg.bypass_current_entry()
+            pkg.add_inlined_source([b])
+            assert added == []
+            pkg._current_entry.bypassed = False
+            pkg.add_inlined_source([b])
+        assert added == [b]
+
+    def test_no_current_entry_still_raises(self, package):
+        pkg, _ = package
+        with pytest.raises(AssertionError, match="_current_entry is not set"):
+            pkg.add_inlined_source([_inlined_b.__code__])
+
+    def test_forwards_extra_args(self, monkeypatch):
+        from torch._dynamo.package import CompilePackage
+
+        calls = []
+
+        def fake_original(self, sources, *args, **kwargs):
+            calls.append((list(sources), args, kwargs))
+
+        monkeypatch.setattr(CompilePackage, "add_inlined_source", fake_original)
+        _install_inlined_source_dedup()
+        pkg = CompilePackage(_inlined_a)
+        b = _inlined_b.__code__
+        with pkg.code_context(_inlined_a.__code__):
+            pkg.add_inlined_source([b, b], "extra", flag=True)
+        assert calls == [([b], ("extra",), {"flag": True})]

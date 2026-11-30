@@ -112,6 +112,7 @@ struct NeuronGuardImpl final : public c10::impl::DeviceGuardImplInterface {
 
   void synchronizeDevice(const c10::DeviceIndex device_index) const override {
     at::neuron::synchronize(device_index);
+    at::neuron::synchronize_off_stream(device_index);
   }
 
   void recordDataPtrOnStream(const c10::DataPtr& data_ptr,
@@ -139,7 +140,9 @@ struct NeuronGuardImpl final : public c10::impl::DeviceGuardImplInterface {
     TORCH_INTERNAL_ASSERT(stream.device_type() == c10::DeviceType::PrivateUse1);
     // Create a new NeuronEvent if needed
     if (*event == nullptr) {
-      bool enable_timing = (flag == c10::EventFlag::PYTORCH_DEFAULT);
+      // torch.Event(enable_timing=True) passes BACKEND_DEFAULT, the default passes
+      // PYTORCH_DEFAULT (torch/csrc/Event.cpp), as CUDAGuardImpl reads it.
+      bool enable_timing = (flag == c10::EventFlag::BACKEND_DEFAULT);
       *event = new at::neuron::NeuronEvent(enable_timing);
     }
     // Record the event on the stream

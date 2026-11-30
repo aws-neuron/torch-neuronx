@@ -54,6 +54,44 @@ class TestNKIRegistryAddKernel:
         assert idx1 == idx2
         assert len(registry.id_to_kernel) == 1
 
+    def test_same_kernel_with_other_alias_flag_gets_new_index(self, registry):
+        # A flag-off registration must not hide a later flag-on registration.
+        kernel = _make_mock_kernel()
+        idx_off = registry.add_kernel(kernel, ["x"])
+        idx_on = registry.add_kernel(kernel, ["x"], alias_outputs_in_place=True)
+        assert idx_off != idx_on
+        assert registry.get_alias_outputs_in_place(idx_off) is False
+        assert registry.get_alias_outputs_in_place(idx_on) is True
+        assert registry.add_kernel(kernel, ["x"], alias_outputs_in_place=True) == idx_on
+
+
+class TestRegisterKernelAliasFlag:
+    @pytest.fixture(autouse=True)
+    def _plain_kernel(self, monkeypatch, isolated_kernel_registry):
+        monkeypatch.setattr(nki_hop, "TorchNativeKernel", lambda func, **kwargs: ("kernel", func))
+        monkeypatch.setattr(nki_hop, "get_platform_target", lambda: "trn2")
+
+    def _register(self, **kwargs):
+        idx = nki_hop.register_kernel_to_torch(len, {}, ["x"], {}, **kwargs)
+        return nki_hop.kernel_registry.get_alias_outputs_in_place(idx)
+
+    def test_default_is_off(self):
+        assert self._register() is False
+
+    def test_inherits_value_of_enclosing_nki_op(self):
+        token = nki_hop._alias_outputs_in_place.set(True)
+        try:
+            assert self._register() is True
+        finally:
+            nki_hop._alias_outputs_in_place.reset(token)
+
+    def test_explicit_value_overrides_enclosing_nki_op(self):
+        token = nki_hop._alias_outputs_in_place.set(True)
+        try:
+            assert self._register(alias_outputs_in_place=False) is False
+        finally:
+            nki_hop._alias_outputs_in_place.reset(token)
+
 
 class TestNKIRegistryGetKernel:
     def test_get_kernel_returns_registered_kernel(self, registry):

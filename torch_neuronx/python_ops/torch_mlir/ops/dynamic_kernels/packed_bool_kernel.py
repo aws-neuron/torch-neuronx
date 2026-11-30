@@ -41,7 +41,7 @@ def make_packed_bool_kernel(alu_op):
         Args:
             input_a (tensor): First ``[m_static, hidden]`` int16 HBM view.
             input_b (tensor): Second ``[m_static, hidden]`` int16 HBM view.
-            ctrl (tensor): Full-tile count and backward-aligned tail row.
+            ctrl (tensor): Row controls from ``_ctrl_tensor``.
             alu_op (object, optional): Default-bound NKI bitwise ALU operation. Defaults to
                 the operation supplied to ``make_packed_bool_kernel``.
 

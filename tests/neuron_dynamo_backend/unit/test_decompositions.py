@@ -6,6 +6,7 @@ Unit tests for neuron_dynamo_backend decompositions module
 
 import itertools
 import math
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -107,6 +108,30 @@ class TestDecompositionTable:
         assert torch.ops.aten.bmm.dtype in decompositions.neuron_decompositions
         assert callable(decompositions.neuron_decompositions[torch.ops.aten.bmm.dtype])
 
+    def test_cross_entropy_compile_decompositions_registered(self):
+        """The compile table lowers cross_entropy_loss and its backward to the chunked kernels."""
+        table = decompositions.get_compile_decomposition_table()
+        assert (
+            table[torch.ops.aten.cross_entropy_loss.default]
+            is decompositions._cross_entropy_loss_decomp
+        )
+        assert (
+            table[torch.ops.aten.cross_entropy_loss_backward.default]
+            is decompositions._cross_entropy_loss_backward_decomp
+        )
+        assert (
+            table[torch.ops.nki_kernels.bounds_check_mask.default]
+            is decompositions._bounds_check_mask_decomp
+        )
+
+    def test_flex_sinks_compile_decompositions_registered(self):
+        """The compile table lowers the flex_attention sinks ops to the attention kernels."""
+        from torch_neuronx.neuron_dynamo_backend.fx.passes import flex_attention_sinks as fs
+
+        table = decompositions.get_compile_decomposition_table()
+        assert table[fs.FLEX_SINKS_FWD] is fs.flex_sinks_fwd_decomp
+        assert table[fs.FLEX_SINKS_BWD] is fs.flex_sinks_bwd_decomp
+
     @pytest.mark.parametrize(
         "op",
         [
@@ -119,6 +144,8 @@ class TestDecompositionTable:
             torch.ops.aten.max_unpool2d.default,
             torch.ops.aten.unfold_copy.default,
             torch.ops.aten.split_with_sizes_copy.default,
+            torch.ops.aten.unbind_copy.int,
+            torch.ops.aten.unbind_copy.int_out,
             torch.ops.aten._adaptive_avg_pool2d.default,
             # Upsample forward ops covered by PyTorch builtins.
             # Registering the functional packet registers .default and .vec.
@@ -895,6 +922,131 @@ class TestBmmDtypeDecomposition:
         torch.testing.assert_close(result, expected)
 
 
+class TestScaledMmRouting:
+    """aten._scaled_mm and aten._scaled_mm_v2 decompose to the same recipe paths."""
+
+    MX = int(torch.nn.functional.ScalingType.BlockWise1x32)
+    TENSORWISE = int(torch.nn.functional.ScalingType.TensorWise)
+    NO_SWIZZLE = int(torch.nn.functional.SwizzleType.NO_SWIZZLE)
+
+    @pytest.fixture(autouse=True)
+    def _trn3(self, monkeypatch):
+        """Run as on Trn3, so that the MXFP8 cases pass the platform check on any host."""
+        from torch_neuronx import utils
+
+        monkeypatch.setattr(utils, "get_platform_target", lambda: "trn3")
+
+    @staticmethod
+    def _targets(fn, *args):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(
+            fn, decomposition_table=decompositions.get_decomposition_table(), tracing_mode="fake"
+        )(*args)
+        return [n for n in gm.graph.nodes if n.op == "call_function"]
+
+    @staticmethod
+    def _mx_operands(m=64, k=256, n=128):
+        a = torch.randn(m, k).to(torch.float8_e4m3fn)
+        b = torch.randn(n, k).to(torch.float8_e4m3fn).t()
+        scale_a = torch.ones(m, k // 32).to(torch.float8_e8m0fnu)
+        scale_b = torch.ones(n, k // 32).to(torch.float8_e8m0fnu)
+        return a, b, scale_a, scale_b
+
+    def _v2(self, recipe, with_bias=False, swizzle=None):
+        swizzle = [self.NO_SWIZZLE] if swizzle is None else swizzle
+
+        def fn(a, b, scale_a, scale_b, *bias):
+            return torch.ops.aten._scaled_mm_v2(
+                a, b, [scale_a], [recipe], swizzle, [scale_b], [recipe], swizzle,
+                bias[0] if with_bias else None, torch.bfloat16, [], False,
+            )  # fmt: skip
+
+        return fn
+
+    @pytest.mark.parametrize("k", [0, 32, 64, 96, 160, 224, 256, 384, 800])
+    def test_mxfp8_v1_and_v2_emit_mxfp8_scaled_mm(self, k):
+        def v1(a, b, scale_a, scale_b):
+            return torch.ops.aten._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
+
+        for fn in (v1, self._v2(self.MX)):
+            targets = [n.target for n in self._targets(fn, *self._mx_operands(k=k))]
+            assert torch.ops.neuron.mxfp8_scaled_mm.default in targets
+            assert torch.ops.aten._scaled_mm_v2.default not in targets
+
+    def test_mxfp8_bias_is_added_in_float32(self):
+        bias = torch.randn(128, dtype=torch.bfloat16)
+        nodes = self._targets(self._v2(self.MX, with_bias=True), *self._mx_operands(), bias)
+        (mx,) = [n for n in nodes if n.target == torch.ops.neuron.mxfp8_scaled_mm.default]
+        assert mx.args[4] == torch.float32
+
+    @pytest.mark.parametrize("shape", [(128, 1), (1, 1, 128)])
+    def test_mxfp8_rejects_bias_shape(self, shape):
+        """MXFP8 uses the tensorwise bias rule: [N] or [1, N]."""
+        from torch_neuronx.python_ops.scaled_mm import check_mxfp8
+
+        bias = torch.zeros(shape, dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match=r"Bias must have shape \[128\] or \[1, 128\]"):
+            check_mxfp8(*self._mx_operands(), bias, torch.bfloat16)
+
+    @pytest.mark.parametrize(
+        "out_dtype, match",
+        [
+            (None, "out_dtype=None"),
+            (torch.float8_e4m3fn, "out_dtype=torch.float8_e4m3fn"),
+            (torch.float16, "out_dtype=torch.float16"),
+        ],
+    )
+    def test_mxfp8_rejects_out_dtype(self, out_dtype, match):
+        from torch_neuronx.python_ops.scaled_mm import check_mxfp8
+
+        with pytest.raises(NotImplementedError, match=match):
+            check_mxfp8(*self._mx_operands(), None, out_dtype)
+
+    @pytest.mark.parametrize("swizzle", [None, []], ids=["no_swizzle", "default_swizzle"])
+    def test_tensorwise_v2_does_not_emit_mxfp8_scaled_mm(self, swizzle):
+        """F.scaled_mm passes an empty swizzle list by default. TensorWise accepts it."""
+        a = torch.randn(16, 32).to(torch.float8_e5m2)
+        b = torch.randn(32, 8).to(torch.float8_e5m2)
+        one = torch.ones(1)
+        fn = self._v2(self.TENSORWISE, swizzle=swizzle)
+        targets = [n.target for n in self._targets(fn, a, b, one, one)]
+        assert torch.ops.neuron.mxfp8_scaled_mm.default not in targets
+        assert torch.ops.aten._scaled_mm_v2.default not in targets
+        assert torch.ops.aten.mm.default in targets
+
+    @pytest.mark.parametrize("contraction_dim", [[0, 1], [1], [1, 1]])
+    def test_non_default_contraction_dim_raises_upstream_error(self, contraction_dim):
+        """Neuron raises the upstream ValueError, so the upstream contraction_dim test passes."""
+        from torch_neuronx.python_ops.scaled_mm import check_scaled_mm_v2
+
+        a = torch.randn(32, 32).to(torch.float8_e4m3fn)
+        b = torch.randn(32, 32).to(torch.float8_e4m3fn).t()
+        one = torch.ones(())
+        with pytest.raises(ValueError, match="only supports contraction_dim"):
+            check_scaled_mm_v2(
+                a, b, [one], [self.TENSORWISE], [], [one], [self.TENSORWISE], [],
+                None, torch.bfloat16, contraction_dim,
+            )  # fmt: skip
+
+    def test_mxfp8_scaled_mm_cpu_reference(self):
+        """The CPU impl dequantizes the 32-element blocks and multiplies in float32."""
+        torch.manual_seed(0)
+        m, k, n = 4, 64, 8
+        a = torch.randn(m, k).to(torch.float8_e4m3fn)
+        b = torch.randn(k, n).to(torch.float8_e5m2)
+        exponents_a = torch.randint(124, 130, (m, k // 32), dtype=torch.uint8)
+        exponents_b = torch.randint(124, 130, (n, k // 32), dtype=torch.uint8)
+        scale_a = exponents_a.view(torch.float8_e8m0fnu)
+        scale_b = exponents_b.view(torch.float8_e8m0fnu)
+        out = torch.ops.neuron.mxfp8_scaled_mm(a, b, scale_a, scale_b, torch.bfloat16)
+        factor_a = torch.exp2(exponents_a.float() - 127).repeat_interleave(32, dim=1)
+        factor_b = torch.exp2(exponents_b.float() - 127).repeat_interleave(32, dim=1)
+        expected = (a.float() * factor_a) @ (b.float() * factor_b.t())
+        assert out.dtype == torch.bfloat16 and out.shape == (m, n)
+        torch.testing.assert_close(out, expected.to(torch.bfloat16), rtol=0, atol=0)
+
+
 class TestOrmqrDecomposition:
     """Test the ormqr decomposition (reflector reconstruction + matmul)."""
 
@@ -1491,6 +1643,40 @@ class TestClampPromotionDecompositionE2E:
         torch.testing.assert_close(result.cpu().float(), expected.float(), rtol=1e-2, atol=1e-3)
 
 
+class TestChannelShuffleDecomposition:
+    """Test the compile-only channel_shuffle decomposition (upstream get_decompositions)."""
+
+    @pytest.mark.parametrize(
+        "shape,groups",
+        [
+            ((2, 6, 4, 4), 3),  # the E2E shape
+            ((2, 6, 5), 2),
+        ],
+    )
+    def test_channel_shuffle_decomp_matches_reference(self, shape, groups):
+        op = torch.ops.aten.channel_shuffle.default
+        assert op not in decompositions.neuron_decompositions
+        x = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+        result = decompositions.get_compile_decomposition_table()[op](x, groups)
+        torch.testing.assert_close(result, torch.nn.functional.channel_shuffle(x, groups))
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestChannelShuffleDecompositionE2E:
+    """Compile channel_shuffle end-to-end on Neuron (6 channels, 3 groups)."""
+
+    def test_channel_shuffle_e2e(self):
+        torch.manual_seed(42)
+        x_cpu = torch.randn(2, 6, 4, 4)
+
+        def fn(x):
+            return torch.nn.functional.channel_shuffle(x, 3)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(x_cpu))
+
+
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestAminmaxDecompositionE2E:
     """E2E tests for aminmax decomposition"""
@@ -1631,6 +1817,161 @@ class TestNllLoss2dForwardDecompositionE2E:
 
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestCrossEntropyLossDecompositionE2E:
+    """E2E tests for cross_entropy_loss and cross_entropy_loss_backward decompositions"""
+
+    @pytest.mark.parametrize(
+        "shape,prob_target,kwargs",
+        [
+            ((8, 10), False, {}),
+            ((8, 10), False, {"reduction": "none"}),
+            ((8, 10), False, {"reduction": "sum"}),
+            ((8, 10), False, {"ignore_index": 3}),
+            ((8, 10), False, {"label_smoothing": 0.1}),
+            ((8, 10), False, {"weight": True}),
+            ((8, 10), True, {}),
+            ((2, 5, 3, 4), False, {}),
+            ((7,), False, {}),
+            ((16, 9000), False, {"reduction": "sum", "ignore_index": 0}),
+        ],
+        ids=[
+            "mean",
+            "none",
+            "sum",
+            "ignore_index",
+            "label_smoothing",
+            "weight",
+            "prob_target",
+            "spatial",
+            "no_batch",
+            "multi_chunk",
+        ],
+    )
+    def test_cross_entropy_e2e(self, shape, prob_target, kwargs):
+        torch.manual_seed(42)
+        kwargs = dict(kwargs)
+        n_classes = shape[1] if len(shape) > 1 else shape[0]
+        weight_cpu = torch.rand(n_classes) if kwargs.pop("weight", False) else None
+        if prob_target:
+            target_cpu = torch.randn(shape).softmax(dim=1)
+        else:
+            target_cpu = torch.randint(
+                0, n_classes, shape[:1] + shape[2:] if len(shape) > 1 else ()
+            )
+
+        def fn(x, target, weight):
+            return torch.nn.functional.cross_entropy(x, target, weight=weight, **kwargs).sum()
+
+        # fullgraph=True fails on a graph break. A break would run the loss eager.
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = torch.randn(shape, requires_grad=True)
+        x_neuron = x_cpu.detach().clone().to("neuron").requires_grad_(True)
+        weight_neuron = None if weight_cpu is None else weight_cpu.to("neuron")
+
+        loss_cpu = fn(x_cpu, target_cpu, weight_cpu)
+        loss_neuron = compiled_fn(x_neuron, target_cpu.to("neuron"), weight_neuron)
+        loss_cpu.backward()
+        loss_neuron.backward()
+        torch.testing.assert_close(
+            loss_neuron.detach().cpu(), loss_cpu.detach(), rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("n", [1, 8])
+    def test_cross_entropy_linear_grads_e2e(self, n):
+        """Compile a Linear and the loss in one graph and check the Linear gradients.
+
+        The loss gradient goes into the Linear backward in the same NEFF. A miscompile of
+        that path gave wrong weight and input gradients with a correct bias gradient.
+        """
+        torch.manual_seed(0)
+        w_cpu = torch.randn(10, 1408) * 0.02
+        b_cpu = torch.zeros(10)
+        h_cpu = torch.randn(n, 1408)
+        target_cpu = torch.randint(0, 10, (n,))
+
+        def fn(h, w, b, target):
+            return torch.nn.functional.cross_entropy(torch.nn.functional.linear(h, w, b), target)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
+        grads = {}
+        for device, f in (("cpu", fn), ("neuron", compiled_fn)):
+            h, w, b = (t.detach().to(device).requires_grad_() for t in (h_cpu, w_cpu, b_cpu))
+            f(h, w, b, target_cpu.to(device)).backward()
+            grads[device] = [h.grad.cpu(), w.grad.cpu(), b.grad.cpu()]
+        for got, ref in zip(grads["neuron"], grads["cpu"], strict=False):
+            torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    def test_cross_entropy_bf16_autocast_e2e(self):
+        """Autocast runs the compiled loss in fp32 for bf16 logits."""
+        torch.manual_seed(42)
+
+        def fn(x, target):
+            return torch.nn.functional.cross_entropy(x, target, label_smoothing=0.1)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = torch.randn(32, 5000).to(torch.bfloat16).requires_grad_(True)
+        target_cpu = torch.randint(0, 5000, (32,))
+        x_neuron = x_cpu.detach().clone().to("neuron").requires_grad_(True)
+
+        with torch.autocast("neuron", dtype=torch.bfloat16):
+            loss_neuron = compiled_fn(x_neuron, target_cpu.to("neuron"))
+        loss_neuron.backward()
+        loss_cpu = fn(x_cpu.float(), target_cpu)
+        loss_cpu.backward()
+
+        assert loss_neuron.dtype == torch.float32
+        assert x_neuron.grad.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            loss_neuron.detach().cpu(), loss_cpu.detach(), rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            x_neuron.grad.float().cpu(), x_cpu.grad.float(), rtol=1e-2, atol=1e-2
+        )
+
+    def test_cross_entropy_saves_only_logits(self):
+        """The forward graph saves one (N, V) tensor for the backward: the logits.
+
+        A log_softmax + nll_loss lowering also saves the (N, V) log-softmax, and its
+        backward builds an (N, V) one-hot. That ran out of memory at large vocab sizes.
+        """
+        from torch._dynamo.backends.common import aot_autograd
+
+        graphs = {}
+
+        def fw_compiler(gm, example_inputs):
+            graphs["fwd"] = gm
+            return gm.forward
+
+        def bw_compiler(gm, example_inputs):
+            graphs["bwd"] = gm
+            return gm.forward
+
+        backend = aot_autograd(
+            fw_compiler=fw_compiler,
+            bw_compiler=bw_compiler,
+            decompositions=decompositions.get_compile_decomposition_table(),
+        )
+
+        def fn(x, target):
+            return torch.nn.functional.cross_entropy(x.float(), target)
+
+        n, v = 8, 9000
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        x = torch.randn(n, v, dtype=torch.bfloat16).to("neuron").requires_grad_(True)
+        compiled_fn(x, torch.randint(0, v, (n,)).to("neuron")).backward()
+
+        outputs = graphs["fwd"].graph.find_nodes(op="output")[0].args[0]
+        saved_nv = [o for o in outputs if o is not None and o.meta["val"].numel() == n * v]
+        assert len(saved_nv) == 1
+        assert saved_nv[0].meta["val"].dtype == torch.float32
+        for gm in graphs.values():
+            targets = {str(node.target) for node in gm.graph.nodes}
+            assert not any("log_softmax" in t or "nll_loss" in t for t in targets), targets
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestMaxUnpool2dDecompositionE2E:
     """E2E tests for max_unpool2d decomposition"""
 
@@ -1681,6 +2022,31 @@ class TestSplitWithSizesCopyDecompositionE2E:
         x_cpu = torch.randn(4, 8)
         result = compiled_fn(x_cpu.to("neuron"))
         torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestUnbindCopyDecompositionE2E:
+    """E2E tests for unbind_copy decomposition"""
+
+    def test_unbind_copy_e2e(self):
+        def fn(x):
+            parts = torch.unbind_copy(x, dim=1)
+            return parts[0] + 2 * parts[1] + 3 * parts[2]
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        x_cpu = torch.randn(4, 3)
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=1e-4, atol=1e-4)
+
+    def test_unbind_copy_out_e2e(self):
+        def fn(x, out):
+            torch.unbind_copy(x, out=out)
+
+        x_cpu = torch.eye(3)
+        out = tuple(torch.zeros(3, device="neuron") for _ in range(3))
+        torch.compile(fn, backend="neuron", fullgraph=True)(x_cpu.to("neuron"), out)
+        for got, ref in zip(out, torch.unbind(x_cpu), strict=True):
+            torch.testing.assert_close(got.cpu(), ref)
 
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
@@ -2898,14 +3264,67 @@ class TestSliceBackwardDecomposition:
         assert ours is not NotImplemented
         torch.testing.assert_close(ours, reference)
 
-    def test_fallback_for_non_unit_step(self):
-        """Strided slices use zeros + slice_scatter and must match PyTorch's reference."""
-        torch.manual_seed(42)
-        # x[0:6:2, :] selects rows 0, 2, 4 -> grad shape (3, 6)
-        grad_output = torch.randn(3, 6)
-        ours = decompositions.slice_backward_decomposition(grad_output, [6, 6], 0, 0, 6, 2)
-        reference = torch.ops.aten.slice_backward(grad_output, [6, 6], 0, 0, 6, 2)
-        torch.testing.assert_close(ours, reference)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.bool])
+    def test_strided_matches_pytorch(self, dtype):
+        """Strided slices must match PyTorch for clamped, empty, and uneven bounds."""
+        big = sys.maxsize
+        for input_sizes, dim, start, end, step in itertools.product(
+            [[7], [0], [1], [3, 5], [4, 0, 3], [2, 1, 9]],
+            [0, -1],
+            [-big, -3, 0, 1, 4, 8, big],
+            [-big, -1, 0, 3, 5, 9, big],
+            [2, 3, 7, 10, 10**7],
+        ):
+            grad_shape = torch.ops.aten.slice(torch.empty(input_sizes), dim, start, end, step).shape
+            grad_output = (torch.randn(grad_shape) * 4).to(dtype)
+            args = (input_sizes, dim, start, end, step)
+            ours = decompositions.slice_backward_decomposition(grad_output, *args)
+            reference = torch.ops.aten.slice_backward(grad_output, *args)
+            assert ours.dtype == reference.dtype
+            torch.testing.assert_close(ours, reference, rtol=0, atol=0, msg=str(args))
+
+    def test_strided_non_contiguous_grad(self):
+        grad_output = torch.randn(6, 8).t()
+        ours = decompositions.slice_backward_decomposition(grad_output, [8, 17], 1, 1, 100, 3)
+        reference = torch.ops.aten.slice_backward(grad_output, [8, 17], 1, 1, 100, 3)
+        torch.testing.assert_close(ours, reference, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("start", [0, 1])
+    def test_strided_avoids_scatter(self, start):
+        """A static strided slice must trace to pads, without scatter."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        grad_output = torch.randn(4, 720)
+        gm = make_fx(
+            lambda g: decompositions.slice_backward_decomposition(
+                g, [4, 1440], -1, start, sys.maxsize, 2
+            )
+        )(grad_output)
+        targets = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
+        assert not any("scatter" in t for t in targets), targets
+        assert "aten.constant_pad_nd.default" in targets
+
+    def test_strided_outer_dim_keeps_slice_scatter(self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(lambda g: decompositions.slice_backward_decomposition(g, [8, 6], 0, 1, 8, 2))(
+            torch.randn(4, 6)
+        )
+        targets = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
+        assert "aten.slice_scatter.default" in targets, targets
+
+    def test_strided_large_step_pads_once(self):
+        """A step larger than the slice span must not build a step-wide intermediate."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(
+            lambda g: decompositions.slice_backward_decomposition(
+                g, [4, 1440], 1, 3, sys.maxsize, 10**7
+            )
+        )(torch.randn(4, 1))
+        pads = [n for n in gm.graph.nodes if n.target == torch.ops.aten.constant_pad_nd.default]
+        assert len(pads) == 1
+        assert tuple(pads[0].meta["val"].shape) == (4, 1440)
 
     def test_not_in_default_decomposition_table(self):
         """slice_backward must NOT use PyTorch's default — that produces stablehlo.scatter."""
@@ -2998,6 +3417,25 @@ class TestSliceBackwardDecompositionE2E:
         loss_neuron.backward()
 
         torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_slice_backward_interleaved_halves(self, dtype):
+        """The backward of x[..., ::2] and x[..., 1::2] must match CPU."""
+        torch.manual_seed(42)
+
+        def swiglu_like(x):
+            return (x[..., ::2] * torch.sigmoid(x[..., 1::2])).sum()
+
+        compiled_fn = torch.compile(swiglu_like, backend="neuron", fullgraph=True)
+
+        x_cpu = torch.randn(64, 1440, dtype=dtype, requires_grad=True)
+        x_neuron = x_cpu.detach().clone().to("neuron").requires_grad_(True)
+
+        swiglu_like(x_cpu).backward()
+        compiled_fn(x_neuron).backward()
+
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=tol, atol=tol)
 
     def test_slice_backward_negative_indices(self):
         """Test slice_backward with negative indices"""
@@ -3593,12 +4031,7 @@ class TestHistcDecompositionE2E:
         expected = torch.histc(input_tensor, bins=5, min=0, max=0)
         torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
-    # bfloat16 omitted: bf16's ~7-bit mantissa can quantize values near a bin
-    # boundary differently between this decomposition's
-    # `(input - min) / bin_width` arithmetic and torch.histc's reference,
-    # producing off-by-one bin counts that are impossible to align with any
-    # tolerance.
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_histc_dtypes(self, dtype):
         """Test histc with various dtypes"""
         torch.manual_seed(42)
@@ -3608,9 +4041,56 @@ class TestHistcDecompositionE2E:
         # histc returns the same dtype as the input
         assert result.dtype == dtype
         assert expected.dtype == dtype
-        rtol = 1e-2 if dtype == torch.float16 else 1e-4
-        atol = 1e-2 if dtype == torch.float16 else 1e-4
-        torch.testing.assert_close(result, expected, rtol=rtol, atol=atol)
+        assert torch.equal(result, expected)
+
+    @pytest.mark.parametrize(
+        "dtype, bins",
+        [(torch.float16, 100), (torch.bfloat16, 100), (torch.bfloat16, 257), (torch.float16, 2049)],
+    )
+    def test_histc_low_precision_bin_edges(self, dtype, bins):
+        """Values next to a bin edge land in the CPU bin after per-step rounding, also when
+        ``bins`` itself rounds in the input dtype."""
+        x = (torch.rand(2000, generator=torch.Generator().manual_seed(0)) * 18 - 9).to(dtype)
+        result = decompositions.histc_decomposition(x, bins=bins, min=-10, max=0)
+        assert torch.equal(result, torch.histc(x, bins=bins, min=-10, max=0))
+
+    @pytest.mark.parametrize("shape", [(4, 8), (2, 3, 5)])
+    def test_histc_flattens_input(self, shape):
+        """Multi-dimensional input is counted like its flattened values."""
+        x = torch.randn(shape, generator=torch.Generator().manual_seed(0))
+        result = decompositions.histc_decomposition(x, bins=6, min=-2, max=2)
+        assert result.shape == (6,)
+        assert torch.equal(result, torch.histc(x, bins=6, min=-2, max=2))
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    def test_histc_identical_values_expand_by_one(self, dtype):
+        """An all-equal input widens the range by 1 on each side, as ATen does."""
+        x = torch.full((5,), 3.0, dtype=dtype)
+        for bins in (2, 3, 4):
+            result = decompositions.histc_decomposition(x, bins=bins)
+            assert result.dtype == dtype
+            assert torch.equal(result, torch.histc(x, bins=bins))
+        explicit = decompositions.histc_decomposition(
+            torch.tensor([2.0, 2.5, 4.0]), bins=4, min=3, max=3
+        )
+        assert torch.equal(
+            explicit, torch.histc(torch.tensor([2.0, 2.5, 4.0]), bins=4, min=3, max=3)
+        )
+
+    @pytest.mark.parametrize(
+        "x, lo, hi",
+        [
+            ([0.0, 1.0], float("-inf"), 0.0),
+            ([0.0, 1.0], 0.0, float("nan")),
+        ],
+    )
+    def test_histc_non_finite_range_raises(self, x, lo, hi):
+        """An explicit range that is not finite raises the ATen error."""
+        x = torch.tensor(x)
+        with pytest.raises(RuntimeError, match=r"torch.histc: range of \[.*\] is not finite"):
+            torch.histc(x, bins=4, min=lo, max=hi)
+        with pytest.raises(RuntimeError, match=r"torch.histc: range of \[.*\] is not finite"):
+            decompositions.histc_decomposition(x, bins=4, min=lo, max=hi)
 
     @pytest.mark.parametrize("bins", [1, 5, 10, 20, 100])
     def test_histc_various_bins(self, bins):
@@ -3661,14 +4141,16 @@ class TestHistcDecompositionE2E:
         ],
     )
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-    def test_histc_e2e(self, shape, dtype):
+    @pytest.mark.parametrize("min_val,max_val", [(0, 0), (-1, 1)])
+    def test_histc_e2e(self, shape, dtype, min_val, max_val):
         """Test histc accuracy via torch.compile with neuron backend"""
         torch.manual_seed(42)
 
         def histc_fn(x):
-            return torch.histc(x, bins=10)
+            return torch.histc(x, bins=10, min=min_val, max=max_val)
 
-        compiled_fn = torch.compile(histc_fn, backend="neuron")
+        # fullgraph: an eager fallback would hide a failed lowering
+        compiled_fn = torch.compile(histc_fn, backend="neuron", fullgraph=True)
 
         x_cpu = torch.randn(shape, dtype=dtype)
         x_neuron = x_cpu.detach().clone().to("neuron")
@@ -5746,6 +6228,36 @@ class TestLerpDecompositionE2E:
         result = compiled_fn(start.to("neuron"), end.to("neuron"))
         torch.testing.assert_close(result.cpu(), fn(start, end), rtol=1e-4, atol=1e-4)
 
+    def test_lerp_float64_scalar_weight_e2e(self):
+        """The scalar weight becomes a 0-d float64 constant in the graph."""
+        torch.manual_seed(42)
+
+        def fn(start, end):
+            return torch.lerp(start, end, 0.4)
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        start = torch.randn(5, 5, dtype=torch.float64)
+        end = torch.randn(5, 5, dtype=torch.float64)
+        result = compiled_fn(start.to("neuron"), end.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(start, end))
+
+    def test_lerp_float64_scalar_weight_backward_e2e(self):
+        torch.manual_seed(42)
+
+        def fn(start, end):
+            return torch.lerp(start, end, 0.4).sum()
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        start = torch.randn(5, 5, dtype=torch.float64, requires_grad=True)
+        end = torch.randn(5, 5, dtype=torch.float64, requires_grad=True)
+        start_n = start.detach().clone().to("neuron").requires_grad_(True)
+        end_n = end.detach().clone().to("neuron").requires_grad_(True)
+
+        fn(start, end).backward()
+        compiled_fn(start_n, end_n).backward()
+        torch.testing.assert_close(start_n.grad.cpu(), start.grad)
+        torch.testing.assert_close(end_n.grad.cpu(), end.grad)
+
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestSiluDecompositionE2E:
@@ -6336,6 +6848,83 @@ class TestGeluBackwardDecompositionE2E:
         compiled_fn(x_neuron).backward()
         torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("approximate", ["none", "tanh"])
+    def test_gelu_backward_compile_matches_cpu(self, dtype, approximate):
+        x_cpu = torch.cat([torch.linspace(-10, 10, 801), torch.tensor([0.0, -0.0, 1e4, -1e4])])
+        x_cpu = x_cpu.to(dtype).requires_grad_()
+        grad = torch.linspace(-2, 2, x_cpu.numel()).to(dtype)
+        x_neuron = x_cpu.detach().to("neuron").requires_grad_()
+
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(
+            lambda t: torch.nn.functional.gelu(t, approximate=approximate),
+            backend="neuron",
+            fullgraph=True,
+        )
+        compiled_fn(x_neuron).backward(grad.to("neuron"))
+        torch.nn.functional.gelu(x_cpu, approximate=approximate).backward(grad)
+        torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad)
+
+    @pytest.mark.parametrize(
+        "dtype,low,rtol,atol",
+        [
+            (torch.float32, -6.0, 1e-4, 0.0),
+            (torch.bfloat16, -6.0, 1.6e-2, 0.0),
+            (torch.float16, -5.0, 2e-3, 6e-8),
+        ],
+    )
+    def test_gelu_backward_tanh_negative_tail_compile(self, dtype, low, rtol, atol):
+        x = torch.linspace(low, -3, 769).to(dtype)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.gelu_backward(grad.double(), x.double(), approximate="tanh")
+
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(
+            lambda g, t: torch.ops.aten.gelu_backward(g, t, approximate="tanh"),
+            backend="neuron",
+            fullgraph=True,
+        )
+        with torch.no_grad():
+            result = compiled_fn(grad.to("neuron"), x.to("neuron")).cpu()
+        assert bool((result != 0).all())
+        torch.testing.assert_close(result, expected.to(dtype), rtol=rtol, atol=atol)
+
+
+class TestGeluBackwardTanhDecomposition:
+    """CPU checks of the tanh gelu_backward decomposition and its routing."""
+
+    def test_exact_mode_routes_to_custom_call(self):
+        decomp = decompositions.neuron_decompositions[torch.ops.aten.gelu_backward.default]
+        x = torch.randn(8)
+        assert decomp(torch.ones_like(x), x, "none") is NotImplemented
+
+    @pytest.mark.parametrize(
+        "dtype,rtol,atol",
+        [
+            (torch.float32, 1e-4, 1e-7),
+            (torch.bfloat16, 1.6e-2, 1e-7),
+            (torch.float16, 2e-3, 6e-8),
+        ],
+    )
+    def test_tanh_matches_float64_reference(self, dtype, rtol, atol):
+        decomp = decompositions.neuron_decompositions[torch.ops.aten.gelu_backward.default]
+        x = torch.cat([torch.linspace(-6, 6, 4801), torch.tensor([0.0, -0.0, 1e4, -1e4])])
+        x = x.to(dtype)
+        grad = torch.linspace(-2, 2, x.numel()).to(dtype)
+        expected = torch.ops.aten.gelu_backward(grad.double(), x.double(), approximate="tanh")
+        result = decomp(grad, x, "tanh")
+        assert result.dtype == dtype
+        torch.testing.assert_close(result, expected.to(dtype), rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_tanh_edge_values_match_cpu(self, dtype):
+        decomp = decompositions.neuron_decompositions[torch.ops.aten.gelu_backward.default]
+        x = torch.tensor([float("inf"), float("-inf"), float("nan"), 0.0, -0.0], dtype=dtype)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.gelu_backward(grad, x, approximate="tanh")
+        torch.testing.assert_close(decomp(grad, x, "tanh"), expected, equal_nan=True)
+
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestThresholdBackwardDecompositionE2E:
@@ -6355,6 +6944,40 @@ class TestThresholdBackwardDecompositionE2E:
         fn(x_cpu).backward()
         compiled_fn(x_neuron).backward()
         torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=1e-4, atol=1e-4)
+
+    def test_backward_nan_input_e2e(self):
+        """A NaN input keeps its gradient: CPU uses x <= threshold ? 0 : grad."""
+
+        def fn(x):
+            return torch.nn.functional.threshold(x, 0.0, 0.0)
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        values = [float("nan"), -1.0, 0.0, 2.0, float("inf"), -float("inf")]
+        grad = torch.arange(1.0, len(values) + 1)
+        x_cpu = torch.tensor(values, requires_grad=True)
+        x_neuron = torch.tensor(values, device="neuron", requires_grad=True)
+
+        fn(x_cpu).backward(grad)
+        compiled_fn(x_neuron).backward(grad.to("neuron"))
+        torch.testing.assert_close(x_neuron.grad.cpu(), x_cpu.grad, rtol=0, atol=0)
+
+    def test_grad_input_variant_e2e(self):
+        """The grad_input (out=) overload decomposes too, and writes the out tensor."""
+        from torch_neuronx.neuron_dynamo_backend.decompositions import neuron_decompositions
+
+        assert torch.ops.aten.threshold_backward.grad_input in neuron_decompositions
+
+        def fn(grad, x, out):
+            return torch.ops.aten.threshold_backward.grad_input(grad, x, 0.0, grad_input=out)
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        x = torch.tensor([float("nan"), -1.0, 0.0, 2.0, float("inf"), -float("inf")])
+        grad = torch.arange(1.0, x.numel() + 1)
+        expected = torch.ops.aten.threshold_backward(grad, x, 0.0)
+        out = torch.empty(x.numel(), device="neuron")
+        result = compiled_fn(grad.to("neuron"), x.to("neuron"), out)
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
@@ -7280,6 +7903,51 @@ class TestAllDimsDecompositionE2E:
 
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestSoftshrinkDecompositionE2E:
+    """E2E tests for aten.softshrink through torch-mlir's DecomposeAtenSoftshrinkOp.
+
+    PyTorch decomposes the functional op in Python before torch-mlir sees it, so
+    these tests use the .out overload, which functionalization turns into
+    aten.softshrink.default after that point.
+    """
+
+    VALUES = (-3.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 3.0)
+    SPECIALS = (float("nan"), float("inf"), -float("inf"))
+
+    @staticmethod
+    def _run_out(x, lambd):
+        # Each case recompiles fn; reset so dynamo never hits its recompile
+        # limit and silently falls back to eager (CPU fallback) for later cases.
+        torch._dynamo.reset()
+
+        def fn(x, out):
+            return torch.ops.aten.softshrink.out(x, lambd, out=out)
+
+        compiled_fn = torch.compile(fn, backend="neuron")
+        out = torch.empty_like(x, device="neuron")
+        with torch.no_grad():
+            result = compiled_fn(x.to("neuron"), out)
+        return result.cpu(), out.cpu()
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("lambd", [0.5, 1.0, 0.0, 2.0, 1, 2])
+    def test_out_matches_cpu(self, lambd, dtype):
+        """x < -lambd gives x + lambd, NaN stays NaN, and an int lambd lowers."""
+        x = torch.tensor(self.VALUES + self.SPECIALS, dtype=dtype)
+        expected = torch.nn.functional.softshrink(x, lambd)
+        result, out = self._run_out(x, lambd)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_out_random_matches_cpu(self):
+        torch.manual_seed(0)
+        x = torch.randn(256, 512) * 3
+        expected = torch.nn.functional.softshrink(x, 1.0)
+        result, _ = self._run_out(x, 1.0)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestShrinkBackwardDecompositionsE2E:
     """E2E tests for hardshrink/softshrink backward via torch.compile(backend='neuron').
 
@@ -7459,6 +8127,93 @@ class TestScatterReduceDecompositionE2E:
         expected = fn(x_cpu, index_cpu)
         result = compiled_fn(x_cpu.to("neuron"), index_cpu.to("neuron"))
         torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+
+class TestScatterReduceTwoDecomposition:
+    """scatter_reduce with amax, amin or prod: the dense and the sorted path both match ATen."""
+
+    @pytest.mark.parametrize("dense_pairs", [1 << 22, 0], ids=["dense", "sorted"])
+    @pytest.mark.parametrize("reduce", ["amax", "amin", "prod"])
+    @pytest.mark.parametrize("include_self", [True, False])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+    @pytest.mark.parametrize(
+        "shape,index_shape,dim",
+        [((10, 5), (8, 5), 0), ((10, 5), (8, 3), 0), ((3, 9, 4), (3, 7, 4), 1), ((7,), (20,), 0)],
+    )
+    def test_matches_aten(
+        self, monkeypatch, dense_pairs, reduce, include_self, dtype, shape, index_shape, dim
+    ):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        monkeypatch.setattr(decompositions, "_DENSE_SCATTER_PAIRS", dense_pairs)
+        torch.manual_seed(0)
+        if dtype.is_floating_point:
+            x, src = torch.randn(shape), torch.randn(index_shape)
+        else:
+            x, src = (
+                torch.randint(-3, 4, shape, dtype=dtype),
+                torch.randint(-3, 4, index_shape, dtype=dtype),
+            )
+        index = torch.randint(0, shape[dim], index_shape)
+
+        def fn(a, i, u):
+            return torch.scatter_reduce(a, dim, i, u, reduce, include_self=include_self)
+
+        gm = make_fx(fn, decomposition_table=decompositions.get_compile_decomposition_table())(
+            x, index, src
+        )
+        assert "scatter_reduce" not in str(gm.graph)
+        torch.testing.assert_close(gm(x, index, src), fn(x, index, src))
+
+    @pytest.mark.parametrize("reduce", ["amax", "prod"])
+    @pytest.mark.parametrize("include_self", [True, False])
+    def test_sorted_path_chunks_long_inputs(self, monkeypatch, reduce, include_self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        monkeypatch.setattr(decompositions, "_DENSE_SCATTER_PAIRS", 0)
+        monkeypatch.setattr(decompositions, "_MAX_SORT_LEN", 8)
+        torch.manual_seed(0)
+        x, index, src = torch.randn(6, 4), torch.randint(0, 6, (30, 4)), torch.randn(30, 4)
+
+        def fn(a, i, u):
+            return torch.scatter_reduce(a, 0, i, u, reduce, include_self=include_self)
+
+        table = decompositions.get_compile_decomposition_table()
+        gm = make_fx(fn, decomposition_table=table)(x, index, src)
+        torch.testing.assert_close(gm(x, index, src), fn(x, index, src))
+
+    @pytest.mark.parametrize("reduce", ["sum", "mean"])
+    def test_sum_and_mean_keep_the_direct_lowering(self, reduce):
+        x, index, src = torch.randn(10, 5), torch.randint(0, 10, (8, 5)), torch.randn(8, 5)
+        assert (
+            decompositions.scatter_reduce_two_decomposition(x, 0, index, src, reduce)
+            is NotImplemented
+        )
+
+
+@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+class TestScatterReduceTwoDecompositionE2E:
+    """scatter_reduce with amax, amin or prod and repeated indices, through torch.compile."""
+
+    @pytest.mark.parametrize("reduce", ["amax", "amin", "prod"])
+    @pytest.mark.parametrize(
+        "shape,index_shape", [((10, 5), (8, 5)), ((256, 64), (4096, 64))], ids=["dense", "sorted"]
+    )
+    def test_scatter_reduce_e2e(self, reduce, shape, index_shape):
+        torch.manual_seed(0)
+        x, index, src = (
+            torch.randn(shape),
+            torch.randint(0, shape[0], index_shape),
+            torch.randn(index_shape),
+        )
+
+        def fn(a, i, u):
+            return torch.scatter_reduce(a, 0, i, u, reduce, include_self=True)
+
+        result = torch.compile(fn, backend="neuron")(
+            x.to("neuron"), index.to("neuron"), src.to("neuron")
+        )
+        torch.testing.assert_close(result.cpu(), fn(x, index, src), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
@@ -8532,6 +9287,35 @@ class TestMaskedScatterDecomposition:
         got = decompositions.masked_scatter_decomposition(self, mask, source)
         torch.testing.assert_close(got, expected)
 
+    def test_backward_empty_grad(self):
+        grad = torch.zeros(0, 4)
+        for mask in (torch.zeros(0, 4, dtype=torch.bool), torch.zeros(0, 1, dtype=torch.bool)):
+            got = decompositions.masked_scatter_backward_decomposition(grad, mask, [5])
+            torch.testing.assert_close(got, torch.zeros(5))
+
+    @pytest.mark.parametrize("expand", [False, True], ids=["unsqueeze", "expand"])
+    @pytest.mark.parametrize("onehot_max", [1 << 24, 0])  # 0 forces the index_add path
+    @pytest.mark.parametrize("shape", [(4, 8), (2, 5, 6), (1, 7, 3)])
+    def test_row_mask_matches_cpu_reference(self, shape, onehot_max, expand, monkeypatch):
+        monkeypatch.setattr(decompositions, "_ROW_ONEHOT_MAX_NUMEL", onehot_max)
+        torch.manual_seed(0)
+        mask = torch.rand(*shape[:-1], 1) > 0.5
+        if expand:
+            mask = mask.expand(shape)
+        self = torch.randn(shape)
+        source = torch.randn(int(mask.sum()) * shape[-1] + 5)
+        grad = torch.randn(shape)
+        sizes = list(source.shape)
+
+        torch.testing.assert_close(
+            decompositions.masked_scatter_decomposition(self, mask, source),
+            torch.masked_scatter(self, mask, source),
+        )
+        torch.testing.assert_close(
+            decompositions.masked_scatter_backward_decomposition(grad, mask, sizes),
+            torch.ops.aten.masked_scatter_backward(grad, mask.expand(shape), sizes),
+        )
+
 
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestMaskedScatterDecompositionE2E:
@@ -8878,3 +9662,343 @@ class TestSdpaDecompositionMatchesEager:
             assert gradient.abs().sum() > 0.0
         for actual_grad, expected_grad in zip(actual[:3], expected[:3], strict=True):
             torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
+_EMBEDDING_BAG_CONFIGS = [
+    pytest.param(0, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], -1, id="sum"),
+    pytest.param(
+        0, True, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], -1, id="sum-psw"
+    ),
+    pytest.param(1, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], -1, id="mean"),
+    pytest.param(2, False, False, 50, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 3, 6], -1, id="max"),
+    pytest.param(0, False, True, 20, 4, [0, 1, 2, 3], [0, 2, 4], -1, id="sum-include_last_offset"),
+    pytest.param(0, True, False, 30, 4, [1, 2, 3, 1, 4, 5], [0, 3], 1, id="sum-psw-padding_idx"),
+    pytest.param(2, False, False, 30, 4, [1, 2, 3, 1, 4, 5], [0, 3], 1, id="max-padding_idx"),
+    pytest.param(2, False, False, 20, 4, [1, 2, 3], [0, 0, 3], -1, id="max-empty-bag"),
+    pytest.param(2, False, False, 20, 4, [1, 1, 3], [0, 2], 1, id="max-all-padded-bag"),
+]
+
+_EMBEDDING_BAG_FALLTHROUGH = [
+    pytest.param(0, True, id="sparse"),
+]
+
+
+class TestEmbeddingBagDecomposition:
+    def test_routing(self):
+        from torch._C import DispatchKey
+
+        ops = (
+            torch.ops.aten._embedding_bag.default,
+            torch.ops.aten._embedding_bag.out,
+            torch.ops.aten._embedding_bag_forward_only.default,
+            torch.ops.aten._embedding_bag_backward.default,
+            torch.ops.aten._embedding_bag_per_sample_weights_backward.default,
+        )
+        for op in ops:
+            assert op in decompositions.neuron_decompositions
+            assert DispatchKey.Autograd not in op.py_kernels
+            assert DispatchKey.CompositeImplicitAutograd not in op.py_kernels
+
+    @pytest.mark.parametrize(
+        "mode,use_psw,include_last_offset,num_weights,embed_dim,indices,offsets,padding_idx",
+        _EMBEDDING_BAG_CONFIGS,
+    )
+    def test_matches_aten_cpu(
+        self,
+        mode,
+        use_psw,
+        include_last_offset,
+        num_weights,
+        embed_dim,
+        indices,
+        offsets,
+        padding_idx,
+    ):
+        g = torch.Generator().manual_seed(mode + int(use_psw) + int(include_last_offset))
+        w = torch.randn(num_weights, embed_dim, generator=g)
+        idx = torch.tensor(indices, dtype=torch.long)
+        off = torch.tensor(offsets, dtype=torch.long)
+        psw = torch.rand(idx.numel(), generator=g) if use_psw else None
+
+        exp_out, exp_o2b, exp_bs, exp_mi = torch.ops.aten._embedding_bag(
+            w, idx, off, False, mode, False, psw, include_last_offset, padding_idx
+        )
+        got_out, got_o2b, got_bs, got_mi = decompositions._embedding_bag_impl(
+            w, idx, off, False, mode, False, psw, include_last_offset, padding_idx
+        )
+        torch.testing.assert_close(got_out, exp_out, rtol=1e-4, atol=1e-4)
+
+        grad = torch.randn(exp_out.shape, generator=g)
+        expected_weight_grad = torch.ops.aten._embedding_bag_backward(
+            grad, idx, off, exp_o2b, exp_bs, exp_mi,
+            num_weights, False, mode, False, psw, padding_idx,
+        )  # fmt: skip
+        got_weight_grad = decompositions._embedding_bag_backward_decomp(
+            grad, idx, off, got_o2b, got_bs, got_mi,
+            num_weights, False, mode, False, psw, padding_idx,
+        )  # fmt: skip
+        assert got_weight_grad.shape == w.shape
+        torch.testing.assert_close(got_weight_grad, expected_weight_grad, rtol=1e-4, atol=1e-4)
+
+        if use_psw and mode == 0:
+            expected_psw = torch.ops.aten._embedding_bag_per_sample_weights_backward(
+                grad, w, idx, off, exp_o2b, mode, padding_idx
+            )
+            got_psw = decompositions._embedding_bag_per_sample_weights_backward_decomp(
+                grad, w, idx, off, got_o2b, mode, padding_idx
+            )
+            torch.testing.assert_close(got_psw, expected_psw, rtol=1e-4, atol=1e-4)
+            if padding_idx >= 0:
+                assert torch.all(got_psw[idx == padding_idx] == 0)
+
+    @pytest.mark.parametrize("mode,sparse", _EMBEDDING_BAG_FALLTHROUGH)
+    def test_unsupported_falls_through(self, mode, sparse):
+        idx = torch.tensor([0, 1], dtype=torch.long)
+        off = torch.tensor([0], dtype=torch.long)
+        empty = torch.empty(0, dtype=torch.long)
+        grad = torch.randn(2, 4)
+        assert (
+            decompositions._embedding_bag_backward_decomp(
+                grad, idx, off, empty, empty, empty, 5, False, mode, sparse, None, -1
+            )
+            is NotImplemented
+        )
+
+    @pytest.mark.parametrize("mode", [1, 2])
+    def test_psw_backward_non_sum_falls_through(self, mode):
+        grad = torch.randn(2, 4)
+        w = torch.randn(5, 4)
+        idx = torch.tensor([0, 1], dtype=torch.long)
+        off = torch.tensor([0], dtype=torch.long)
+        empty = torch.empty(0, dtype=torch.long)
+        assert (
+            decompositions._embedding_bag_per_sample_weights_backward_decomp(
+                grad, w, idx, off, empty, mode, -1
+            )
+            is NotImplemented
+        )
+
+
+class TestBoolMaxMinDimDecomposition:
+    """Bool max.dim and min.dim reduce in int32; other dtypes keep their lowering."""
+
+    _DECOMPS = (
+        (torch.ops.aten.max.dim, decompositions.bool_max_dim_decomposition),
+        (torch.ops.aten.min.dim, decompositions.bool_min_dim_decomposition),
+    )
+
+    @pytest.mark.parametrize("op, decomp", _DECOMPS)
+    def test_routing(self, op, decomp):
+        assert decompositions.neuron_decompositions[op] is decomp
+        assert torch._C.DispatchKey.Autograd not in op.py_kernels
+        assert torch._C.DispatchKey.CompositeImplicitAutograd not in op.py_kernels
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32, torch.uint8])
+    @pytest.mark.parametrize("op, decomp", _DECOMPS)
+    def test_non_bool_keeps_the_aten_op(self, op, decomp, dtype):
+        assert decomp(torch.empty(4, 3, dtype=dtype, device="meta"), 1) is NotImplemented
+
+    @pytest.mark.parametrize("keepdim", [False, True])
+    @pytest.mark.parametrize("op, decomp", _DECOMPS)
+    def test_bool_matches_aten(self, op, decomp, keepdim):
+        x = torch.tensor([[True, False, True], [False, False, False], [True, True, True]])
+        values, indices = decomp(x, 1, keepdim)
+        expected_values, expected_indices = op(x, 1, keepdim)
+        assert values.dtype == torch.bool
+        assert torch.equal(values, expected_values)
+        assert torch.equal(indices, expected_indices)
+
+    @pytest.mark.parametrize("op, decomp", _DECOMPS)
+    def test_bool_empty_dim_raises(self, op, decomp):
+        x = torch.zeros(0, 3, dtype=torch.bool)
+        with pytest.raises(IndexError, match="Expected reduction dim 0 to have non-zero size"):
+            op(x, 0)
+        with pytest.raises(IndexError, match="Expected reduction dim 0 to have non-zero size"):
+            decomp(x, -2)
+
+
+class TestLowPrecisionReductionScope:
+    """The fp32-accumulating reductions replace an op only for a bf16/fp16 result, and then match
+    PyTorch's result dtype and shape. Complex variance returns a real dtype, so a complex32 input
+    must keep the existing lowering."""
+
+    _DTYPES = (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.complex32,
+        torch.complex64,
+        torch.int32,
+        torch.int64,
+        torch.bool,
+    )
+
+    @staticmethod
+    def _signature(result):
+        results = result if isinstance(result, tuple) else (result,)
+        return [(t.dtype, tuple(t.shape)) for t in results]
+
+    @pytest.mark.parametrize("dim", [None, 1])
+    @pytest.mark.parametrize("dtype", [None, torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("in_dtype", _DTYPES)
+    @pytest.mark.parametrize(
+        "decomp, op",
+        [
+            (decompositions.sum_decomposition, torch.sum),
+            (decompositions.mean_decomposition, torch.mean),
+        ],
+    )
+    def test_sum_mean_scope(self, decomp, op, in_dtype, dtype, dim):
+        x = torch.empty(4, 8, dtype=in_dtype, device="meta")
+        result = decomp(x, dim, dtype=dtype)
+        if (dtype or in_dtype) not in (torch.bfloat16, torch.float16):
+            assert result is NotImplemented
+            return
+        expected = op(x, dtype=dtype) if dim is None else op(x, dim, dtype=dtype)
+        assert self._signature(result) == self._signature(expected)
+
+    @pytest.mark.parametrize("dim", [None, 1])
+    @pytest.mark.parametrize("in_dtype", _DTYPES)
+    @pytest.mark.parametrize(
+        "decomp, op",
+        [
+            (decompositions.var_correction_decomposition, torch.var),
+            (decompositions.var_mean_correction_decomposition, torch.var_mean),
+            (decompositions.std_correction_decomposition, torch.std),
+        ],
+    )
+    def test_variance_scope(self, decomp, op, in_dtype, dim):
+        x = torch.empty(4, 8, dtype=in_dtype, device="meta")
+        result = decomp(x, dim, correction=1)
+        if in_dtype not in (torch.bfloat16, torch.float16):
+            assert result is NotImplemented
+            return
+        assert self._signature(result) == self._signature(op(x, dim, correction=1))
+
+
+def _deterministic_scatter_add_op():
+    """Return the TorchTitan op. Register a copy of it when TorchTitan is absent."""
+    op = getattr(torch.ops.torchtitan, "deterministic_scatter_add", None)
+    if op is not None:
+        return op
+
+    @torch.library.custom_op("torchtitan::deterministic_scatter_add", mutates_args=())
+    def deterministic_scatter_add(
+        out: torch.Tensor, index: torch.Tensor, src: torch.Tensor
+    ) -> torch.Tensor:
+        return out.scatter_add(dim=0, index=index, src=src)
+
+    @deterministic_scatter_add.register_fake
+    def _(out, index, src):
+        return torch.empty_like(out)
+
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        return grad_output, None, torch.gather(grad_output, dim=0, index=index)
+
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(inputs[1])
+
+    deterministic_scatter_add.register_autograd(backward, setup_context=setup_context)
+    return torch.ops.torchtitan.deterministic_scatter_add
+
+
+class TestDeterministicScatterAddDecomposition:
+    """The compile table entry for ``torchtitan::deterministic_scatter_add``, on the CPU."""
+
+    @staticmethod
+    def _compile(fn):
+        from functorch.compile import make_boxed_func
+        from torch._dynamo.backends.common import aot_autograd
+
+        graphs = []
+
+        def keep(gm, _):
+            graphs.append(gm)
+            return make_boxed_func(gm.forward)
+
+        table = decompositions.get_compile_decomposition_table()
+        torch._dynamo.reset()
+        return (
+            torch.compile(
+                fn,
+                backend=aot_autograd(fw_compiler=keep, bw_compiler=keep, decompositions=table),
+                fullgraph=True,
+            ),
+            graphs,
+        )
+
+    @staticmethod
+    def _targets(graphs):
+        return {str(n.target) for g in graphs for n in g.graph.nodes if n.op == "call_function"}
+
+    @staticmethod
+    def _fwd_bwd(fn, out, index, src, grad):
+        out = out.detach().clone().requires_grad_()
+        src = src.detach().clone().requires_grad_()
+        y = fn(out, index, src)
+        y.backward(grad)
+        return y.detach(), out.grad, src.grad
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize(
+        "make_index,expected",
+        [
+            pytest.param(
+                lambda rows, d: rows.reshape(-1, 1).expand(-1, d), "index_put", id="row-broadcast"
+            ),
+            pytest.param(
+                lambda rows, d: rows.reshape(-1, 1).expand(-1, d).contiguous(),
+                "scatter_add",
+                id="materialized",
+            ),
+            pytest.param(
+                lambda rows, d: torch.stack([rows, rows.flip(0)], dim=1).repeat(1, d // 2),
+                "scatter_add",
+                id="per-column",
+            ),
+        ],
+    )
+    def test_matches_eager(self, dtype, make_index, expected):
+        from torch._dynamo.utils import counters
+
+        op = _deterministic_scatter_add_op()
+        g = torch.Generator().manual_seed(0)
+        t, n, d = 8, 32, 16
+        rows = torch.randint(0, t, (n,), generator=g)
+        # Integer values keep duplicate-row sums exact in any order.
+        src = torch.randint(-8, 9, (n, d), generator=g).to(dtype)
+        out = torch.randint(-8, 9, (t, d), generator=g).to(dtype)
+        grad = torch.randint(-8, 9, (t, d), generator=g).to(dtype)
+
+        def fn(o, i, s):
+            return op(o, make_index(i, d), s)
+
+        compiled, graphs = self._compile(fn)
+        counters["neuron"].clear()
+        got = self._fwd_bwd(compiled, out, rows, src, grad)
+        ref = self._fwd_bwd(fn, out, rows, src, grad)
+        for a, b in zip(got, ref, strict=True):
+            assert torch.equal(a, b)
+        assert counters["neuron"][f"deterministic_scatter_add_{expected}"] == 1
+        assert not any("deterministic_scatter_add" in t for t in self._targets(graphs))
+
+    def test_negative_row_rejected(self):
+        op = _deterministic_scatter_add_op()
+        rows = torch.tensor([0, -1, 2, 3])
+        src, out = torch.ones(4, 6), torch.zeros(5, 6)
+
+        def fn(o, i, s):
+            return op(o, i.reshape(-1, 1).expand(-1, 6), s)
+
+        compiled, _ = self._compile(fn)
+        with pytest.raises((RuntimeError, IndexError)):
+            fn(out, rows, src)
+        with pytest.raises((RuntimeError, IndexError)):
+            compiled(out, rows, src)
+
+    def test_registered_after_table(self):
+        op = _deterministic_scatter_add_op()
+        assert op.default in decompositions.library_op_decompositions()
+        assert op.default in decompositions.get_compile_decomposition_table()

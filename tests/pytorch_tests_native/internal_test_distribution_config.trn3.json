@@ -1,0 +1,34 @@
+{
+  "description": "Internal tests that need a Trn3 node. The internal tests workflow runs this config on trn3-dev1.48xlarge. The entries with the same node id run in series on one CI node: run_upstream_tests.py --config internal_test_distribution_config.trn3.json --node <id>. Paths are relative to the repository root.",
+  "nodes": [
+    {
+      "comment": "EP8. Each of the 8 workers gets 8 of the 64 cores.",
+      "forked": true,
+      "items": [
+        "tests/distributed/test_neuron_token_switch_api.py",
+        "tests/distributed/test_neuron_token_switch_hardware.py"
+      ],
+      "name": "Trn3 Tests",
+      "node": "token-switch-trn3",
+      "num_workers": 8
+    },
+    {
+      "comment": "EP64. The single worker gets all 64 cores.",
+      "forked": true,
+      "items": [
+        "tests/distributed/test_neuron_token_switch_ep64.py"
+      ],
+      "node": "token-switch-trn3",
+      "num_workers": 1
+    },
+    {
+      "comment": "fp8 and MXFP8 scaled_mm tests. Trn2 runs test_scaled_mm.py without the float8_e4m3fn cases, and skips the MXFP8 tests.",
+      "items": [
+        "tests/python_ops/test_scaled_mm.py",
+        "tests/python_ops/test_scaled_mm_mxfp8.py"
+      ],
+      "node": "token-switch-trn3",
+      "num_workers": 8
+    }
+  ]
+}

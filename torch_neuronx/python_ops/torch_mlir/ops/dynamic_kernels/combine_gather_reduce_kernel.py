@@ -1,13 +1,13 @@
-"""MoE-combine gather-reduce: out_buffer[t,:] += sum_{k<top_k} routed[inv_idx[t,k], :].
+"""Row gather-reduce: out_buffer[t,:] += sum_{k<top_k} routed[inv_idx[t,k], :].
 
-Conflict-free replacement for the many-to-one combine scatter_add (N = T*top_k
-rows summed into T token rows). Each output row is produced by exactly one tile
-(gather its top_k source rows, sum in an fp32 accumulator, add into the buffer,
-write once) — no shared-target read-modify-write, so duplicate targets can't race.
+Conflict-free replacement for a many-to-one row scatter-add. Each output row is produced
+by exactly one tile (gather its top_k source rows, sum in an fp32 accumulator, add into
+the buffer, write once). There is no shared-target read-modify-write, so duplicate
+targets cannot race.
 
-LNC-sharded over the token (row) dim like add_kernel: program p owns row-tiles
-p, p+P, ... (disjoint rows) so the non-idempotent per-token accumulate never races
-across cores. top_k and D static; T dynamic via num_t_tiles (per-program count).
+LNC-sharded over the row dim like add_kernel. One loop iteration of program p owns
+at most _UNROLL consecutive row tiles, and the programs own disjoint rows. top_k and D are
+static; num_t_tiles is the iteration count of each program.
 """
 
 import nki
@@ -15,33 +15,68 @@ import nki.isa as nisa
 import nki.language as nl
 
 _TILE_M = 128
+# Independent row tiles in one loop iteration let the DMAs of one tile overlap another.
+_UNROLL = 4
+
+
+def unroll_for(rows_per_program):
+    """Row tiles of one loop iteration for a program that owns rows_per_program rows."""
+    return max(1, min(_UNROLL, -(-rows_per_program // _TILE_M)))
+
+
+def row_layout(num_rows, programs):
+    """Return ``(padded_rows, num_t_tiles)`` for ``num_rows`` output rows on ``programs`` cores."""
+    rows = _TILE_M * programs * unroll_for(-(-num_rows // programs))
+    padded = -(-num_rows // rows) * rows
+    return padded, padded // rows
 
 
 @nki.jit()
 def combine_gather_reduce_kernel(routed, inv_idx, out_buffer, num_t_tiles):
-    """Accumulate routed expert rows into a token output buffer.
+    """Accumulate gathered source rows into a destination buffer.
 
     Args:
-        routed (tensor): Routed expert values with shape ``[N, D]``.
+        routed (tensor): Source rows with shape ``[N, D]``.
         inv_idx (tensor): Int32 source-row indices with shape ``[T, top_k]``.
         out_buffer (tensor): ``[T, D]`` destination modified in place.
-        num_t_tiles (tensor): Int32 ``[1, 1]`` token-tile count per program.
+        num_t_tiles (tensor): Int32 ``[1, 1]`` loop iteration count per program.
 
     Returns:
         tensor: The updated ``out_buffer``.
 
     Note:
-        Each token adds the sum of its routed rows using a float32 accumulator.
+        Each row adds the sum of its gathered rows using a float32 accumulator.
     """
+    return _gather_reduce_rows(routed, inv_idx, out_buffer, num_t_tiles, accumulate=True)
+
+
+@nki.jit()
+def gather_reduce_kernel(routed, inv_idx, num_t_tiles):
+    """Sum the gathered source rows of each destination row into a new output.
+
+    Args:
+        routed (tensor): Source rows with shape ``[N, D]``.
+        inv_idx (tensor): Int32 source-row indices with shape ``[T, top_k]``.
+        num_t_tiles (tensor): Int32 ``[1, 1]`` loop iteration count per program.
+
+    Returns:
+        tensor: ``[T, D]`` rows in the dtype of ``routed``.
+
+    Note:
+        The kernel owns its output, so a compiled graph has no aliased operand to merge.
+    """
+    out = nl.ndarray((inv_idx.shape[0], routed.shape[1]), routed.dtype, buffer=nl.shared_hbm)
+    return _gather_reduce_rows(routed, inv_idx, out, num_t_tiles, accumulate=False)
+
+
+def _gather_reduce_rows(routed, inv_idx, out_buffer, num_t_tiles, accumulate):
+    """Write the gathered row sums to ``out_buffer``, or add them to it if ``accumulate``."""
     T, top_k = inv_idx.shape  # noqa: N806
     _N, D = routed.shape  # noqa: N806
 
     num_programs = nl.num_programs(axes=0)
     program_id = nl.program_id(axis=0)
-    # Static per-program base offset in ELEMENTS (offset= is element-granular, like
-    # add_kernel's program_row_offset = program_id * tile_size_m * hidden).
-    prog_out_off = program_id * _TILE_M * D  # into out_buffer [T, D]
-    prog_inv_off = program_id * _TILE_M * top_k  # into inv_idx  [T, top_k]
+    unroll = unroll_for(T // num_programs)
 
     _dtype_bytes = {"bfloat16": 2, "float16": 2, "float32": 4}.get(str(routed.dtype), 2)
     tile_d = min(D, 4096 // _dtype_bytes)
@@ -57,77 +92,73 @@ def combine_gather_reduce_kernel(routed, inv_idx, out_buffer, num_t_tiles):
     nt_reg = nisa.register_alloc()
     nisa.register_load(nt_reg, nt_sb)
 
-    # Per-iteration row-tile advance (in elements), added by 128*P each body call.
-    out_step = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.memset(out_step, 0.0)
-    inv_step = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.memset(inv_step, 0.0)
+    # Row advance of each loop iteration, used as a dim-0 scalar_offset.
+    row_step = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.memset(row_step, 0.0)
 
     def body(_i):
-        """Process one dynamic token-tile iteration.
+        """Process the row tiles of one loop iteration.
 
         Args:
             _i (int): Unused loop iteration index.
         """
-        for seg in range(len(d_starts)):
-            ds, dw = d_starts[seg], d_widths[seg]
-            acc = nl.ndarray((_TILE_M, dw), nl.float32, nl.sbuf)  # fp32 accumulate
-            nisa.memset(acc, 0.0)
-            for k in range(top_k):  # static
-                idx_tile = nl.ndarray((_TILE_M, 1), nl.int32, nl.sbuf)
-                nisa.dma_copy(
-                    dst=idx_tile[0:_TILE_M, 0:1],
-                    src=inv_idx.ap(
-                        pattern=[[top_k, _TILE_M], [1, 1]],
-                        offset=prog_inv_off + k,
-                        scalar_offset=inv_step,
-                        indirect_dim=0,
-                    ),
-                )
-                g = nl.ndarray((_TILE_M, dw), routed.dtype, nl.sbuf)
-                nisa.dma_copy(
-                    dst=g[0:_TILE_M, 0:dw],
-                    src=routed.ap(
-                        pattern=[[D, _TILE_M], [1, dw]],
-                        offset=ds,
-                        vector_offset=idx_tile,
-                        indirect_dim=0,
-                    ),
-                )
-                nisa.tensor_tensor(
-                    dst=acc[0:_TILE_M, 0:dw],
-                    data1=acc[0:_TILE_M, 0:dw],
-                    data2=g[0:_TILE_M, 0:dw],
-                    op=nl.add,
-                )
-            cur = nl.ndarray((_TILE_M, dw), out_buffer.dtype, nl.sbuf)
+        for u in range(unroll):
+            row = (program_id * unroll + u) * _TILE_M
+            idx_all = nl.ndarray((_TILE_M, top_k), nl.int32, nl.sbuf)
             nisa.dma_copy(
-                dst=cur[0:_TILE_M, 0:dw],
-                src=out_buffer.ap(
-                    pattern=[[D, _TILE_M], [1, dw]],
-                    offset=prog_out_off + ds,
-                    scalar_offset=out_step,
+                dst=idx_all[0:_TILE_M, 0:top_k],
+                src=inv_idx.ap(
+                    pattern=[[top_k, _TILE_M], [1, top_k]],
+                    offset=row * top_k,
+                    scalar_offset=row_step,
                     indirect_dim=0,
                 ),
             )
-            res = nl.ndarray((_TILE_M, dw), out_buffer.dtype, nl.sbuf)
-            nisa.tensor_tensor(
-                dst=res[0:_TILE_M, 0:dw],
-                data1=cur[0:_TILE_M, 0:dw],
-                data2=acc[0:_TILE_M, 0:dw],
-                op=nl.add,
-            )
-            nisa.dma_copy(
-                dst=out_buffer.ap(
-                    pattern=[[D, _TILE_M], [1, dw]],
-                    offset=prog_out_off + ds,
-                    scalar_offset=out_step,
-                    indirect_dim=0,
-                ),
-                src=res[0:_TILE_M, 0:dw],
-            )
-        nisa.tensor_scalar(out_step, out_step, nl.add, _TILE_M * num_programs)
-        nisa.tensor_scalar(inv_step, inv_step, nl.add, _TILE_M * num_programs)
+            for seg in range(len(d_starts)):
+                ds, dw = d_starts[seg], d_widths[seg]
+                acc = nl.ndarray((_TILE_M, dw), nl.float32, nl.sbuf)
+                nisa.memset(acc, -0.0)
+                for k in range(top_k):
+                    idx_tile = nl.ndarray((_TILE_M, 1), nl.int32, nl.sbuf)
+                    nisa.tensor_copy(
+                        dst=idx_tile[0:_TILE_M, 0:1], src=idx_all[0:_TILE_M, k : k + 1]
+                    )
+                    g = nl.ndarray((_TILE_M, dw), routed.dtype, nl.sbuf)
+                    nisa.dma_copy(
+                        dst=g[0:_TILE_M, 0:dw],
+                        src=routed.ap(
+                            pattern=[[D, _TILE_M], [1, dw]],
+                            offset=ds,
+                            vector_offset=idx_tile,
+                            indirect_dim=0,
+                        ),
+                    )
+                    nisa.tensor_tensor(
+                        dst=acc[0:_TILE_M, 0:dw],
+                        data1=acc[0:_TILE_M, 0:dw],
+                        data2=g[0:_TILE_M, 0:dw],
+                        op=nl.add,
+                    )
+                out_ap = {
+                    "pattern": [[D, _TILE_M], [1, dw]],
+                    "offset": row * D + ds,
+                    "scalar_offset": row_step,
+                    "indirect_dim": 0,
+                }
+                res = nl.ndarray((_TILE_M, dw), out_buffer.dtype, nl.sbuf)
+                if accumulate:
+                    cur = nl.ndarray((_TILE_M, dw), out_buffer.dtype, nl.sbuf)
+                    nisa.dma_copy(dst=cur[0:_TILE_M, 0:dw], src=out_buffer.ap(**out_ap))
+                    nisa.tensor_tensor(
+                        dst=res[0:_TILE_M, 0:dw],
+                        data1=cur[0:_TILE_M, 0:dw],
+                        data2=acc[0:_TILE_M, 0:dw],
+                        op=nl.add,
+                    )
+                else:
+                    nisa.tensor_copy(dst=res[0:_TILE_M, 0:dw], src=acc[0:_TILE_M, 0:dw])
+                nisa.dma_copy(dst=out_buffer.ap(**out_ap), src=res[0:_TILE_M, 0:dw])
+        nisa.tensor_scalar(row_step, row_step, nl.add, _TILE_M * num_programs * unroll)
 
     nl.fori_loop(0, nt_reg, body)
     return out_buffer

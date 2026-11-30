@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "torch_neuronx/csrc/core/utils/Environment.h"
+
 namespace at::neuron {
 
 size_t ResolveCompilationWorkerCount(size_t requested) {
@@ -29,15 +31,16 @@ CompilationThreadPool::CompilationThreadPool(size_t num_workers) {
 
 CompilationThreadPool::~CompilationThreadPool() { Shutdown(); }
 
-void CompilationThreadPool::Submit(Task task) {
+bool CompilationThreadPool::Submit(Task task) {
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (shutdown_) {
-      return;
+      return false;
     }
     task_queue_.push(std::move(task));
   }
   queue_cv_.notify_one();
+  return true;
 }
 
 void CompilationThreadPool::Shutdown() {
@@ -58,6 +61,7 @@ void CompilationThreadPool::Shutdown() {
 }
 
 void CompilationThreadPool::WorkerLoop() {
+  utils::MarkEnvironmentWorkerThread();
   while (true) {
     Task task;
     {

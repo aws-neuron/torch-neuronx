@@ -80,6 +80,199 @@ class TestCumsumStaticNRegression:
         torch.testing.assert_close(neuron_out.cpu(), cpu_out, rtol=1e-3, atol=1e-3)
 
 
+# (length, number of _int_cumsum calls): one block up to 128, a block-total scan above it,
+# and a second level above 128 * 128.
+_INT_CUMSUM_LENGTHS = [
+    (2, 1),
+    (127, 1),
+    (128, 1),
+    (129, 2),
+    (256, 2),
+    (257, 2),
+    (16384, 2),
+    (16385, 3),
+]
+
+
+def _count_int_cumsum_calls(monkeypatch):
+    from torch_neuronx.python_ops.torch_mlir.ops import reduction
+
+    calls = []
+    real = reduction._int_cumsum
+
+    def counted(x, dim):
+        calls.append(x.size(dim))
+        return real(x, dim)
+
+    monkeypatch.setattr(reduction, "_int_cumsum", counted)
+    return calls
+
+
+class TestIntegerCumsumCompile:
+    """A compiled integer cumsum uses the integer-add scan of eager ``cumsum``.
+
+    The matmul lowering clamps integer inputs to [0, 255] above 128 elements that are not
+    a multiple of 128, and in row batches. Its sums above 2**24 have fp32 precision.
+    """
+
+    @pytest.mark.parametrize(
+        "n,calls", _INT_CUMSUM_LENGTHS, ids=[str(n) for n, _ in _INT_CUMSUM_LENGTHS]
+    )
+    @pytest.mark.parametrize("dtype", [torch.int32, torch.int64], ids=["int32", "int64"])
+    def test_values_above_255_and_2_16(self, monkeypatch, dtype, n, calls):
+        g = torch.Generator().manual_seed(n)
+        x = torch.randint(-70000, 70000, (n,), generator=g).to(dtype)
+        x[0] = 1000
+        seen = _count_int_cumsum_calls(monkeypatch)
+        torch._dynamo.reset()
+        got = torch.compile(
+            lambda t: torch.cumsum(t, 0), backend="neuron", fullgraph=True, dynamic=False
+        )(x.to("neuron"))
+        assert len(seen) == calls
+        torch.testing.assert_close(got.cpu(), x.cumsum(0), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("n", [128, 129, 16385])
+    @pytest.mark.parametrize("dtype", [torch.int32, torch.int64], ids=["int32", "int64"])
+    def test_sums_above_2_24(self, dtype, n):
+        total = (1 << 31) - 1
+        x = torch.full((n,), total // n, dtype=dtype)
+        x[-1] += total - int(x.sum())
+        torch._dynamo.reset()
+        got = torch.compile(
+            lambda t: torch.cumsum(t, 0), backend="neuron", fullgraph=True, dynamic=False
+        )(x.to("neuron"))
+        torch.testing.assert_close(got.cpu(), x.cumsum(0), rtol=0, atol=0)
+        assert got[-1].item() == total
+
+    @pytest.mark.parametrize(
+        "shape,dim", [((4, 257), -1), ((129, 3), 0), ((2, 300, 3), 1)], ids=["rows", "dim0", "3d"]
+    )
+    @pytest.mark.parametrize("mode", ["eager", "compile"])
+    def test_dims(self, mode, shape, dim):
+        g = torch.Generator().manual_seed(0)
+        x = torch.randint(-70000, 70000, shape, generator=g)
+        torch._dynamo.reset()
+        fn = lambda t: torch.cumsum(t, dim)  # noqa: E731
+        run = (
+            torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
+            if mode == "compile"
+            else fn
+        )
+        torch.testing.assert_close(run(x.to("neuron")).cpu(), fn(x), rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "in_dtype,dtype",
+        [
+            (torch.int64, torch.int32),
+            (torch.bool, None),
+            (torch.int64, torch.int16),
+            (torch.int64, torch.int8),
+            (torch.int32, torch.uint8),
+        ],
+        ids=[
+            "int64_to_int32",
+            "bool",
+            "int64_to_int16_wraps",
+            "int64_to_int8_wraps",
+            "uint8_wraps",
+        ],
+    )
+    @pytest.mark.parametrize("mode", ["eager", "compile"])
+    def test_result_dtype(self, mode, in_dtype, dtype):
+        g = torch.Generator().manual_seed(0)
+        x = torch.randint(-300, 300, (129,), generator=g).to(in_dtype)
+        if in_dtype == torch.int64 and dtype == torch.int16:
+            x = x.abs() * 10
+        fn = lambda t: torch.cumsum(t, 0, dtype=dtype)  # noqa: E731
+        torch._dynamo.reset()
+        run = (
+            torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
+            if mode == "compile"
+            else fn
+        )
+        got = run(x.to("neuron")).cpu()
+        assert got.dtype == fn(x).dtype
+        torch.testing.assert_close(got, fn(x), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("experts,total", [(32, 65536), (129, 40000)])
+    @pytest.mark.parametrize("mode", ["eager", "compile"])
+    def test_repeat_interleave_with_output_size(self, monkeypatch, mode, experts, total):
+        """MoE expert bias rows: ``b.repeat_interleave(counts, 0, output_size=R)``."""
+        g = torch.Generator().manual_seed(experts)
+        counts = torch.multinomial(torch.ones(experts), total, replacement=True, generator=g)
+        counts = counts.bincount(minlength=experts)
+        b = torch.randn(experts, 8, generator=g).to(torch.bfloat16)
+
+        def fn(bias, c):
+            return bias.repeat_interleave(c, dim=0, output_size=total)
+
+        seen = _count_int_cumsum_calls(monkeypatch)
+        torch._dynamo.reset()
+        run = (
+            torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)
+            if mode == "compile"
+            else fn
+        )
+        got = run(b.to("neuron"), counts.to("neuron")).cpu()
+        if mode == "compile":
+            assert seen
+        torch.testing.assert_close(got, fn(b, counts), rtol=0, atol=0)
+
+    def test_out_and_inplace(self, monkeypatch):
+        def fn(t):
+            out = torch.empty_like(t)
+            torch.cumsum(t, 0, out=out)
+            return out, t.clone().cumsum_(0)
+
+        x = torch.full((129,), 1000, dtype=torch.int32)
+        seen = _count_int_cumsum_calls(monkeypatch)
+        torch._dynamo.reset()
+        got = torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)(x.to("neuron"))
+        assert seen
+        for g in got:
+            torch.testing.assert_close(g.cpu(), x.cumsum(0, dtype=torch.int32), rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "batch,seq",
+        [(4, 16384), (4, 16512), (2, 32768), (8, 16384)],
+        ids=["4x16384", "4x16512", "2x32768", "8x16384"],
+    )
+    def test_flag_count_with_a_sum_of_the_flags(self, monkeypatch, batch, seq):
+        """Document starts from per-token document ends, counted with cumsum and summed."""
+        gen = torch.Generator().manual_seed(batch * seq)
+        end = torch.empty(batch, seq, dtype=torch.int32)
+        for i in range(batch):
+            s = 0
+            while s < seq:
+                n = min(seq - s, int(torch.randint(1, max(2, seq // 3), (1,), generator=gen)))
+                end[i, s : s + n] = s + n - 1
+                s += n
+
+        def fn(e):
+            last = torch.cat(
+                [e[:, 1:] != e[:, :-1], torch.ones_like(e[:, :1], dtype=torch.bool)], 1
+            )
+            new = torch.cat([torch.ones_like(last[:, :1]), last[:, :-1]], 1).reshape(-1)
+            return torch.cumsum(new, 0, dtype=torch.int32), new.sum()
+
+        seen = _count_int_cumsum_calls(monkeypatch)
+        torch._dynamo.reset()
+        got = torch.compile(fn, backend="neuron", fullgraph=True, dynamic=False)(end.to("neuron"))
+        assert seen and seen[0] == batch * seq
+        for out, want in zip(got, fn(end), strict=True):
+            torch.testing.assert_close(out.cpu(), want, rtol=0, atol=0)
+
+    def test_float_cumsum_keeps_the_matmul_lowering(self, monkeypatch):
+        seen = _count_int_cumsum_calls(monkeypatch)
+        x = torch.randn(129)
+        torch._dynamo.reset()
+        got = torch.compile(
+            lambda t: torch.cumsum(t, 0), backend="neuron", fullgraph=True, dynamic=False
+        )(x.to("neuron"))
+        assert not seen
+        torch.testing.assert_close(got.cpu(), x.cumsum(0), rtol=1e-5, atol=1e-4)
+
+
 _CUMMAXMIN_SCENARIOS = [
     pytest.param(lambda: torch.randn(3, 5), id="random"),
     pytest.param(lambda: torch.tensor([[1.0, 1.0, 1.0, 0.0, 1.0]]), id="ties"),

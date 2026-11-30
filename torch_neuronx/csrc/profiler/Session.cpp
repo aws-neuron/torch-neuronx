@@ -22,6 +22,14 @@ namespace torch_neuronx {
 void maybe_lazy_init();
 }
 
+// Added in a newer Neuron runtime. A weak reference is null when the loaded runtime lacks it.
+extern "C" NRT_STATUS nrt_inspect_config_set_live_export_enabled(nrt_inspect_config_t* options,
+                                                                 bool enabled)
+    __attribute__((weak));
+extern "C" NRT_STATUS nrt_inspect_config_set_staging_arena_mb(nrt_inspect_config_t* options,
+                                                              uint32_t size_mb)
+    __attribute__((weak));
+
 namespace at::neuron {
 
 namespace {
@@ -53,6 +61,7 @@ struct ParseContext {
   nrt_inspect_config_t* nrtConfig{nullptr};
   ExportConfig& exportConfig;
   RawExportPolicy rawExportPolicy{};
+  bool liveExportSet{false};  // the config has a live_export key
 };
 
 // Helper to cast context to NRT config
@@ -79,6 +88,23 @@ std::optional<uint64_t> parseExportDecimal(const std::optional<std::string>& raw
     return std::nullopt;
   }
   return value;
+}
+
+// Set live export on the runtime config. Return false when the runtime does not support it or
+// the setter fails.
+bool setLiveExport(nrt_inspect_config_t* nrtConfig, bool enabled) {
+  if (nrt_inspect_config_set_live_export_enabled == nullptr) {
+    NPROF_WARN("  The Neuron runtime does not support live_export. Install a newer runtime",
+               "to use it.");
+    return false;
+  }
+  NRT_STATUS status = nrt_inspect_config_set_live_export_enabled(nrtConfig, enabled);
+  if (status != NRT_SUCCESS) {
+    NPROF_WARN("  Failed to set live_export (status:", status, ")");
+    return false;
+  }
+  NPROF_INFO("  Set live_export:", enabled ? "enabled" : "disabled");
+  return true;
 }
 
 /**
@@ -230,6 +256,35 @@ ConfigRegistry createNeuronConfigRegistry() {
          return true;
        }},
 
+      {"live_export", NConfigParser::parseBool,
+       [](void* ctx, const ConfigValue& v) {
+         static_cast<ParseContext*>(ctx)->liveExportSet = true;
+         return setLiveExport(toNrtConfig(ctx), std::get<bool>(v));
+       }},
+
+      {"staging_arena_mb", NConfigParser::parseString,
+       [](void* ctx, const ConfigValue& v) {
+         if (nrt_inspect_config_set_staging_arena_mb == nullptr) {
+           NPROF_WARN("  The Neuron runtime does not support staging_arena_mb. Install a newer",
+                      "runtime to use it.");
+           return false;
+         }
+         const auto sizeMb = parseExportDecimal(std::get<std::string>(v));
+         if (!sizeMb || *sizeMb > std::numeric_limits<uint32_t>::max()) {
+           NPROF_WARN("  staging_arena_mb", std::get<std::string>(v),
+                      "is not a value from 0 to 4294967295. The setting has no effect.");
+           return false;
+         }
+         NRT_STATUS status = nrt_inspect_config_set_staging_arena_mb(
+             toNrtConfig(ctx), static_cast<uint32_t>(*sizeMb));
+         if (status != NRT_SUCCESS) {
+           NPROF_WARN("  Failed to set staging_arena_mb (status:", status, ")");
+           return false;
+         }
+         NPROF_INFO("  Set staging_arena_mb:", *sizeMb);
+         return true;
+       }},
+
       {"continuous_export", NConfigParser::parseBool,
        [](void* ctx, const ConfigValue& v) {
          bool enabled = std::get<bool>(v);
@@ -319,6 +374,14 @@ void NeuronActivityProfilerSession::applyCustomConfig() {
   torch_neuronx::profiler::NConfigParser::parseAndApply(customConfig, registry, &parseContext);
   const auto timePolicy = parseTimeExportPolicy(parseContext.rawExportPolicy);
   exportConfig_.timePolicy = exportConfig_.enabled ? timePolicy : std::nullopt;
+  // A timed device export drains device notifications only with live export. Enable live export
+  // when the config does not set live_export.
+  if (exportConfig_.timePolicy &&
+      (exportConfig_.timePolicy->mask & NRT_INSPECT_EXPORT_MASK_DEVICE_PROFILE) != 0 &&
+      !parseContext.liveExportSet) {
+    NPROF_INFO("  The time export policy exports device profile data. Enabling live_export.");
+    setLiveExport(nrtConfig_, true);
+  }
 }
 
 NeuronActivityProfilerSession::~NeuronActivityProfilerSession() {

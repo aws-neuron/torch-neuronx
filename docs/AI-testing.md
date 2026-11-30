@@ -99,8 +99,7 @@ Two traps:
   An environment change after initialization cannot update the runtime consistently.
   Use `requires_nrt_streams` when a test only needs a stream separate from the default
   stream. Use `requires_nrt_streams_with_host_cc` only when a test asserts HostCC
-  behavior, such as which copy path runs on a non-default stream; HostCC costs kernel
-  performance, so do not enable it otherwise. Apply the decorator directly to a
+  behavior, such as which copy path runs on a non-default stream. Apply the decorator directly to a
   collected pytest test. The setup hook sets the flags before initialization fixtures
   run. Mark the test with `needs_process_isolation`. The `nrt_stream_config` marker
   sets the flags. The decorator also verifies them. A module that applies the marker

@@ -2,8 +2,8 @@
 
 Covers ``aten::sum`` over the last dim of a 2-D+ tensor. Leading dims flatten to
 one dynamic row count M (like the elementwise adapters), so [*lead, H] reduces to
-[*lead, 1] (keepdim) or [*lead] (no keepdim). M is dynamic (padded to a
-128-multiple); H + dtype are baked into the NEFF.
+[*lead, 1] (keepdim) or [*lead] (no keepdim). M is dynamic; H + dtype are baked
+into the NEFF.
 """
 
 import torch
@@ -14,7 +14,7 @@ from ..adapter_utils import (
     _ceil_to_tile,
     _compile_or_load_neff,
     _hidden_compile_key,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
@@ -60,16 +60,21 @@ def _compile_sum(compile_key) -> tuple[bytes, str]:
 
 
 def _prepare_sum_io(self, dim=None, keepdim=False, dtype=None, dest=None, **_):
-    """Flatten leading dims to [M, H], pad M to a 128-multiple; kernel reduces the
-    free dim to [M_ceil, 1]."""
+    """Flatten leading dims and use exact rows when at least one tile is present."""
     H = self.shape[-1]  # noqa: N806
     M = self.numel() // H  # noqa: N806
     M_ceil = _ceil_to_tile(M)  # noqa: N806
     device = self.device
 
-    x = _pad_or_contig(self.reshape(M, H), M_ceil)
-    nm = _num_tiles_tensor(M_ceil // _TILE_M, device)
-    outbuf = torch.empty(M_ceil, 1, dtype=self.dtype, device=device)
+    exact_rows = M >= _TILE_M
+    rows = M if exact_rows else M_ceil
+    x = (
+        self.reshape(M, H).contiguous()
+        if exact_rows
+        else _pad_or_contig(self.reshape(M, H), M_ceil)
+    )
+    nm = _num_rows_tensor(rows, device)
+    outbuf = torch.empty(rows, 1, dtype=self.dtype, device=device)
     return (x, nm), (outbuf,), M
 
 

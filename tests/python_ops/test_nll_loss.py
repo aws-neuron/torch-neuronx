@@ -111,3 +111,34 @@ class TestNLLLoss:
         )
         torch.testing.assert_close(result.cpu(), expected.cpu())
         torch.testing.assert_close(grad_input.cpu(), expected.cpu())
+
+
+class TestNLLLoss1DInput:
+    """A 1-D input with a 0-d (or size-1) target. torch-mlir cannot lower it
+    directly, so it runs as a batch of one."""
+
+    @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+    @pytest.mark.parametrize("weight", [None, torch.tensor([0.2, 0.5, 0.3])])
+    @pytest.mark.parametrize("target", [torch.tensor(1), torch.tensor([2]), torch.tensor(-100)])
+    def test_nll_loss_1d_input(self, reduction, weight, target):
+        torch.manual_seed(0)
+        input_cpu = F.log_softmax(torch.randn(3), dim=0).requires_grad_()
+        input_neuron = input_cpu.detach().to("neuron").requires_grad_()
+        weight_neuron = weight.to("neuron") if weight is not None else None
+        red = {"none": 0, "mean": 1, "sum": 2}[reduction]
+
+        expected = torch.ops.aten.nll_loss_forward(input_cpu, target, weight, red, -100)
+        with track_neuron_ops():
+            result = torch.ops.aten.nll_loss_forward(
+                input_neuron, target.to("neuron"), weight_neuron, red, -100
+            )
+            assert_op_runs_on_neuron("aten::nll_loss_forward")
+        for got, want in zip(result, expected, strict=True):
+            torch.testing.assert_close(got.cpu(), want, equal_nan=True)
+
+        # CPU's backward rejects a size-1 target for a 1-D input, so only the
+        # 0-d target has a reference gradient.
+        if target.dim() == 0 and target.item() != -100:
+            expected[0].backward()
+            result[0].backward()
+            torch.testing.assert_close(input_neuron.grad.cpu(), input_cpu.grad)

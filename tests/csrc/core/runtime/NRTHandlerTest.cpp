@@ -9,6 +9,7 @@
 #include "tests/csrc/utils/TestUtils.h"
 #include "torch_neuronx/csrc/core/KernelExecution.h"
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/runtime/ModelHandleCache.h"
 #include "torch_neuronx/csrc/core/runtime/NRTHandler.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
@@ -129,6 +130,31 @@ TEST_F(NRTHandlerTest, CollectiveKernelUsesCollectiveModelLoader) {
   auto model = NRTHandler::GetOrLoadModel(kernel, NRTHandler::ExecutionConfig(0, 1));
 
   EXPECT_EQ(model.get(), fake_model);
+}
+
+TEST_F(NRTHandlerTest, ModelLoadRecordsOneNeffLoadTime) {
+  MockCompilableKernelExecution kernel("load_time_kernel", "", "", false);
+  AttachCachedNeff(kernel);
+  auto* fake_model = reinterpret_cast<nrt::ModelHandle*>(0xCDEF);
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_load(_, neff_bytes_.size(), 0, 1, _))
+      .WillOnce(DoAll(SetArgPointee<4>(fake_model), Return(NRT_SUCCESS)));
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_unload(fake_model)).Times(1);
+  const auto samples = [] {
+    auto* metric = metrics::NeuronMetricsArena::Get()->GetMetric("NRTHandler.NeffLoadTime");
+    return metric != nullptr ? metric->TotalSamples() : 0;
+  };
+  const bool metrics_enabled = metrics::IsMetricsEnabled();
+  metrics::SetMetricsEnabled(true);
+  const size_t before = samples();
+
+  auto model = NRTHandler::GetOrLoadModel(kernel, NRTHandler::ExecutionConfig(0, 1));
+  // The second call obtains the model from the handle cache and does not load the NEFF.
+  auto cached = NRTHandler::GetOrLoadModel(kernel, NRTHandler::ExecutionConfig(0, 1));
+  const size_t after = samples();
+  metrics::SetMetricsEnabled(metrics_enabled);
+
+  EXPECT_EQ(cached.get(), model.get());
+  EXPECT_EQ(after, before + 1);
 }
 
 TEST_F(NRTHandlerTest, ExecutionConfigCopy) {

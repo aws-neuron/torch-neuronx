@@ -32,13 +32,17 @@ with profile(
 Both export APIs support `InspectExportMask.DEVICE_PROFILE` for device events.
 `InspectExportMask.ALL` selects both system and device events (`SYSTEM_PROFILE | DEVICE_PROFILE`).
 Live device export requires a runtime with device support in `nrt_inspect_export`.
-Set the runtime gate before Python starts:
+Enable it for the session with `NeuronConfig(live_export=True)` and `ProfileMode.DEVICE`.
+A `TimeTrigger` whose mask includes `DEVICE_PROFILE` also enables live export, unless
+`NeuronConfig` sets `live_export`.
+With an older runtime, torch-neuronx logs a warning and ignores that setting. For such a
+runtime, set the runtime gate before Python starts:
 
 ```sh
 NEURON_RT_INSPECT_ENABLE_PERIODIC_HBM_COLLECTOR=1 python capture.py
 ```
 
-With the gate unset or `0`, device export succeeds without collecting device events.
+With live export off, device export succeeds without collecting device events.
 NRT retains exported device data in host memory until session stop writes the NTFF.
 
 With explicit _asynchronous_ system and device profile export:
@@ -195,9 +199,14 @@ Passed via `_ExperimentalConfig(custom_profiler_config="key:value;key:value")`:
 - `host_memory` — Profile host memory (bool)
 - `profile_output_dir` — Where NRT writes traces
 - `continuous_export` - Enables the async export worker
+- `live_export` - Lets device exports drain device notifications during the session (bool)
+- `staging_arena_mb` - Host memory in MiB that each NeuronCore reserves for live-exported notifications. It has no effect without live export
 - `export_policy` - `time` enables a timer when continuous export is enabled
 - `export_interval_ms` - Positive integer interval, required for a time policy
-- `export_mask` - Numeric mask, required for a time policy
+- `export_mask` - Numeric mask, required for a time policy. A mask with the device profile bit also enables live export when `live_export` is absent
+
+With an older Neuron runtime, torch-neuronx logs a warning and ignores `live_export` and
+`staging_arena_mb`.
 
 Invalid or incomplete raw policy settings log a warning and leave automatic export
 disabled. Profiling and explicitly enabled manual export continue.

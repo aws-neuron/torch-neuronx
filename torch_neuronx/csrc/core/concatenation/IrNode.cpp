@@ -144,6 +144,8 @@ StableHloNode::StableHloNode(const at::neuron::OperationContext& operation_conte
   this->cache_key = xla_kernel->GetCompileKey();
   this->ir_type = IrNodeType::STABLEHLO;
   this->status = IrNodeStatus::CREATED;
+  // A merge needs the IR even when the kernel defers it.
+  xla_kernel->MaterializeIr();
   this->ir_serialized = xla_kernel->GetHloBytes();
   this->has_collectives = xla_kernel->HasCollectives();
 

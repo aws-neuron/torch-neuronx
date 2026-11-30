@@ -1,0 +1,34 @@
+{
+  "tests": [
+    {
+      "depth": 24,
+      "device_batch_size": 2,
+      "env": {
+        "COLLECTIVE_BUCKETSIZE_IN_MB": "2304",
+        "NEURON_CC_FLAGS": "--optlevel 1",
+        "NEURON_LOGICAL_NC_CONFIG": "2",
+        "NEURON_USE_SPLIT_ALLGATHER": "1",
+        "NEURON_USE_SPLIT_REDUCE_SCATTER": "1",
+        "OMP_NUM_THREADS": "1",
+        "TORCH_NEURONX_LOG_LEVEL": "WARNING",
+        "TORCH_NEURONX_SEGMENT_ALLOCATOR_CONFIG": "kMediumThreshold=268435456,kMediumSegmentSize=536870912"
+      },
+      "grad_accum_steps": 4,
+      "id": "nanochat-d24-pretrain",
+      "measure_from": 10,
+      "nanochat_ref": "origin/optimized_b",
+      "nproc": 64,
+      "runner": "nanochat",
+      "seq_len": 2048,
+      "step_time": {
+        "trn2": {
+          "baseline_date": "2026-10-28",
+          "baseline_ms": 1413.6,
+          "threshold_ms": 1484.3
+        }
+      },
+      "steps": 100,
+      "timeout": 2400
+    }
+  ]
+}

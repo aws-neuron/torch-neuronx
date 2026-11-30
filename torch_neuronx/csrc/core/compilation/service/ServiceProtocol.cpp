@@ -89,6 +89,11 @@ std::vector<uint8_t> CompileResponse::Serialize() const {
   buf[sizeof(uint64_t)] = success ? 0 : 1;
   AppendString(buf, neff_cache_path);
   AppendString(buf, error_message);
+  for (int64_t value : {queue_wait_ns, compile_ns}) {
+    const size_t at = buf.size();
+    buf.resize(at + sizeof(int64_t));
+    std::memcpy(buf.data() + at, &value, sizeof(int64_t));
+  }
   return buf;
 }
 
@@ -103,6 +108,10 @@ CompileResponse CompileResponse::Deserialize(const uint8_t* data, size_t len) {
   ++p;
   resp.neff_cache_path = ReadString(p, end);
   resp.error_message = ReadString(p, end);
+  if (static_cast<size_t>(end - p) >= 2 * sizeof(int64_t)) {
+    std::memcpy(&resp.queue_wait_ns, p, sizeof(int64_t));
+    std::memcpy(&resp.compile_ns, p + sizeof(int64_t), sizeof(int64_t));
+  }
   return resp;
 }
 

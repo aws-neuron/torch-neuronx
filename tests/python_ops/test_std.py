@@ -3,7 +3,11 @@
 import pytest
 import torch
 
-from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
+    assert_op_runs_on_neuron,
+    track_neuron_ops,
+)
 
 
 class TestStd:
@@ -89,3 +93,30 @@ class TestStdMean:
         assert std_n.dtype == dtype
         torch.testing.assert_close(std_n.cpu(), std_c)
         torch.testing.assert_close(mean_n.cpu(), mean_c)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "op_name,max_ratio",
+    [("var", 1.3), ("std", 1.03), ("var_mean", 1.3), ("std_mean", 1.03)],
+)
+def test_variance_family_low_precision_accumulates_in_fp32(compiled, dtype, op_name, max_ratio):
+    """Long variance reductions stay near the same-dtype CPU error."""
+    x = torch.randn(16, 8192, generator=torch.Generator().manual_seed(20261016)).to(dtype)
+
+    def fn(t):
+        op = getattr(torch, op_name)
+        return op(t, dim=1, correction=1)
+
+    call = torch.compile(fn, backend="neuron") if compiled else fn
+    actual_value = call(x.to("neuron"))
+    cpu_value = fn(x)
+    truth_value = fn(x.double())
+    actuals = actual_value if isinstance(actual_value, tuple) else (actual_value,)
+    cpus = cpu_value if isinstance(cpu_value, tuple) else (cpu_value,)
+    truths = truth_value if isinstance(truth_value, tuple) else (truth_value,)
+
+    for actual, cpu, truth in zip(actuals, cpus, truths, strict=True):
+        assert actual.dtype == dtype
+        assert_frobenius_ratio(actual, cpu, truth, max_ratio)

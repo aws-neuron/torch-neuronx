@@ -27,6 +27,7 @@ import torch
 import torch_neuronx
 import torch_neuronx.metrics as met
 from tests.utils.neuron_test_utils import (
+    concat_metrics,
     get_executed_op_list,
     track_neuron_ops,
 )
@@ -46,51 +47,18 @@ def skip_if_concatenation_disabled():
 
 
 def assert_concatenation_occurred(test_name: str = ""):
-    """
-    Assert that concatenation occurred using telemetry metrics.
-
-    Uses NeuronMetrics counters (Concatenation.GroupsCreated, Concatenation.Successes)
-    as the primary signal — these are more deterministic than checking for pipe-separated
-    op names since they're incremented at group creation time, not execution time.
-
-    Falls back to checking executed op names for pipe-separated patterns as secondary signal.
-
-    This should be called after torch.neuron.synchronize().
-
-    Args:
-        test_name: Optional test name for error messages
-    """
+    """Require a merged group that completed device execution."""
     torch.neuron.synchronize()
-
-    # Primary check: telemetry metrics (deterministic)
-    groups_created = met.get_counter_value("Concatenation.GroupsCreated")
-    successes = met.get_counter_value("Concatenation.Successes")
-    attempts = met.get_counter_value("Concatenation.Attempts")
-
-    # Secondary check: pipe-separated op names in executed ops
-    op_list = get_executed_op_list()
-    executed_ops = op_list["executed"]
-    concatenated_ops = [op for op in executed_ops if "|" in op]
-
-    # Also check ConcatenatedOpTracker
-    concat_groups = torch_neuronx.get_concatenated_ops()
-
-    # Use metrics as primary signal (most deterministic)
-    metrics_show_concat = (groups_created is not None and groups_created > 0) or (
-        successes is not None and successes > 0
-    )
-    ops_show_concat = len(concatenated_ops) > 0
-    tracker_show_concat = len(concat_groups) > 0
-
-    assert metrics_show_concat or ops_show_concat or tracker_show_concat, (
-        f"{test_name}: Concatenation did not occur. "
-        f"Metrics: Attempts={attempts}, GroupsCreated={groups_created}, Successes={successes}. "
-        f"Concatenated ops in executed: {len(concatenated_ops)}. "
-        f"ConcatenatedOpTracker groups: {len(concat_groups)}. "
-        f"Executed ops: {executed_ops}"
-    )
-
-    return concatenated_ops
+    groups = met.get_concatenation_group_metrics()["groups"]
+    completed = [
+        group
+        for group in groups
+        if group["state"] == "completed"
+        and group["device_submitted"]
+        and group["original_op_count"] > 1
+    ]
+    assert completed, f"{test_name}: No merged group completed device execution."
+    return [op for op in get_executed_op_list()["executed"] if "|" in op]
 
 
 @pytest.fixture(autouse=True)
@@ -101,14 +69,7 @@ def seed_rng():
     torch.manual_seed(36)
 
 
-@pytest.fixture(autouse=True)
-def enable_metrics():
-    """Enable metrics collection and clear state before each test."""
-    met.set_enabled(True)
-    met.clear_all()
-    torch_neuronx.clear_op_tracking()
-    yield
-    # Metrics persist after test for debugging; cleared on next test's setup
+pytestmark = pytest.mark.usefixtures("concat_metrics")
 
 
 class TestConcatenationBasicOps:

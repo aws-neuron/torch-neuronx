@@ -4,7 +4,11 @@ import pytest
 import torch
 
 import torch_neuronx
-from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
+    assert_op_runs_on_neuron,
+    track_neuron_ops,
+)
 
 
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
@@ -166,3 +170,38 @@ class TestMeanRegistration:
         assert result.dtype == expected_dtype
         expected = torch.tensor(3.0, dtype=expected_dtype)
         torch.testing.assert_close(result.cpu(), expected)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_mean_low_precision_accumulates_in_fp32(self, compiled, dtype):
+        """A long mean has at most twice the same-dtype CPU error."""
+        x = torch.randn(32, 8192, generator=torch.Generator().manual_seed(20261035)).to(dtype)
+
+        def fn(value):
+            return value.mean()
+
+        call = torch.compile(fn, backend="neuron") if compiled else fn
+        actual = call(x.to("neuron")).cpu()
+        cpu = fn(x)
+        truth = fn(x.double())
+
+        assert actual.dtype == dtype
+        assert_frobenius_ratio(actual, cpu, truth, 2.0)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_l1_loss_mean_low_precision_accumulates_in_fp32(self, compiled, dtype):
+        """A long L1 mean has at most twice the same-dtype CPU error."""
+        a = torch.randn(32, 8192, generator=torch.Generator().manual_seed(20261035)).to(dtype)
+        b = torch.randn(32, 8192, generator=torch.Generator().manual_seed(20261036)).to(dtype)
+
+        def fn(x, target):
+            return torch.nn.functional.l1_loss(x, target, reduction="mean")
+
+        call = torch.compile(fn, backend="neuron") if compiled else fn
+        actual = call(a.to("neuron"), b.to("neuron")).cpu()
+        cpu = fn(a, b)
+        truth = fn(a.double(), b.double())
+
+        assert actual.dtype == dtype
+        assert_frobenius_ratio(actual, cpu, truth, 2.0)

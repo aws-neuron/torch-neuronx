@@ -13,9 +13,9 @@ ROOT_DIR = Path(__file__).parents[1]
 @pytest.mark.parametrize(
     ("pytorch_version", "expected_version"),
     [
-        ("2.12.0", "2.12.3.0.123+abcdef.dev"),
-        ("2.13.0", "2.13.3.0.123+abcdef.dev"),
-        ("2.14.0", "2.14.3.0.123+abcdef.dev"),
+        ("2.12.0", "2.12.3.1.123+abcdef.dev"),
+        ("2.13.0", "2.13.3.1.123+abcdef.dev"),
+        ("2.14.0", "2.14.3.1.123+abcdef.dev"),
     ],
 )
 def test_package_metadata_uses_selected_pytorch_version(

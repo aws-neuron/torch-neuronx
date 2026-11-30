@@ -8,6 +8,16 @@ import pytest
 import torch
 
 import torch_neuronx
+from tests.utils.neuron_test_utils import requires_nrt_streams
+
+
+def _queue_busy_work(size=1024, steps=32):
+    """Queue device work on the current stream, so later work on it stays queued."""
+    busy = torch.ones(size, size, device="neuron")
+    identity = torch.eye(size, device="neuron")
+    for _ in range(steps):
+        busy = busy @ identity
+    return busy
 
 
 class TestStreamSynchronization:
@@ -312,3 +322,26 @@ class TestStreamSynchronization:
 
         torch.testing.assert_close(result1.cpu(), expected1)
         torch.testing.assert_close(result2.cpu(), expected2)
+
+    @pytest.mark.needs_process_isolation(
+        reason="requires_nrt_streams sets the stream flags, which C++ keeps after first use."
+    )
+    @requires_nrt_streams
+    def test_cached_scalar_from_another_stream(self):
+        """Use a cached scalar on one stream before the stream that wrote it is done."""
+        value = 1234.5
+        # A device has one pool FIFO and the default FIFO. Use both.
+        producer = torch.neuron.Stream()
+        consumer = torch.neuron.default_stream()
+        with torch.neuron.stream(producer):
+            busy = _queue_busy_work()
+            # The first use of the value writes its scalar slot on the producer.
+            first = busy * value
+
+        with torch.neuron.stream(consumer):
+            out = torch.ones(64, device="neuron") * value
+        consumer.synchronize()
+
+        torch.testing.assert_close(out.cpu(), torch.full((64,), value))
+        producer.synchronize()
+        del first

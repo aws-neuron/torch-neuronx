@@ -82,6 +82,20 @@ def get_lock_timeout() -> int:
     return int(os.getenv("TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT", "1200"))
 
 
+def is_pass_fx_dump_enabled() -> bool:
+    """Report whether each post-AOT FX pass saves the graph it produced.
+
+    One ``print_readable`` dump of the whole graph per pass is the most expensive debug dump of a
+    compilation, so it has its own switch. It applies only with
+    ``TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS``.
+
+    Returns:
+        bool: ``True`` when ``TORCH_NEURONX_DUMP_PASS_FX`` is ``true``, ``1``, or ``yes``,
+        ignoring case.
+    """
+    return os.getenv("TORCH_NEURONX_DUMP_PASS_FX", "").lower() in ("true", "1", "yes")
+
+
 def is_preserve_artifacts_enabled() -> bool:
     """Report whether compilation artifacts should be preserved.
 
@@ -124,8 +138,10 @@ class CompilationJob:
         Each job writes artifacts beneath a unique directory in the base artifact
         directory. FX graphs, transformed graphs, raw Torch IR, StableHLO, and
         Torch-MLIR errors use separate subdirectories. Neuron compiler work uses a
-        hash-named directory under ``neuronx-cc``. The preservation setting controls
-        whether these artifacts are removed during cleanup.
+        hash-named directory under ``neuronx-cc``. The ``save_*`` debug dumps are
+        written only when preservation is on
+        (``TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1``), and then cleanup keeps
+        them. Without preservation, cleanup removes the job and compiler directories.
     """
 
     def __init__(self, op_name: str):
@@ -174,7 +190,7 @@ class CompilationJob:
         filename = f"{model_name.lower()}_{self.timestamp}{suffix}"
         return directory / filename
 
-    def save_fx_graph(self, model_name: str, gm) -> Path:
+    def save_fx_graph(self, model_name: str, gm) -> Path | None:
         """Save an FX graph as human-readable text.
 
         Args:
@@ -182,15 +198,18 @@ class CompilationJob:
             gm (torch.fx.GraphModule): FX graph module to save.
 
         Returns:
-            Path: Path to the saved ``fx_graphs`` artifact.
+            Path or None: Path to the saved ``fx_graphs`` artifact.
+            ``None`` when preservation is off: nothing is written.
         """
+        if not self.preserve:
+            return None
         path = self._make_path("fx_graphs", model_name, ".fx.txt")
         with open(path, "w") as f:
             f.write(gm.print_readable(print_output=False))
         logger.debug(f"Saved FX graph to {path}")
         return path
 
-    def save_pass_fx(self, model_name: str, gm, pass_name: str) -> Path:
+    def save_pass_fx(self, model_name: str, gm, pass_name: str) -> Path | None:
         """Save an FX graph produced by an individual transformation pass.
 
         Args:
@@ -199,8 +218,11 @@ class CompilationJob:
             pass_name (str): Pass name included in the artifact filename.
 
         Returns:
-            Path: Path to the indexed artifact under ``transformed_fx``.
+            Path or None: Path to the indexed artifact under ``transformed_fx``.
+            ``None`` when preservation is off: nothing is written.
         """
+        if not self.preserve:
+            return None
         pass_index = self._pass_counter
         self._pass_counter += 1
         suffix = f".pass_{pass_index}_{pass_name}.fx.txt"
@@ -210,7 +232,7 @@ class CompilationJob:
         logger.debug(f"Saved FX graph after pass {pass_index} ({pass_name}) to {path}")
         return path
 
-    def save_transformed_fx(self, model_name: str, gm) -> Path:
+    def save_transformed_fx(self, model_name: str, gm) -> Path | None:
         """Save a transformed FX graph as human-readable text.
 
         Args:
@@ -218,15 +240,18 @@ class CompilationJob:
             gm (torch.fx.GraphModule): Transformed FX graph module to save.
 
         Returns:
-            Path: Path to the saved ``transformed_fx`` artifact.
+            Path or None: Path to the saved ``transformed_fx`` artifact.
+            ``None`` when preservation is off: nothing is written.
         """
+        if not self.preserve:
+            return None
         path = self._make_path("transformed_fx", model_name, ".fx.txt")
         with open(path, "w") as f:
             f.write(gm.print_readable(print_output=False))
         logger.debug(f"Saved transformed FX graph to {path}")
         return path
 
-    def save_raw_torch(self, model_name: str, mlir_module) -> Path:
+    def save_raw_torch(self, model_name: str, mlir_module) -> Path | None:
         """Save raw Torch IR as text.
 
         Args:
@@ -234,15 +259,18 @@ class CompilationJob:
             mlir_module (object): MLIR module whose operation is serialized.
 
         Returns:
-            Path: Path to the saved ``raw`` Torch MLIR artifact.
+            Path or None: Path to the saved ``raw`` Torch MLIR artifact.
+            ``None`` when preservation is off: nothing is written.
         """
+        if not self.preserve:
+            return None
         path = self._make_path("raw", model_name, ".torch_raw.mlir")
         with open(path, "w") as f:
             f.write(mlir_module.operation.get_asm(enable_debug_info=True))
         logger.debug(f"Saved RAW Torch module to {path}")
         return path
 
-    def save_stablehlo(self, model_name: str, mlir_module) -> Path:
+    def save_stablehlo(self, model_name: str, mlir_module) -> Path | None:
         """Save StableHLO IR as text.
 
         Args:
@@ -250,8 +278,11 @@ class CompilationJob:
             mlir_module (object): MLIR module whose operation is serialized.
 
         Returns:
-            Path: Path to the saved ``stablehlo`` artifact.
+            Path or None: Path to the saved ``stablehlo`` artifact.
+            ``None`` when preservation is off: nothing is written.
         """
+        if not self.preserve:
+            return None
         path = self._make_path("stablehlo", model_name, ".stablehlo.mlir")
         with open(path, "w") as f:
             f.write(mlir_module.operation.get_asm(enable_debug_info=True))

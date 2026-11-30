@@ -51,6 +51,48 @@ def _mh(x):
     return n, 1
 
 
+# Widths H to run a rank-1 copy as [n // H, H] instead of the [numel, 1] layout from _mh.
+_RANK1_WIDTHS = (2048, 256, 32)
+
+
+def _rank1_width(n: int):
+    """Return the widest H that gives one full [128, H] tile, or None."""
+    for h in _RANK1_WIDTHS:
+        if n >= _TILE_M * h:
+            return h
+    return None
+
+
+def _wide_rank1_pair(dst, src) -> bool:
+    """Return True if the wide copy can take this rank-1 pair.
+
+    The storages must be different, because the tail window reads src again.
+    """
+    return (
+        dst.dim() == 1
+        and src.dim() == 1
+        and dst.shape == src.shape
+        and _is_castable(dst)
+        and _is_castable(src)
+        and dst.untyped_storage().data_ptr() != src.untyped_storage().data_ptr()
+    )
+
+
+def _copy_rank1_wide(dst, src, h, non_blocking=False):
+    """Copy src into dst as an [n // h, h] body and an overlapping [128, h] tail window.
+
+    The overlap gets the same values two times. Both views use one NEFF, so n is not baked.
+    """
+    n = dst.numel()
+    m = n // h
+    body = m * h
+    non_blocking = bool(non_blocking)  # Dispatch can pass None.
+    dst[:body].view(m, h).copy_(src[:body].view(m, h), non_blocking)
+    if body < n:
+        start = n - _TILE_M * h
+        dst[start:].view(_TILE_M, h).copy_(src[start:].view(_TILE_M, h), non_blocking)
+
+
 def _is_castable(t) -> bool:
     """A contiguous, non-empty, non-scalar neuron tensor of a supported dtype.
     Strided operands are beyond a contiguous-tile kernel, so they decline."""
@@ -227,6 +269,19 @@ def _reshape_to_copy_output(outputs, original_args):
     return outputs[0][:M].reshape(self.shape)
 
 
+def _run_to_copy(self, dtype=None, out_dtype=None, non_blocking=False, dest=None, **_):
+    """Cast a rank-1 tensor with the wide copy. Return None for other shapes."""
+    target = _target_dtype(dtype, out_dtype)
+    if not isinstance(self, torch.Tensor) or self.dim() != 1 or not _is_castable(self):
+        return None
+    h = _rank1_width(self.numel())
+    if h is None:
+        return None
+    out = torch.empty(self.shape, dtype=target, device=self.device)
+    _copy_rank1_wide(out, self, h, non_blocking)
+    return out
+
+
 # ── aten::copy_ ──────────────────────────────────────────────────────────────
 def _can_handle_copy(self, src=None, non_blocking=False, **_) -> bool:
     """In-place neuron->neuron copy of a contiguous, equally-shaped source (``src`` arrives
@@ -285,6 +340,17 @@ def _prepare_copy_io(self, src, non_blocking=False, dest=None, **_):
 def _reshape_copy_output(outputs, original_args):
     """copy_ returns ``self``, not a view of it."""
     return original_args[0]
+
+
+def _run_copy(self, src, non_blocking=False, dest=None, **_):
+    """Copy a rank-1 tensor with the wide views. Return None for other shapes."""
+    if not isinstance(src, torch.Tensor) or not _wide_rank1_pair(self, src):
+        return None
+    h = _rank1_width(self.numel())
+    if h is None:
+        return None
+    _copy_rank1_wide(self, src, h, non_blocking)
+    return self
 
 
 # ── aten::contiguous ─────────────────────────────────────────────────────────
@@ -392,6 +458,7 @@ def register():
             prepare_io=_prepare_to_copy_io,
             reshape_output=_reshape_to_copy_output,
             compile_key_fn=_to_copy_compile_key,
+            run_fn=_run_to_copy,
         ),
     )
     register_dynamic_nki(
@@ -412,5 +479,6 @@ def register():
             prepare_io=_prepare_copy_io,
             reshape_output=_reshape_copy_output,
             compile_key_fn=_copy_compile_key,
+            run_fn=_run_copy,
         ),
     )

@@ -13,6 +13,7 @@ Supported ops: aten.index.Tensor, aten.index_put.default
 import logging
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx import Node
 from torch.fx.passes.infra.pass_base import PassResult
 
@@ -41,6 +42,8 @@ class LegalizeIndexIndices(NeuronFXPass):
         absent are left unchanged.
     """
 
+    runs_on_region_bodies = True
+
     def call(self, gm: torch.fx.GraphModule) -> PassResult:
         """Legalize indexing nodes in an FX graph.
 
@@ -58,6 +61,7 @@ class LegalizeIndexIndices(NeuronFXPass):
 
         index_nodes = [node for node in graph.nodes if self._is_index_op(node)]
         logger.debug(f"Found {len(index_nodes)} indexing nodes")
+        fake_mode = FakeTensorMode() if index_nodes else None
 
         for node in index_nodes:
             input_tensor = node.args[0]
@@ -97,7 +101,10 @@ class LegalizeIndexIndices(NeuronFXPass):
                             kwargs={"dtype": node_meta.dtype},
                         )
                         _add_metadata_to_node(
-                            empty_node, shape=node_meta.shape, dtype=node_meta.dtype
+                            empty_node,
+                            shape=node_meta.shape,
+                            dtype=node_meta.dtype,
+                            fake_mode=fake_mode,
                         )
                     logger.debug(
                         f"Node {node.name} (index) has empty index slice, "
@@ -137,21 +144,29 @@ class LegalizeIndexIndices(NeuronFXPass):
                         args=(0,),
                         kwargs={"dtype": idx_meta.dtype},
                     )
-                    _add_metadata_to_node(zero, shape=(), dtype=idx_meta.dtype)
+                    _add_metadata_to_node(zero, shape=(), dtype=idx_meta.dtype, fake_mode=fake_mode)
                     lt = graph.call_function(torch.ops.aten.lt.Tensor, args=(idx, zero))
-                    _add_metadata_to_node(lt, shape=idx_meta.shape, dtype=torch.bool)
+                    _add_metadata_to_node(
+                        lt, shape=idx_meta.shape, dtype=torch.bool, fake_mode=fake_mode
+                    )
                     offset = graph.call_function(
                         torch.ops.aten.scalar_tensor.default,
                         args=(dim_size,),
                         kwargs={"dtype": idx_meta.dtype},
                     )
-                    _add_metadata_to_node(offset, shape=(), dtype=idx_meta.dtype)
+                    _add_metadata_to_node(
+                        offset, shape=(), dtype=idx_meta.dtype, fake_mode=fake_mode
+                    )
                     shifted = graph.call_function(torch.ops.aten.add.Tensor, args=(idx, offset))
-                    _add_metadata_to_node(shifted, shape=idx_meta.shape, dtype=idx_meta.dtype)
+                    _add_metadata_to_node(
+                        shifted, shape=idx_meta.shape, dtype=idx_meta.dtype, fake_mode=fake_mode
+                    )
                     normalized = graph.call_function(
                         torch.ops.aten.where.self, args=(lt, shifted, idx)
                     )
-                    _add_metadata_to_node(normalized, shape=idx_meta.shape, dtype=idx_meta.dtype)
+                    _add_metadata_to_node(
+                        normalized, shape=idx_meta.shape, dtype=idx_meta.dtype, fake_mode=fake_mode
+                    )
 
                 new_indices.append(normalized)
                 node_modified = True

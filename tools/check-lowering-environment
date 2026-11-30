@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Check that kLoweringEnvironment classifies each variable that the lowering code reads.
+
+A dispatch record does not hold the environment. Its name holds the variables in
+kLoweringEnvironment (torch_neuronx/csrc/core/dispatch/DispatchCacheRecord.cpp). If a lowering
+reads a variable that the list does not hold, a record made under one value serves a process with
+another value. This check finds each variable name in the lowering sources. Each name must be in
+kLoweringEnvironment or in NOT_LOWERING below.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+PACKAGE = REPO / "torch_neuronx"
+RECORD_SOURCE = PACKAGE / "csrc/core/dispatch/DispatchCacheRecord.cpp"
+
+# The sources that lower an eager op or build its dispatch entry.
+LOWERING_TREES = [
+    "python_ops",
+    "kernels",
+    "neuron_dynamo_backend",
+    "distributed",
+    "csrc/core/dispatch",
+    "csrc/core/lazy_materialization",
+    "csrc/distributed",
+]
+LOWERING_FILES = [
+    "__init__.py",
+    "utils.py",
+    "int64_policy.py",
+    "nki_hop.py",
+    "csrc/core/KernelExecution.cpp",
+    "csrc/core/NeuronOpsApi.h",
+    "csrc/core/utils/PackedInt64Utils.cpp",
+]
+
+# A quoted variable name. The scan finds a name in each form of read: a direct read, a wrapper
+# such as _getenv_bool(), or a constant such as INLINE_INVOKE_SUBGRAPH_ENV_VAR.
+_VARIABLE_NAME = re.compile(r"""["']((?:TORCH_NEURONX|NEURON|NKI|UNSAFE)_[A-Z0-9_]+)["']""")
+_LIST_ENTRY = re.compile(r'\{"([A-Z][A-Z0-9_]+)"')
+
+# Variables that the lowering sources read, but that change neither a lowering nor a dispatch
+# entry. Add a name here only when it cannot change the HLO or the dispatch metadata of an op.
+NOT_LOWERING = {
+    # Cache locations and cache control. They select where an entry is, not what it holds.
+    "TORCH_NEURONX_HLO_CACHE",
+    "TORCH_NEURONX_HLO_CACHE_DIR",
+    "TORCH_NEURONX_HLO_COMPILE_CACHE",
+    "TORCH_NEURONX_NEFF_CACHE_DIR",
+    "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
+    "TORCH_NEURONX_NEFF_DISABLE_CACHE",
+    "TORCH_NEURONX_DISABLE_NEFF_CACHE",
+    "TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT",
+    "TORCH_NEURONX_NEFF_KEY_FROM_HLO",
+    "NKI_ENABLE_TRACE_CACHE",
+    # The NEFF key holds the compiler config. HashHloCacheKey holds the target and the LNC.
+    "NEURON_CC_FLAGS",
+    "NEURON_COMPILER_OPT_LEVEL",
+    "NEURON_LOGICAL_NC_CONFIG",
+    "NEURON_DYN_NKI_PRECOMPILE",
+    # The runtime and the process setup.
+    "NEURON_NUMA_PIN",
+    "NEURON_RT_ALLOW_LEGACY_NEFF",
+    "NEURON_RT_DBG_ZEROCOPY",
+    "NEURON_RT_EXEC_TIMEOUT",
+    "NEURON_RT_MAP_HBM",
+    "NEURON_RT_NUM_CORES",
+    "NEURON_RT_PORT",
+    "NEURON_RT_RESET_CORES",
+    "NEURON_RT_ROOT_COMM_ID",
+    "NEURON_RT_VISIBLE_CORES",
+    "TORCH_NEURONX_COALESCED_CORE_RESET",
+    "TORCH_NEURONX_CPP_PROCESS_GROUP",
+    "TORCH_NEURONX_ENABLE_STREAMS",
+    "TORCH_NEURONX_ENABLE_SCALAR_CACHE",
+    "TORCH_NEURONX_ENABLE_CONCATENATION",
+    "TORCH_NEURONX_MODULE_AUTO_COMPILE",
+    # A failed op raises an error instead of a CPU fallback. A dispatch entry is the same.
+    "TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS",
+    "TORCH_NEURONX_CONTIGUOUS_FALLBACK_FATAL",
+    # The torch.compile executors.
+    "TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY",
+    "TORCH_NEURONX_DYNAMO_HILO_INFERGOLDENS",
+    "TORCH_NEURONX_DYNAMO_STABLEHLO_EXECUTOR",
+    "TORCH_NEURONX_RETAIN_DEVICE_MODE",
+    # Debug output, dumps, and metrics.
+    "TORCH_NEURONX_DEBUG_DIR",
+    "TORCH_NEURONX_DUMP_PASS_FX",
+    "TORCH_NEURONX_DYNAMO_TENSOR_DUMPS",
+    "TORCH_NEURONX_ENABLE_STACK_TRACE",
+    "TORCH_NEURONX_ENABLED_METRIC_TABLES",
+    "TORCH_NEURONX_METRICS_DIR",
+    "TORCH_NEURONX_OP_TIMELINE",
+    "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS",
+    "TORCH_NEURONX_PRESERVE_HILO_WORKDIR",
+    "NEURON_HIERARCHY_DEBUG",
+}
+
+
+def _lowering_sources():
+    paths = [path for tree in LOWERING_TREES for path in (PACKAGE / tree).rglob("*")]
+    paths += [PACKAGE / name for name in LOWERING_FILES]
+    return [p for p in paths if p.suffix in {".py", ".cpp", ".h"} and p != RECORD_SOURCE]
+
+
+def _variables_read():
+    names = set()
+    for path in _lowering_sources():
+        names.update(_VARIABLE_NAME.findall(path.read_text(errors="ignore")))
+    return names
+
+
+def _lowering_environment():
+    match = re.search(
+        r"kLoweringEnvironment\[\] = \{(.*?)\n\};", RECORD_SOURCE.read_text(), re.DOTALL
+    )
+    if not match:
+        sys.exit(f"error: cannot find kLoweringEnvironment in {RECORD_SOURCE}. Update this check.")
+    return set(_LIST_ENTRY.findall(match.group(1)))
+
+
+def main() -> int:
+    read = _variables_read()
+    listed = _lowering_environment()
+    errors = []
+    if unclassified := sorted(read - listed - NOT_LOWERING):
+        errors.append(
+            f"The lowering code reads {unclassified}, but kLoweringEnvironment does not hold "
+            "them. Add each name to kLoweringEnvironment in DispatchCacheRecord.cpp if it can "
+            "change a lowering. Otherwise, add it to NOT_LOWERING in this check."
+        )
+    if in_both := sorted(listed & NOT_LOWERING):
+        errors.append(f"{in_both} are in both kLoweringEnvironment and NOT_LOWERING.")
+    if stale := sorted(NOT_LOWERING - read):
+        errors.append(f"The lowering code does not read {stale}. Remove them from NOT_LOWERING.")
+    for error in errors:
+        print(f"error: {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

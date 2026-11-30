@@ -22,12 +22,10 @@ on:
   pull_request:
     branches:
       - main
-      - 'contribute-*'
   merge_group:
     types: [checks_requested]
     branches:
       - main
-      - 'contribute-*'
 
 permissions:
   contents: read
@@ -74,7 +72,7 @@ jobs:
           /opt/neuron-ci/wait-for-nightly-image.sh | tee /tmp/main-output.log
           IMAGE_URI=$(grep "Nightly base image ready:" /tmp/main-output.log | sed 's/.*ready: //')
           echo "Main test image ready: $IMAGE_URI"
-          echo "image_uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+          echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
   pytorch-upstream-tests:
     name: Merge Queue Gate (full upstream)
     needs: [build-tests-image, resolve-labels]

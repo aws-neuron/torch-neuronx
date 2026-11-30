@@ -51,6 +51,30 @@ def torch_dtype_to_scalar_type(dtype: torch.dtype) -> int | None:
     return TORCH_DTYPE_TO_SCALAR_TYPE.get(dtype)
 
 
+SCALAR_TYPE_TO_TORCH_DTYPE: dict[int, torch.dtype] = {
+    ordinal: dtype for dtype, ordinal in TORCH_DTYPE_TO_SCALAR_TYPE.items()
+}
+
+
+def scalar_type_to_torch_dtype(value):
+    """Convert a ``c10::ScalarType`` ordinal to a ``torch.dtype``.
+
+    Args:
+        value (int | torch.dtype | None): A ScalarType ordinal, a dtype, or ``None``.
+
+    Returns:
+        torch.dtype | None: The dtype for a mapped ordinal. Any other value is
+        returned unchanged.
+
+    Note:
+        The C++ dispatcher passes a ``ScalarType?`` argument to Python as its integer
+        ordinal. A comparison with ``tensor.dtype`` is always false for that integer.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return SCALAR_TYPE_TO_TORCH_DTYPE.get(value, value)
+    return value
+
+
 # The capitalized ScalarType name PyTorch uses in error messages and
 # ``Tensor.type()`` (e.g. "Half", not "float16"). These are the ``#name``
 # tokens from ``AT_FORALL_SCALAR_TYPES_WITH_COMPLEX_AND_QINTS`` in

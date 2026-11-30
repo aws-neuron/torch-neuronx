@@ -190,3 +190,32 @@ class TestStreamContext:
         # Should be usable as context manager
         with context:
             assert torch_neuronx.current_stream() == stream
+
+    def test_device_module_stream_context(self):
+        """torch.neuron.StreamContext selects a stream, as torch.cuda.StreamContext does."""
+        default_stream = torch_neuronx.current_stream()
+        stream = torch.neuron.Stream()
+        context = torch.neuron.StreamContext(stream)
+        assert isinstance(context, torch_neuronx.StreamContext)
+        with context:
+            assert torch_neuronx.current_stream() == stream
+        assert torch_neuronx.current_stream() == default_stream
+
+        with torch.neuron.StreamContext(None):
+            assert torch_neuronx.current_stream() == default_stream
+
+    def test_stream_context_through_get_device_module(self):
+        """Device-generic code takes StreamContext from torch.get_device_module().
+
+        That module is torch.neuron with or without a device, as it is torch.cuda on CUDA.
+        """
+        device_module = torch.get_device_module()
+        assert device_module is torch.neuron
+        assert torch.get_device_module("neuron") is torch.neuron
+        assert torch.get_device_module(torch.device("neuron", 0)) is torch.neuron
+
+        default_stream = torch_neuronx.current_stream()
+        stream = device_module.Stream(priority=0)
+        with device_module.StreamContext(stream):
+            assert torch_neuronx.current_stream() == stream
+        assert torch_neuronx.current_stream() == default_stream

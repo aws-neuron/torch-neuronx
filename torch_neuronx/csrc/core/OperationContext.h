@@ -5,6 +5,7 @@
 #include <torch/torch.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <future>
@@ -26,6 +27,12 @@ namespace at::neuron {
 
 // OS thread ID via gettid(2) — avoids depending on Kineto's ThreadUtil.h from core code.
 inline int32_t getOsTid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
+
+// Process-wide id for a submitted operation. The first id is 1, so 0 means "not submitted".
+inline uint64_t NextOperationId() {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Sequence number for kHost completion ordering.
 using HostCompletionSeq = uint64_t;
@@ -74,16 +81,17 @@ using ConcatenationFailureCallback = std::function<void(OperationContext*)>;
 //
 class ConcatenationState {
  public:
-  // Constructor requires all state upfront - immutable after construction
+  // Ownership and group identity are fixed at construction. Runtime progress uses atomics.
   // @param concat_op The merged/concatenated operation (must not be null, ownership transferred)
   // @param cascading_ops Individual operations that were merged (must not contain nulls)
   // @param failure_callback Callback invoked on concatenation failure (required)
   ConcatenationState(std::unique_ptr<OperationContext> concat_op,
                      std::vector<OperationContext*> cascading_ops,
-                     ConcatenationFailureCallback failure_callback)
+                     ConcatenationFailureCallback failure_callback, uint64_t metrics_id = 0)
       : concatenated_operation_(std::move(concat_op)),
         cascading_operations_(std::move(cascading_ops)),
-        failure_callback_(std::move(failure_callback)) {
+        failure_callback_(std::move(failure_callback)),
+        metrics_id_(metrics_id) {
     TORCH_CHECK(concatenated_operation_ != nullptr,
                 "ConcatenationState requires a non-null concatenated operation");
     TORCH_CHECK(failure_callback_ != nullptr,
@@ -127,6 +135,10 @@ class ConcatenationState {
     return compiled_cascading_ops_count_.load(std::memory_order_acquire);
   }
 
+  uint64_t GetMetricsId() const { return metrics_id_; }
+  void MarkDeviceSubmitted() { device_submitted_.store(true, std::memory_order_release); }
+  bool WasDeviceSubmitted() const { return device_submitted_.load(std::memory_order_acquire); }
+
  private:
   // The merged operation that will actually execute (sole owner)
   const std::unique_ptr<OperationContext> concatenated_operation_;
@@ -137,7 +149,11 @@ class ConcatenationState {
   // Callback to handle concatenation failures (invalidate cache, cleanup, etc.)
   const ConcatenationFailureCallback failure_callback_;
 
-  // Compilation completion tracking (only mutable member - tracks runtime progress)
+  const uint64_t metrics_id_;
+  // The scheduling thread publishes submission before the completion thread reads it.
+  std::atomic<bool> device_submitted_{false};
+
+  // Compilation completion tracking
   std::atomic<size_t> compiled_cascading_ops_count_{0};
 };
 
@@ -238,6 +254,9 @@ struct OperationContext {
   // nrt-async execution state
   nrt::AsyncSchedulingState nrt_async_state_ = {};
 
+  // True while NRT has not published the collective sequence.
+  std::atomic<bool> sequence_publish_pending_{false};
+
   // Per-operation async completion status, written on completion.
   // Default NRT_FAILURE ensures unset status is treated as error (fail-closed).
   NRT_STATUS nrt_status_{NRT_FAILURE};
@@ -258,7 +277,6 @@ struct OperationContext {
   //   since ConcatenationState owns the concatenated op via unique_ptr
   std::shared_ptr<ConcatenationState> concatenation_state_ = nullptr;
   ConcatenationState* concatenation_state_raw_ = nullptr;
-
   // Timing information for performance analysis
   std::chrono::steady_clock::time_point submit_start =
       {};  // Top of SubmitOperationContext (PyTorch thread)
@@ -269,7 +287,12 @@ struct OperationContext {
   std::chrono::steady_clock::time_point execute_end = {};
   std::chrono::steady_clock::time_point concat_start = {};
   std::chrono::steady_clock::time_point concat_end = {};
-  std::chrono::steady_clock::time_point dispatch_start = {};  // RuntimeWorker picks up op
+  std::chrono::steady_clock::time_point dispatch_start = {};   // RuntimeWorker picks up op
+  std::chrono::steady_clock::time_point compile_enqueue = {};  // Pushed to compilation_queue_
+  std::chrono::steady_clock::time_point compile_dequeue = {};  // Popped by RuntimeWorker
+  std::chrono::steady_clock::time_point ready_time = {};       // First MarkExecutionReady()
+  std::chrono::steady_clock::time_point schedule_return = {};  // Kernel Schedule() returned
+  uint64_t op_id = 0;                                          // NextOperationId() at submit
 
   // PyTorch tracing identifiers for linking with torch profiler and neuron-tools.
   // Upon SubmitOperationContext, pytorch_sequence_nr and pytorch_thread_id are populated with the
@@ -406,9 +429,28 @@ struct OperationContext {
   bool RequiresPrepare() const { return kernel_execution->RequiresPrepare(); }
 
   // Mark operation as ready for execution (compilation complete or direct op)
-  void MarkExecutionReady() { execution_ready_.store(true, std::memory_order_release); }
+  void MarkExecutionReady() {
+    if (!execution_ready_.load(std::memory_order_relaxed)) {
+      ready_time = std::chrono::steady_clock::now();
+    }
+    execution_ready_.store(true, std::memory_order_release);
+  }
   // Check if operation is ready for execution
   bool IsExecutionReady() const { return execution_ready_.load(std::memory_order_acquire); }
+
+  bool TryFinalize() {
+    bool expected = false;
+    return finalized_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                              std::memory_order_acquire);
+  }
+
+  void MarkExecutionQueueDepthCounted() {
+    execution_queue_depth_counted_.store(true, std::memory_order_release);
+  }
+
+  bool TryClearExecutionQueueDepthCounted() {
+    return execution_queue_depth_counted_.exchange(false, std::memory_order_acq_rel);
+  }
 
   // True when the operation has no execution stage after compilation.
   bool EndsAtCompilation() const { return RequiresCompilation() && !RequiresExecution(); }
@@ -483,6 +525,9 @@ struct OperationContext {
 
  private:
   OperationContext() = default;
+
+  std::atomic<bool> finalized_{false};
+  std::atomic<bool> execution_queue_depth_counted_{false};
 
   // Helper function to check if a time point is unset
   static bool IsTimePointUnset(const std::chrono::steady_clock::time_point& time_point) {

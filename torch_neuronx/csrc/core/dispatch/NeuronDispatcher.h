@@ -15,6 +15,10 @@
 #include "torch_neuronx/csrc/core/lazy_materialization/TransformationTypes.h"
 #include "torch_neuronx/csrc/core/utils/CPUFallbackContext.h"
 
+namespace at::neuron {
+class DeferredHlo;
+}  // namespace at::neuron
+
 namespace torch_neuronx {
 namespace dispatch {
 
@@ -26,8 +30,18 @@ namespace dispatch {
  * handled entirely in C++ with no Python calls.
  */
 struct DispatchCacheEntry {
-  // StableHLO IR bytes for this (op, shape) combination
+  // StableHLO IR bytes for this (op, shape) combination. Empty for an entry that is
+  // loaded from a dispatch record: the kernel then reads hlo_cache_key on demand.
   std::vector<uint8_t> stablehlo_bytes;
+
+  // Persistent HLO cache entry that holds stablehlo_bytes, and the XXH3_128 of those
+  // bytes. Empty when the lowering stored no HLO cache entry.
+  std::string hlo_cache_key;
+  std::string hlo_hash;
+
+  // Set on an entry that is loaded from a dispatch record and needs HLO. Its kernels read
+  // the HLO through this object. Not persisted.
+  std::shared_ptr<const at::neuron::DeferredHlo> deferred_hlo;
 
   // Cache key for the CompilationCache (NEFF lookup)
   std::string neff_cache_key;
@@ -37,6 +51,9 @@ struct DispatchCacheEntry {
 
   // Number of inputs in the compiled IR. -1 preserves legacy filtering.
   int64_t ir_input_count = -1;
+
+  // IR inputs traced at their broadcast base shape
+  std::vector<int> broadcast_int64_inputs;
 
   // Which original outputs the HLO produces
   std::vector<int> kept_output_indices;
@@ -67,6 +84,8 @@ struct DispatchCacheEntry {
   bool is_inplace = false;
   bool has_collectives = false;
   bool is_empty_tensor = false;
+  // The lowering chose an implementation without a kernel: run the op's Python wrapper.
+  bool run_python_wrapper = false;
 
   // Inferred output dtypes at original (pre-downcast) precision.
   // Used by DispatchWithCasting to upcast execution outputs to user-expected dtypes.
@@ -82,6 +101,10 @@ struct DispatchCacheEntry {
   std::vector<NkiOutputSpec> nki_output_specs;
   std::unordered_map<int, int> nki_operand_output_aliases;  // input_idx → output_idx
   bool has_nki_config = false;
+
+  // The op's cpu_fallback_if predicate chose CPU for this cache key. The dispatcher runs the op
+  // on CPU in every build, without a lowering.
+  bool cpu_fallback = false;
 };
 
 /**
@@ -114,6 +137,26 @@ struct OpRegistration {
   // Optional callback that adds operation-specific output metadata to a
   // LoweringResult. Called after lowering and by the empty-tensor Meta path.
   py::object lowering_result_transform = py::none();
+
+  // With skip_cache, a call is still cached when every arg named here is not None.
+  std::unordered_set<std::string> cache_if_set_argnames;
+
+  // Optional callback for a functional op on the DispatchImpl path. C++ calls it when a
+  // tensor argument has a dim of size > 1 and stride 0, before PreprocessArgs makes the
+  // argument dense. It returns one tensor, or None to continue the normal dispatch.
+  py::object broadcast_fn = py::none();
+
+  // Optional predicate over the logical args. On a cache miss, True runs the op on CPU and
+  // caches that choice, so a cache hit takes the CPU path without the GIL.
+  py::object cpu_fallback_if = py::none();
+
+  // Optional validate_static_inputs of the op, which lower_func also runs. A dispatch record
+  // replaces lower_func, so C++ calls it before it uses a record. The check can read a value
+  // that the cache key does not hold.
+  py::object validate_inputs = py::none();
+  // When true, a call whose Tensor[] arguments span devices runs the op's
+  // CompositeExplicitAutograd kernel (see HasMixedDeviceSlowPath). Set by RegisterOp.
+  bool has_mixed_device_slow_path = false;
 };
 
 /**
@@ -169,7 +212,10 @@ class NeuronDispatcher {
   void RegisterOp(const std::string& op_name, py::object python_wrapper,
                   py::object lower_func = py::none(), std::vector<int64_t> static_argnums_vec = {},
                   std::vector<std::string> static_argnames_vec = {}, bool skip_cache = false,
-                  py::object lowering_result_transform = py::none());
+                  py::object lowering_result_transform = py::none(),
+                  std::vector<std::string> cache_if_set_argnames_vec = {},
+                  py::object broadcast_fn = py::none(), py::object cpu_fallback_if = py::none(),
+                  py::object validate_inputs = py::none());
 
   /**
    * Dedicated boxed handler for aten::scalar_tensor.
@@ -245,6 +291,13 @@ class NeuronDispatcher {
                                       const OpRegistration& reg);
 
   /**
+   * True when this call must re-lower: reg.skip_cache is set and at least one
+   * cache_if_set_argnames arg is None or not in the schema.
+   */
+  static bool SkipCache(const OpRegistration& reg, const c10::FunctionSchema& schema,
+                        const std::vector<c10::IValue>& args);
+
+  /**
    * Step 4: Get cached lowering or perform lowering on miss.
    *
    * This is the ONLY place where cache hit vs miss diverges:
@@ -279,13 +332,12 @@ class NeuronDispatcher {
    * Step 8: Enqueue an XLA operation to the OperationExecutionEngine.
    * Mirrors the logic of _submit_xla_task_to_pipeline binding.
    */
-  static void EnqueueXlaOperation(const std::string& op_name,
-                                  const std::vector<torch::Tensor>& inputs,
-                                  std::vector<torch::Tensor>& outputs,
-                                  const std::vector<uint8_t>& ir_bytes,
-                                  const std::string& cache_key, bool has_collectives, int device_id,
-                                  at::neuron::CPUFallbackContext fallback_ctx = {},
-                                  const std::string& hierarchy_string = "");
+  static void EnqueueXlaOperation(
+      const std::string& op_name, const std::vector<torch::Tensor>& inputs,
+      std::vector<torch::Tensor>& outputs, const std::vector<uint8_t>& ir_bytes,
+      const std::string& cache_key, bool has_collectives, int device_id,
+      at::neuron::CPUFallbackContext fallback_ctx = {}, const std::string& hierarchy_string = "",
+      std::shared_ptr<const at::neuron::DeferredHlo> deferred_hlo = nullptr);
 
   // ── Internal helpers ──
 
@@ -294,6 +346,16 @@ class NeuronDispatcher {
 
   /** Cache insert. */
   void CacheInsert(const std::string& cache_key, std::shared_ptr<DispatchCacheEntry> entry);
+
+  /** Erases the entry of cache_key only when it is still entry, so a newer one stays. */
+  void CacheEraseIfSame(const std::string& cache_key, const DispatchCacheEntry* entry);
+
+  /**
+   * Returns the entry of a dispatch record from an earlier process, or nullptr on a miss.
+   * When its HLO cache entry is gone at the first HLO read, the entry and its record are
+   * dropped, so the next dispatch of cache_key lowers again.
+   */
+  std::shared_ptr<DispatchCacheEntry> LoadPersistedEntry(const std::string& cache_key);
 
   /** Get Neuron device from first tensor in args. */
   static torch::Device ExtractDevice(const std::vector<c10::IValue>& args);

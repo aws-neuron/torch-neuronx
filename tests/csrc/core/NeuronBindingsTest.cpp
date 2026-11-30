@@ -1,13 +1,19 @@
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "tests/csrc/mocks/MockNRT.h"
 #include "tests/csrc/utils/TestUtils.h"
 #include "torch_neuronx/csrc/core/KernelExecution.h"
+#include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
+
+namespace torch_neuronx {
+void neuron_init();
+}
 
 using namespace at::neuron;
 using namespace at::neuron::testing;
@@ -126,6 +132,49 @@ TEST_F(NeuronBindingsTest, ExecuteCompiledGraphCompileToNeffThrows) {
 
   // NEFF is pre-compiled, CompileToNeff should throw
   EXPECT_THROW(kernel.CompileToNeff(), std::logic_error);
+}
+
+// Normal process exit closes NRT before the operating system reclaims resources.
+TEST_F(NeuronBindingsTest, ProcessExitClosesNrt) {
+  EXPECT_EXIT(
+      {
+        std::atexit([] { std::_Exit(0); });
+        c10_neuron::set_initialized(false);
+        EXPECT_CALL(*mock_nrt_, nrt_init(_, _, _)).WillOnce(Return(NRT_SUCCESS));
+        EXPECT_CALL(*mock_nrt_, nrt_get_visible_vnc_count(_))
+            .WillRepeatedly(DoAll(SetArgPointee<0>(1), Return(NRT_SUCCESS)));
+        EXPECT_CALL(*mock_nrt_, nrt_close()).WillOnce(::testing::Invoke([] { std::_Exit(42); }));
+
+        try {
+          torch_neuronx::neuron_init();
+        } catch (...) {
+          std::_Exit(2);
+        }
+        std::exit(1);
+      },
+      ::testing::ExitedWithCode(42), "");
+}
+
+// A stalled NRT call makes normal close unsafe, so process exit skips nrt_close.
+TEST_F(NeuronBindingsTest, UnsafeProcessExitSkipsNrtClose) {
+  EXPECT_EXIT(
+      {
+        std::atexit([] { std::_Exit(0); });
+        c10_neuron::set_initialized(false);
+        EXPECT_CALL(*mock_nrt_, nrt_init(_, _, _)).WillOnce(Return(NRT_SUCCESS));
+        EXPECT_CALL(*mock_nrt_, nrt_get_visible_vnc_count(_))
+            .WillRepeatedly(DoAll(SetArgPointee<0>(1), Return(NRT_SUCCESS)));
+        EXPECT_CALL(*mock_nrt_, nrt_close()).WillOnce(::testing::Invoke([] { std::_Exit(42); }));
+
+        try {
+          torch_neuronx::neuron_init();
+        } catch (...) {
+          std::_Exit(2);
+        }
+        torch_neuronx::mark_teardown_unsafe();
+        std::exit(1);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 int main(int argc, char** argv) {

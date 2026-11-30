@@ -20,12 +20,22 @@
       "root": true
     },
     {
+      "forked": false,
+      "items": [
+        "tests/device/test_multi_device.py"
+      ],
+      "marker": "not needs_process_isolation",
+      "name": "ATen Tail Tests",
+      "neff_cache": true,
+      "node": "aten-tail-tests",
+      "num_workers": 1
+    },
+    {
       "forked": true,
       "items": [
         "tests/device/test_multi_device.py"
       ],
-      "name": "ATen Tail Tests",
-      "neff_cache": true,
+      "marker": "needs_process_isolation",
       "node": "aten-tail-tests",
       "num_workers": 1
     },
@@ -53,7 +63,8 @@
     {
       "env": {
         "TORCH_NEURONX_NEFF_CACHE_DIR": "/tmp/neff_cache_owned_by_tests",
-        "TORCH_NEURONX_NEFF_KEY_FROM_HLO": null
+        "TORCH_NEURONX_NEFF_KEY_FROM_HLO": null,
+        "TORCH_NEURONX_PER_WORKER_NEFF_CACHE": "1"
       },
       "forked": true,
       "items": [
@@ -126,7 +137,8 @@
       "forked": true,
       "ignore": [
         "tests/distributed/collective_ops/test_multistream_collectives_with_host_cc.py",
-        "tests/distributed/collective_ops/test_strided_collectives_perf.py"
+        "tests/distributed/collective_ops/test_strided_collectives_perf.py",
+        "tests/distributed/test_neuron_token_switch_ep64.py"
       ],
       "items": [
         "tests/distributed"
@@ -150,7 +162,8 @@
       "forked": true,
       "ignore": [
         "tests/distributed/collective_ops/test_multistream_collectives_with_host_cc.py",
-        "tests/distributed/collective_ops/test_strided_collectives_perf.py"
+        "tests/distributed/collective_ops/test_strided_collectives_perf.py",
+        "tests/distributed/test_neuron_token_switch_ep64.py"
       ],
       "items": [
         "tests/distributed"
@@ -160,14 +173,24 @@
     },
     {
       "env": {
-        "NEURON_CC_FLAGS": "--disable-internal-gather-scatter-bound-check",
+        "TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST": "0",
         "TORCH_NEURONX_INT64_MODE": "packed",
         "TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS": "1"
       },
       "forked": false,
       "isolated_pass": true,
       "items": [
-        "tests/python_ops/test_dynamic_nki_kernels.py"
+        "tests/neuron_dynamo_backend/e2e/test_grouped_mm_e2e.py::TestCompiledGroupedMM",
+        "tests/neuron_dynamo_backend/e2e/test_grouped_mm_e2e.py::TestGraphBreakGate",
+        "tests/neuron_dynamo_backend/e2e/test_grouped_mm_e2e.py::TestSavedWeight",
+        "tests/neuron_dynamo_backend/e2e/test_grouped_mm_e2e.py::TestStoredLayoutGate",
+        "tests/neuron_dynamo_backend/e2e/test_grouped_mm_e2e.py::TestTransposedWeightInput",
+        "tests/python_ops/dynamic_nki",
+        "tests/python_ops/test_dynamic_nki_kernels.py",
+        "tests/python_ops/test_grouped_mm.py::TestRaggedWeightGradNonFinite",
+        "tests/python_ops/test_grouped_mm.py::TestFlatSchedule",
+        "tests/python_ops/test_grouped_mm.py::TestFlatScheduleOnDevice",
+        "tests/python_ops/test_grouped_mm.py::TestFlatGroupedMM"
       ],
       "name": "Dynamic NKI Unit Tests",
       "node": "dynamic-nki-unit-tests",
@@ -175,34 +198,6 @@
     },
     {
       "env": {
-        "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE": null,
-        "TORCH_NEURONX_ENABLE_HOST_CC": "0",
-        "TORCH_NEURONX_ENABLE_STREAMS": "0"
-      },
-      "forked": true,
-      "items": [
-        "tests/streams"
-      ],
-      "marker": "not nrt_stream_config",
-      "node": "aten-tail-tests",
-      "num_workers": 1
-    },
-    {
-      "env": {
-        "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE": null,
-        "TORCH_NEURONX_ENABLE_HOST_CC": "0",
-        "TORCH_NEURONX_ENABLE_STREAMS": "0"
-      },
-      "forked": true,
-      "items": [
-        "tests/distributed/collective_ops/test_all_reduce.py::TestNondefaultCollectivesWithoutHostCC"
-      ],
-      "node": "aten-tail-tests",
-      "num_workers": 1
-    },
-    {
-      "env": {
-        "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE": null,
         "TORCH_NEURONX_ENABLE_HOST_CC": "0",
         "TORCH_NEURONX_ENABLE_STREAMS": "1"
       },
@@ -212,6 +207,64 @@
       ],
       "node": "aten-tail-tests",
       "num_workers": 1
+    },
+    {
+      "also_in_root": true,
+      "execution_config": "hostcc",
+      "forked": true,
+      "items": [
+        "tests/python_ops/test_foreach_copy.py",
+        "tests/python_ops/test_chunk_cat.py",
+        "tests/operations/test_split_with_sizes_copy.py",
+        "tests/python_ops/test_cat_shared_storage.py",
+        "tests/neuron_dynamo_backend/e2e/test_foreach_ops.py::TestForeachCopyE2E",
+        "tests/neuron_dynamo_backend/unit/test_decompositions.py::TestChunkCatDecompositionE2E",
+        "tests/python_ops/test_fused_adam.py::TestFusedAdamW::test_fused_adamw_mixed_zero_size_params"
+      ],
+      "name": "Distributed FSDPv2 - collective overlap",
+      "node": "dist-fsdp2-collective-overlap",
+      "num_workers": 8,
+      "soft_fail": false
+    },
+    {
+      "also_in_root": true,
+      "execution_config": "hostcc",
+      "forked": true,
+      "items": [
+        "tests/distributed/process_group/test_process_group_streams.py"
+      ],
+      "node": "dist-fsdp2-collective-overlap",
+      "num_workers": 1,
+      "soft_fail": false
+    },
+    {
+      "also_in_root": true,
+      "env": {
+        "NEURON_LOGICAL_NC_CONFIG": "1"
+      },
+      "execution_config": "hostcc",
+      "forked": true,
+      "items": [
+        "tests/distributed/module_auto_compile/test_auto_compile_distributed.py::TestAutoCompileDistributed::test_tp_fsdp_no_crash",
+        "tests/distributed/module_auto_compile/test_auto_compile_distributed.py::TestAutoCompileDistributed::test_post_promotion_matches_baseline",
+        "tests/distributed/module_auto_compile/test_auto_compile_distributed.py::TestAutoCompileDistributed::test_tp_fsdp_sac_matches_baseline"
+      ],
+      "node": "dist-fsdp2-collective-overlap",
+      "num_workers": 1,
+      "soft_fail": false
+    },
+    {
+      "comment": "The tests in this file compare the time of each compilation with a budget. Thus this run does not use the NEFF cache or the NKI trace cache. This includes the NEFF cache that CI downloads from S3. With a cache hit, the measured time is short and the retry pass always passes.",
+      "env": {
+        "NKI_ENABLE_TRACE_CACHE": "0",
+        "TORCH_NEURONX_NEFF_DISABLE_CACHE": "1"
+      },
+      "forked": false,
+      "items": [
+        "tests/neuron_dynamo_backend/component/flex/test_flex_attention_shape_matrix.py"
+      ],
+      "node": "aten-tail-tests",
+      "num_workers": 16
     }
   ]
 }

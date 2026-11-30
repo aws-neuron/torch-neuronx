@@ -47,6 +47,8 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from execution_config import CACHE_ENV_DIRS, EXECUTION_CONFIG_FLAGS, OVERLAP_SUFFIX
+
 
 # Anchor path: the workspace root is the repository directory containing
 # tests/, tools/, etc. Computed by walking up from this file (which lives at
@@ -122,7 +124,9 @@ TIMEOUT_EXIT_CODES = {124, 130, 137}
 # ---------------------------------------------------------------------------
 # Pure helpers (unit-testable)
 # ---------------------------------------------------------------------------
-def derive_safe_name(items: Sequence[str], shard_id: int | None) -> str:
+def derive_safe_name(
+    items: Sequence[str], shard_id: int | None, execution_config: str | None = None
+) -> str:
     """Build the artifact filename stem from items + shard.
 
     First item drives the stem; if there are more, append ``_and_N_more``.
@@ -137,7 +141,7 @@ def derive_safe_name(items: Sequence[str], shard_id: int | None) -> str:
         stem = f"{stem}_and_{len(items)}_more"
     if shard_id is not None:
         stem = f"{stem}_shard{shard_id}"
-    return stem
+    return stem + (OVERLAP_SUFFIX if execution_config == "hostcc" else "")
 
 
 def derive_report_paths(output_dir: Path, safe: str) -> dict[str, Path]:
@@ -272,6 +276,8 @@ def build_pytest_argv(
         argv.extend([f"--shard-id={args.shard_id}", f"--num-shards={args.num_shards}"])
     for ign in args.ignore:
         argv.append(f"--ignore={_resolve_item_path(ign)}")
+    if args.execution_config == "hostcc":
+        argv.extend(["-o", f"cache_dir={args.cache_root / 'pytest' / args.name}"])
     argv.extend(extra)
     argv.extend(_resolve_item_path(item) for item in args.items)
     return argv
@@ -370,6 +376,7 @@ def run_with_timeout(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
             bufsize=1,
             start_new_session=True,
             env=env,
@@ -470,6 +477,7 @@ Examples:
     )
     parser.add_argument("items", nargs="*")
     parser.set_defaults(forked=None, marker=None, env={}, allow_empty=False)
+    parser.add_argument("--execution-config", choices=tuple(EXECUTION_CONFIG_FLAGS))
     args = parser.parse_args(argv)
     if bool(args.node) == bool(args.items):
         parser.error("Give the test items or --node, but not both.")
@@ -493,6 +501,20 @@ Examples:
 # ---------------------------------------------------------------------------
 # Top-level orchestration helpers (named functions, not inline subprocesses)
 # ---------------------------------------------------------------------------
+def resolve_execution_config(args: argparse.Namespace) -> None:
+    """Resolve flags before report names and cache keys. Explicit mode takes precedence."""
+    args.env = dict(args.env)
+    if args.execution_config is not None:
+        streams, host_cc = EXECUTION_CONFIG_FLAGS[args.execution_config]
+        args.env["TORCH_NEURONX_ENABLE_STREAMS"] = streams
+        args.env["TORCH_NEURONX_ENABLE_HOST_CC"] = host_cc
+    elif (
+        args.env.get("TORCH_NEURONX_ENABLE_HOST_CC", os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC"))
+        == "1"
+    ):
+        args.execution_config = "hostcc"
+
+
 def node_runs(args: argparse.Namespace) -> list[argparse.Namespace]:
     """Return one pytest run for each config entry of ``args.node``.
 
@@ -517,9 +539,11 @@ def node_runs(args: argparse.Namespace) -> list[argparse.Namespace]:
         run.forked = entry.get("forked")
         run.marker = entry.get("marker")
         run.env = entry.get("env", {})
+        run.execution_config = args.execution_config or entry.get("execution_config")
+        resolve_execution_config(run)
         if entry["num_workers"] is not None:
             run.num_workers = entry["num_workers"]
-        run.name = derive_safe_name(run.items, run.shard_id)
+        run.name = derive_safe_name(run.items, run.shard_id, run.execution_config)
         if any(r.name == run.name for r in runs):
             run.name += f"_{len(runs)}"
         runs.append(run)
@@ -653,6 +677,10 @@ def run_items(args: argparse.Namespace, shim: Path) -> int:
         else:
             pytest_env[name] = value
 
+    if args.execution_config == "hostcc":
+        for variable, directory in CACHE_ENV_DIRS.items():
+            pytest_env[variable] = str(args.cache_root / directory)
+
     paths = derive_report_paths(args.output_dir, args.name)
     print(f"=== Running: {' '.join(args.items)} ===")
     main_cmd = build_pytest_argv(args, paths, num_workers=args.num_workers)
@@ -713,7 +741,13 @@ def run_items(args: argparse.Namespace, shim: Path) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    with tempfile.TemporaryDirectory(prefix="upstream-collective-overlap-") as cache_root:
+        args.cache_root = Path(cache_root)
+        return run(args)
 
+
+def run(args: argparse.Namespace) -> int:
+    """Keep mode-specific caches until report generation and cache upload finish."""
     # Chdir to the workspace root before any file ops. Every relative path
     # below (args.output_dir, --json-report-file, pytest test targets,
     # generate_hud.py, convert_reports.py) depends on it. The bash script
@@ -727,7 +761,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.node:
         runs = node_runs(args)
     else:
-        args.name = derive_safe_name(args.items, args.shard_id)
+        resolve_execution_config(args)
+        args.name = derive_safe_name(args.items, args.shard_id, args.execution_config)
         runs = [args]
     if not all(_is_repo_path(item) for run in runs for item in run.items):
         clone_upstream_tests(args.pytorch_fork_branch)
@@ -739,14 +774,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     # a miss or S3 error just means a cold compile. The job name (the node id, or
     # the same stem as the report artifacts) scopes the S3 prefix, unique per
     # matrix node across the full suite (not just the smoke set).
-    cache = None
+    caches = {}
     if args.download_neff_cache:
         # Late import: sibling runner module, resolved via the runner dir on
         # sys.path at runtime (mirrors step_summary / job_metadata below).
         from persistent_cache import PersistentNeffCache
 
-        cache = PersistentNeffCache(args.node or args.name)
-        cache.hydrate()
+        for run in runs:
+            hostcc = run.execution_config == "hostcc"
+            if hostcc in caches:
+                continue
+            cache_name = (args.node or run.name).removesuffix(OVERLAP_SUFFIX)
+            if hostcc:
+                cache_name += OVERLAP_SUFFIX
+            cache = PersistentNeffCache(cache_name)
+            if hostcc:
+                cache.neff_dir = str(
+                    args.cache_root / CACHE_ENV_DIRS["TORCH_NEURONX_NEFF_CACHE_DIR"]
+                )
+            cache.hydrate()
+            caches[hostcc] = cache
 
     # Build the env-lock LD_PRELOAD shim once; each pass preloads it. See the
     # "env-lock LD_PRELOAD shim" section.
@@ -776,10 +823,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Persistent cache: on --refresh-neff-cache, upload newly-compiled NEFFs back
     # to S3 (upload() further restricts this to the main branch), then drop the
     # cache_metrics file the aggregator collects. Non-fatal.
-    if cache is not None:
+    for hostcc, cache in caches.items():
         if args.refresh_neff_cache:
             cache.upload()
-        cache.write_metrics(args.output_dir)
+        metrics_dir = args.output_dir
+        if len(caches) > 1:
+            metrics_dir /= "hostcc" if hostcc else "default"
+        cache.write_metrics(metrics_dir)
 
     if args.soft_fail and exit_code != 0:
         print(

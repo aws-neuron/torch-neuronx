@@ -7,6 +7,9 @@
 #include <thread>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 
+#include "torch_neuronx/csrc/core/OperationExecutionEngine.h"
+#include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
+
 namespace torch_neuronx {
 namespace distributed {
 
@@ -90,10 +93,9 @@ void NeuronWork::setException(std::exception_ptr exception_ptr) {
 }
 
 void NeuronWork::markFutureWithError() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (future_ && !future_->completed() && exception_) {
-    future_->setError(exception_);
-  }
+  const auto eptr = exception();
+  if (!eptr) return;
+  CompleteFuture(SnapshotFuture().first, {}, eptr, stream_);
 }
 
 void NeuronWork::handleException() {
@@ -125,7 +127,16 @@ bool NeuronWork::isCompleted() {
     }
   }
 
-  return end_event_.query();
+  // query() throws when the event carries a stream error. This runs on the
+  // watchdog thread, so store the error on the Work. The caller sees it
+  // through wait() or the future.
+  try {
+    return end_event_.query();
+  } catch (...) {
+    setException(std::current_exception());
+    markFutureWithError();
+    return true;
+  }
 }
 
 bool NeuronWork::isSuccess() const {
@@ -158,11 +169,18 @@ bool NeuronWork::checkTimeout(std::optional<std::chrono::milliseconds> timeout) 
   std::string exception_msg = oss.str();
   LOG(ERROR) << exception_msg;
 
+  // Do not set the future error here. The watchdog holds work_mutex_, and the future's
+  // then() callbacks run inline. The caller calls abort(), which sets the error.
   std::exception_ptr exception_ptr = std::make_exception_ptr(std::runtime_error(exception_msg));
   setException(exception_ptr);
 
-  // This ensures code waiting on getFuture() sees the timeout error
-  markFutureWithError();
+  // Report before releasing: the event unblocks the consumer stream,
+  // so the subclass must record the failure first.
+  onTimeout();
+
+  // Release any event_wait parked on this event before abort() runs. A completed record
+  // keeps its first result, so an error from onTimeout() stays.
+  end_event_.complete_event();
 
   return true;
 }
@@ -196,31 +214,67 @@ void NeuronWork::recordStartEvent(at::neuron::NeuronStream* stream) {
 void NeuronWork::recordEndEvent(at::neuron::NeuronStream* stream, bool async_op) {
   at::neuron::NeuronStream& record_stream = (stream != nullptr) ? *stream : stream_;
   end_event_.record(record_stream);
+  CreateFuture(record_stream);
+  MarkFutureComplete(record_stream, async_op);
+}
 
+void NeuronWork::CreateFuture(at::neuron::NeuronStream& stream, bool device_aware) {
+  // Empty device list is a CPU future: markCompleted skips storage extraction and
+  // event recording entirely, so it is safe to complete late.
+  std::vector<at::Device> devices;
+  if (device_aware) devices.push_back(device_);
+
+  c10::Stream c10_stream = stream.unwrap();
+  std::vector<c10::Stream> streams{c10_stream};
+  c10::MultiStreamGuard streamGuard(streams);
+  future_ = c10::make_intrusive<c10::ivalue::Future>(c10::ListType::create(c10::TensorType::get()),
+                                                     devices);
+}
+
+void NeuronWork::MarkFutureComplete(at::neuron::NeuronStream& stream, bool async_op) {
+  auto [future, outputs] = SnapshotFuture();
+  // For async_op=True, store actual tensors so future.value() works.
+  // For async_op=False, use empty list to avoid holding tensor refs
+  if (!async_op) outputs.clear();
+  if (CompleteFuture(future, std::move(outputs), nullptr, stream) && !async_op) {
+    std::lock_guard<std::mutex> shelf_lock(shelf_detach_mutex_);
+    outputs_.clear();
+  }
+}
+
+std::pair<c10::intrusive_ptr<c10::ivalue::Future>, std::vector<at::Tensor>>
+NeuronWork::SnapshotFuture() {
+  std::lock_guard<std::mutex> lock(shelf_detach_mutex_);
+  return {future_, outputs_};
+}
+
+bool NeuronWork::CompleteFuture(const c10::intrusive_ptr<c10::ivalue::Future>& future,
+                                std::vector<at::Tensor> outputs, std::exception_ptr error,
+                                at::neuron::NeuronStream& stream) {
+  if (!future) return false;
+  // The watchdog can set an error on the same future. The first caller claims it, and the
+  // then() callbacks run with no lock held, so a callback can call back into this Work.
+  if (future->completed() || future_claimed_.exchange(true)) return false;
+  if (error) {
+    future->setError(error);
+    return true;
+  }
+  // A device-less future records no event, so keep the current stream. With this stream
+  // current, then() callbacks would queue their device work on it.
+  if (future->devices().empty()) {
+    future->markCompleted(at::IValue(std::move(outputs)));
+    return true;
+  }
   // The MultiStreamGuard sets the current stream context so that when
   // markCompleted() is called, the Future records an event on this stream.
   // When user code later calls future.wait() or future.value(), PyTorch's
   // Future::synchronizeWithCurrentStreams() will make the user's current
   // stream wait for our collective's stream via event.block().
-  {
-    c10::Stream c10_stream = record_stream.unwrap();
-    std::vector<c10::Stream> streams{c10_stream};
-    c10::MultiStreamGuard streamGuard(streams);
-
-    std::vector<at::Device> devices{device_};
-    future_ = c10::make_intrusive<c10::ivalue::Future>(
-        c10::ListType::create(c10::TensorType::get()), devices);
-
-    // For async_op=True, store actual tensors so future.value() works.
-    // For async_op=False, use empty list to avoid holding tensor refs
-    if (async_op) {
-      future_->markCompleted(at::IValue(outputs_));
-    } else {
-      future_->markCompleted(at::IValue(std::vector<at::Tensor>{}));
-      std::lock_guard<std::mutex> lock(shelf_detach_mutex_);
-      outputs_.clear();
-    }
-  }
+  c10::Stream c10_stream = stream.unwrap();
+  std::vector<c10::Stream> streams{c10_stream};
+  c10::MultiStreamGuard streamGuard(streams);
+  future->markCompleted(at::IValue(std::move(outputs)));
+  return true;
 }
 
 void NeuronWork::registerWithTensors() {
@@ -276,6 +330,11 @@ void NeuronWork::abort() {
   // Force-complete the event to unblock waiters
   // complete_event() sets is_completed=true and notifies the CV
   end_event_.complete_event();
+  // complete_event() wakes only host waiters. A stream wait on this record stays
+  // parked until the runtime worker wakes, so wake the worker now.
+  at::neuron::NeuronResourceManager::Instance()
+      .GetOperationExecutionEngine()
+      .NotifyExecutionReady();
 
   // If exception not already set, set it now
   {

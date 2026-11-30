@@ -702,6 +702,77 @@ class TestExecutor:
 
     @patch("torch_neuronx._C.execute_compiled_graph")
     @patch("torch.neuron.current_device")
+    def test_retain_device_follows_traced_output_devices(self, mock_current_device, mock_execute):
+        """With output_devices, each output goes to its traced device, also for mixed inputs."""
+        mock_current_device.return_value = 0
+
+        spec = TensorSpec(dtype=torch.float32, shape=[2, 3])
+        io_specs = FunctionIO(inputs=[spec, spec], outputs=[spec, spec, spec])
+        executor = Executor(
+            "test_graph",
+            "test_cache_key",
+            io_specs,
+            [spec, spec, spec],
+            retain_device=True,
+            output_devices=["cpu", "neuron", None],
+        )
+
+        cpu_input = MagicMock(spec=torch.Tensor)
+        cpu_input.device.type = "cpu"
+        cpu_input.dtype = torch.float32
+        cpu_input.to.return_value = MagicMock(spec=torch.Tensor)
+        neuron_input = MagicMock(spec=torch.Tensor)
+        neuron_input.device.type = "neuron"
+        neuron_input.dtype = torch.float32
+
+        outputs = []
+        for _ in range(3):
+            out = MagicMock(spec=torch.Tensor)
+            out.device.type = "neuron"
+            out.dtype = torch.float32
+            outputs.append(out)
+
+        with patch("torch.empty", side_effect=outputs):
+            result = executor(cpu_input, neuron_input)
+
+        outputs[0].to.assert_called_once_with("cpu")
+        outputs[1].to.assert_not_called()
+        outputs[2].to.assert_not_called()
+        assert result == (outputs[0].to.return_value, outputs[1], outputs[2])
+
+    @patch("torch_neuronx._C.execute_compiled_graph")
+    @patch("torch.neuron.current_device")
+    def test_retain_device_output_devices_count_mismatch_raises(
+        self, mock_current_device, mock_execute
+    ):
+        """An output_devices list that does not match the outputs raises before a transfer."""
+        mock_current_device.return_value = 0
+
+        spec = TensorSpec(dtype=torch.float32, shape=[2, 3])
+        io_specs = FunctionIO(inputs=[spec], outputs=[spec])
+        executor = Executor(
+            "test_graph",
+            "test_cache_key",
+            io_specs,
+            [spec],
+            retain_device=True,
+            output_devices=["cpu", "cpu"],
+        )
+        neuron_input = MagicMock(spec=torch.Tensor)
+        neuron_input.device.type = "neuron"
+        neuron_input.dtype = torch.float32
+        out = MagicMock(spec=torch.Tensor)
+        out.dtype = torch.float32
+
+        with (
+            patch("torch.empty", return_value=out),
+            pytest.raises(NEFFExecutionError, match="output device"),
+        ):
+            executor(neuron_input)
+        out.to.assert_not_called()
+
+    @patch("torch_neuronx._C.execute_compiled_graph")
+    @patch("torch.neuron.current_device")
     def test_cpu_autocopy_disabled_single_cpu_input(
         self, mock_current_device, mock_execute, monkeypatch
     ):
@@ -1697,3 +1768,11 @@ class TestAliasIntegrationWithOtherPasses:
                 assert (
                     result[pos] is None
                 ), f"[{case['desc']}] expected None at caller output[{pos}]"
+
+
+@pytest.mark.parametrize("src, dst", [(torch.int64, torch.int32), (torch.uint64, torch.uint32)])
+def test_expanded_64bit_input_downcast(src, dst):
+    io = FunctionIO(inputs=[TensorSpec(dtype=dst, shape=[1])], outputs=[])
+    inp = torch.empty((), dtype=src, device="meta").expand(1)
+    (out,) = Executor("g", "k", io, [])._prepare_inputs([inp], 0)
+    assert out.dtype == dst and out.shape == (2,)

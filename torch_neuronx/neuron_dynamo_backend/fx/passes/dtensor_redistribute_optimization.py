@@ -43,6 +43,8 @@ class DTensorRedistributeOptimization(NeuronFXPass):
             Defaults to ``None``.
     """
 
+    runs_on_region_bodies = True
+
     def call(self, graph_module: GraphModule) -> PassResult:
         """Optimize supported DTensor redistribution patterns.
 

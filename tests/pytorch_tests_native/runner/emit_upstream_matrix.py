@@ -6,7 +6,7 @@ via distribution_config.py, and writes the matrix JSON to GITHUB_OUTPUT.
 
 Same expansion logic as the internal test orchestrator.
 
-The default config covers the full upstream test suite (~28 matrix nodes).
+The default config includes a HostCC FSDPv2 node alongside normal coverage.
 For pipeline / aggregation smoke-tests, set ``DIST_CONFIG`` to the basename
 of an alternative config file (resolved relative to the directory holding
 ``upstream_pytorch_test_distribution_config.json``):
@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 
 from distribution_config import expand_distribution_config
+from execution_config import matrix_label
 from label_selection import (
     RULE_FORCE_FULL_SUITE,
     RULE_ITEMS_MATCH,
@@ -73,7 +74,7 @@ def _resolve_force_full_suite() -> bool:
 # on the rule that fired in select_nodes. Kept here (not in
 # label_selection.py) because it's CI-presentation, not selection logic.
 _RULE_HEADLINES = {
-    RULE_FORCE_FULL_SUITE: "🟢 Full suite — `ciflow:run-full-suite` override",
+    RULE_FORCE_FULL_SUITE: "🟢 Full suite — `ciflow:full-suite` override",
     RULE_NO_LABELS: "🟢 Full suite — no PR labels (direct push or workflow_dispatch)",
     RULE_TERMINATOR: "🟢 Full suite — terminator label present",
     RULE_UNKNOWN_LABELS: "🟢 Full suite — no recognized `module:*` labels",
@@ -134,20 +135,8 @@ def _write_step_summary(text: str) -> None:
         f.write(text)
 
 
-def main():
-    dist_path = _resolve_config_path()
-    with open(dist_path) as f:
-        dist = json.load(f)
-    logger.info(f"Loaded distribution config: {dist_path.name}")
-
-    # Apply label-driven subset selection BEFORE expanding shards.
-    # Filtering at the node level means a sharded test (e.g. test_ops.py
-    # with num_shards=5) is either fully kept or fully dropped; we don't
-    # accidentally emit half its shards.
-    labels = parse_labels_csv(os.environ.get("PR_LABELS"))
-    force_full_suite = _resolve_force_full_suite()
-    dist, decision = select_nodes(dist, labels, force_full_suite=force_full_suite)
-
+def build_matrix(dist: dict) -> dict:
+    """Build the matrix from the selected distribution config."""
     nodes = expand_distribution_config(dist)
     matrix = {"include": []}
 
@@ -167,7 +156,7 @@ def main():
 
     for i, node in enumerate(nodes):
         items = " ".join(node["items"])
-        label = node["items"][0].replace("/", "-").replace(".py", "")
+        label = matrix_label(node)
 
         entry = {
             "node": i,
@@ -177,10 +166,14 @@ def main():
             "shard_args": "",
             "ignore_args": "",
             "soft_fail": bool(node.get("soft_fail", False)),
+            "execution_args": (
+                f"--execution-config {node['execution_config']}"
+                if node.get("execution_config")
+                else ""
+            ),
         }
 
         if node.get("shard_id") is not None:
-            entry["label"] += f"-shard{node['shard_id']}"
             entry["shard_args"] = f"--shard-id {node['shard_id']} --num-shards {node['num_shards']}"
 
         for ign in node.get("ignore", []):
@@ -188,6 +181,28 @@ def main():
         entry["ignore_args"] = entry["ignore_args"].strip()
 
         matrix["include"].append(entry)
+
+    labels = [entry["label"] for entry in matrix["include"]]
+    if len(labels) != len(set(labels)):
+        raise ValueError("Duplicate matrix label. Use a unique report label for each node.")
+    return matrix
+
+
+def main():
+    dist_path = _resolve_config_path()
+    with open(dist_path) as f:
+        dist = json.load(f)
+    logger.info(f"Loaded distribution config: {dist_path.name}")
+
+    # Apply label-driven subset selection BEFORE expanding shards.
+    # Filtering at the node level means a sharded test (e.g. test_ops.py
+    # with num_shards=5) is either fully kept or fully dropped; we don't
+    # accidentally emit half its shards.
+    labels = parse_labels_csv(os.environ.get("PR_LABELS"))
+    force_full_suite = _resolve_force_full_suite()
+    dist, decision = select_nodes(dist, labels, force_full_suite=force_full_suite)
+
+    matrix = build_matrix(dist)
 
     output_file = os.environ.get("GITHUB_OUTPUT")
     if output_file:

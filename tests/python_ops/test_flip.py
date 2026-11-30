@@ -196,3 +196,27 @@ class TestFlip:
             assert result_cpu.requires_grad
 
             assert_op_runs_on_neuron("aten::flip")
+
+
+class TestFlipScalar:
+    @pytest.mark.parametrize("dims", [[0], [-1], []])
+    def test_flip_0d(self, dims):
+        """torch-mlir has no rank-0 flip; the result is a copy."""
+        x = torch.tensor(3.0)
+        with track_neuron_ops():
+            result = torch.flip(x.to("neuron"), dims)
+            assert_op_runs_on_neuron("aten::flip")
+        torch.testing.assert_close(result.cpu(), torch.flip(x, dims))
+
+    @assert_raises(IndexError, match=r"Dimension out of range")
+    def test_flip_0d_bad_dim(self):
+        torch.flip(torch.tensor(3.0, device="neuron"), [1])
+
+    @pytest.mark.parametrize("dims", [[0, 0], [0, -1]])
+    @assert_raises(
+        RuntimeError,
+        match=r".*duplicate value in the list of dims.*",
+        match_cpu=r".*dim \d+ appears multiple times in the list of dims.*",
+    )
+    def test_flip_0d_repeated_dim(self, dims):
+        torch.flip(torch.tensor(3.0, device="neuron"), dims)

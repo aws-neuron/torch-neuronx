@@ -4,6 +4,7 @@ import re
 
 import pytest
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.nn.functional as functional
 
 import torch_neuronx
@@ -11,6 +12,14 @@ from tests.utils.neuron_test_utils import (
     assert_op_runs_on_neuron,
     track_neuron_ops,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fx_current_meta(monkeypatch):
+    # SAC traced by make_fx writes ac_graph_id/recompute into the global
+    # fx_traceback.current_meta and never resets them, so a later torch.compile in the
+    # same worker fails in the partitioner. Give each test its own copy.
+    monkeypatch.setattr(fx_traceback, "current_meta", fx_traceback.current_meta.copy())
 
 
 def _run_cross_entropy(logits_cpu, targets_cpu, backward=False, rtol=1e-4, atol=1e-4, **kwargs):
@@ -454,10 +463,7 @@ class TestCrossEntropy:
     # targets in a batch changed the traced shape and forced a fresh compile
     # on every step.  Real SFT batches vary their padding token count
     # constantly, so this recompiled forever and device utilization sat near
-    # zero.  The validation itself must stay -- the .tolist() sync forces the
-    # Dynamo graph break that keeps aten::cross_entropy_loss off the compiled
-    # path (it has no Meta kernel) -- so these tests pin the shape-stability
-    # and sync-count properties rather than the validation's absence.
+    # zero.  This test pins the shape stability of the eager path.
 
     def test_cross_entropy_no_recompile_on_varying_ignore_count(self):
         """Varying the *count* of ignored targets at a fixed shape must not
@@ -647,3 +653,281 @@ class TestCrossEntropy:
         with torch.inference_mode(), pytest.raises(IndexError):
             functional.cross_entropy(logits, bad)
             torch.neuron.synchronize()
+
+
+class TestCrossEntropyUnderDispatchMode:
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    def test_dispatch_mode_sees_one_loss_op(self, requires_grad):
+        """A TorchDispatchMode sees the loss as one op (aten.cross_entropy_loss), not
+        the fused kernel's internal ops. test_meta cross-refs every observed op on meta,
+        where the internal set_ cannot run."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        seen = []
+
+        class Recorder(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        logits = torch.randn(2, 3)
+        targets = torch.tensor([1, 0])
+        logits_neuron = logits.to("neuron").requires_grad_(requires_grad)
+        with Recorder():
+            result = functional.cross_entropy(logits_neuron, targets.to("neuron"))
+        torch.testing.assert_close(result.cpu(), functional.cross_entropy(logits, targets))
+        assert "aten.cross_entropy_loss.default" in seen, seen
+        assert not any("set_" in op or "empty_like" in op for op in seen), seen
+        if requires_grad:
+            result.backward()
+            expected = logits.clone().requires_grad_()
+            functional.cross_entropy(expected, targets).backward()
+            torch.testing.assert_close(logits_neuron.grad.cpu(), expected.grad)
+
+    def test_selective_checkpoint_keeps_the_fused_kernel(self):
+        """Selective activation checkpointing pushes its own dispatch modes. The loss
+        keeps the fused kernel under them, so the (N, vocab) log-softmax is not
+        materialized, and values and grads still match CPU."""
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            checkpoint,
+            create_selective_checkpoint_contexts,
+        )
+
+        seen = []
+
+        def policy(ctx, op, *args, **kwargs):
+            seen.append(str(op))
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        logits = torch.randn(4, 7)
+        targets = torch.tensor([1, 0, 6, 3])
+        logits_neuron = logits.to("neuron").requires_grad_()
+        result = checkpoint(
+            functional.cross_entropy,
+            logits_neuron,
+            targets.to("neuron"),
+            use_reentrant=False,
+            context_fn=lambda: create_selective_checkpoint_contexts(policy),
+        )
+        result.backward()
+        expected = logits.clone().requires_grad_()
+        reference = functional.cross_entropy(expected, targets)
+        reference.backward()
+        torch.testing.assert_close(result.detach().cpu(), reference.detach())
+        torch.testing.assert_close(logits_neuron.grad.cpu(), expected.grad)
+        assert not any("_log_softmax" in op for op in seen), seen
+
+    def test_selective_checkpoint_under_a_forward_only_mode(self):
+        """A non-SAC mode around only the forward must not change the path: the
+        recompute runs without it, and non-reentrant checkpoint needs both passes to
+        run the same ops."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            checkpoint,
+            create_selective_checkpoint_contexts,
+        )
+
+        class Passthrough(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        def policy(ctx, op, *args, **kwargs):
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        def loss_fn(x, t):
+            return functional.cross_entropy(x * 2, t)
+
+        torch.manual_seed(0)
+        logits = torch.randn(8, 11)
+        targets = torch.randint(0, 11, (8,))
+        logits_neuron = logits.to("neuron").requires_grad_()
+        with Passthrough():
+            result = checkpoint(
+                loss_fn,
+                logits_neuron,
+                targets.to("neuron"),
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(policy),
+            )
+        result.backward()
+        expected = logits.clone().requires_grad_()
+        reference = loss_fn(expected, targets)
+        reference.backward()
+        torch.testing.assert_close(result.detach().cpu(), reference.detach())
+        torch.testing.assert_close(logits_neuron.grad.cpu(), expected.grad)
+
+    def test_make_fx_records_the_loss(self):
+        """A real-mode make_fx trace records the loss ops, so replaying the graph with
+        new inputs recomputes the loss instead of returning a baked constant."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def fn(x, t):
+            return functional.cross_entropy(x, t)
+
+        x0, t = torch.randn(2, 3).to("neuron"), torch.tensor([1, 0]).to("neuron")
+        gm = make_fx(fn, tracing_mode="real")(x0, t)
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        assert "aten.cross_entropy_loss.default" in targets, targets
+        x1 = torch.randn(2, 3)
+        torch.testing.assert_close(
+            gm(x1.to("neuron"), t).cpu(), functional.cross_entropy(x1, t.cpu())
+        )
+
+    def test_make_fx_over_selective_checkpoint_records_the_loss(self):
+        """A make_fx trace over SAC records the loss op, so a replay recomputes the loss
+        instead of returning an allocation."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            checkpoint,
+            create_selective_checkpoint_contexts,
+        )
+
+        def policy(ctx, op, *args, **kwargs):
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        def step(x, t):
+            return checkpoint(
+                lambda x, t: functional.cross_entropy(x * 2, t),
+                x,
+                t,
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(policy),
+            )
+
+        torch.manual_seed(0)
+        x0, t = torch.randn(8, 11), torch.randint(0, 11, (8,))
+        gm = make_fx(step, tracing_mode="real")(x0.to("neuron"), t.to("neuron"))
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        assert "aten.cross_entropy_loss.default" in targets, targets
+        x1 = torch.randn(8, 11)
+        torch.testing.assert_close(
+            gm(x1.to("neuron"), t.to("neuron")).cpu(), functional.cross_entropy(x1 * 2, t)
+        )
+
+
+def _ce_step(x, t):
+    return functional.cross_entropy(x * 2, t)
+
+
+def _checkpointed(kind):
+    """Wrap _ce_step in one of the checkpoint kinds Eric's review swept."""
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    def sac(policy_value):
+        return lambda: create_selective_checkpoint_contexts(lambda ctx, op, *a, **k: policy_value)
+
+    if kind == "none":
+        return _ce_step
+    if kind == "plain":
+        return lambda x, t: checkpoint(_ce_step, x, t, use_reentrant=False)
+    if kind == "reentrant":
+        return lambda x, t: checkpoint(_ce_step, x, t, use_reentrant=True)
+    policy = {
+        "sac_recompute": CheckpointPolicy.PREFER_RECOMPUTE,
+        "sac_must_save": CheckpointPolicy.MUST_SAVE,
+    }[kind]
+    return lambda x, t: checkpoint(_ce_step, x, t, use_reentrant=False, context_fn=sac(policy))
+
+
+def _mode(kind):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils.flop_counter import FlopCounterMode
+
+    class Recorder(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    return {"recorder": Recorder, "flop_counter": lambda: FlopCounterMode(display=False)}[kind]()
+
+
+_CHECKPOINTS = ["none", "plain", "reentrant", "sac_recompute", "sac_must_save"]
+_MODES = ["no_mode", "recorder_fwd", "recorder_fwd_bwd", "flop_counter_fwd", "flop_counter_fwd_bwd"]
+
+
+class TestCrossEntropyCheckpointModeGrid:
+    """Every checkpoint kind under every mode placement. Checkpoint reruns the forward
+    in the backward, so both passes must take the same path whatever modes are active
+    in only one of them."""
+
+    @staticmethod
+    def _inputs():
+        torch.manual_seed(0)
+        return torch.randn(8, 11), torch.randint(0, 11, (8,))
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("ckpt", _CHECKPOINTS)
+    def test_loss_and_grad_match_cpu(self, ckpt, mode):
+        from contextlib import nullcontext
+
+        logits, targets = self._inputs()
+        fn = _checkpointed(ckpt)
+        x = logits.to("neuron").requires_grad_()
+        t = targets.to("neuron")
+        mode_kind = None if mode == "no_mode" else mode.rsplit("_fwd", 1)[0]
+        around_bwd = mode.endswith("_fwd_bwd")
+        ctx = _mode(mode_kind) if mode_kind else nullcontext()
+        with ctx:
+            loss = fn(x, t)
+            if around_bwd:
+                loss.backward()
+        if not around_bwd:
+            loss.backward()
+        expected = logits.clone().requires_grad_()
+        reference = _ce_step(expected, targets)
+        reference.backward()
+        torch.testing.assert_close(loss.detach().cpu(), reference.detach())
+        torch.testing.assert_close(x.grad.cpu(), expected.grad)
+
+    @pytest.mark.parametrize("ckpt", ["plain", "sac_recompute"])
+    def test_make_fx_forward_then_backward_outside(self, ckpt):
+        """make_fx traces only the forward; the backward runs outside the tracer, so the
+        recompute sees no tracer."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        logits, targets = self._inputs()
+        fn = _checkpointed(ckpt)
+        x = logits.to("neuron").requires_grad_()
+        stash = []
+
+        def traced(x, t):
+            loss = fn(x, t)
+            stash.append(loss)
+            return loss
+
+        make_fx(traced, tracing_mode="real")(x, targets.to("neuron"))
+        stash[0].backward()
+        expected = logits.clone().requires_grad_()
+        _ce_step(expected, targets).backward()
+        torch.testing.assert_close(x.grad.cpu(), expected.grad)
+
+    @pytest.mark.parametrize("ckpt", ["none", "plain", "sac_recompute"])
+    def test_make_fx_train_step_replays_loss_and_grad(self, ckpt):
+        """A traced train step replays with new inputs: both the loss and the gradient
+        are recomputed, not baked from the trace inputs."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        fn = _checkpointed(ckpt)
+
+        def step(x, t):
+            x = x.detach().requires_grad_()
+            loss = fn(x, t)
+            (gx,) = torch.autograd.grad(loss, x)
+            return loss, gx
+
+        logits, targets = self._inputs()
+        t = targets.to("neuron")
+        gm = make_fx(step, tracing_mode="real")(logits.to("neuron"), t)
+        new_logits = torch.randn(8, 11)
+        loss, grad = gm(new_logits.to("neuron"), t)
+        expected = new_logits.clone().requires_grad_()
+        reference = _ce_step(expected, targets)
+        reference.backward()
+        torch.testing.assert_close(loss.cpu(), reference.detach())
+        torch.testing.assert_close(grad.cpu(), expected.grad)

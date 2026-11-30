@@ -7,26 +7,30 @@
       "id": "qwen3-tp4-fsdp16",
       "mfu": {
         "trn2": {
-          "baseline": 9.96,
-          "baseline_date": "2026-04-29",
-          "threshold": 9.06
+          "baseline": 14.18,
+          "baseline_date": "2026-11-11",
+          "threshold": 13.22,
+          "tolerance_percent": 6.75
         },
         "trn3pds-b1": {
-          "baseline": 14.3,
-          "baseline_date": "2026-08-27",
-          "threshold": 13.73
+          "baseline": 16.32,
+          "baseline_date": "2026-11-21",
+          "threshold": 15.71,
+          "tolerance_percent": 3.75
         }
       },
       "mfu_hostcc": {
         "trn2": {
-          "baseline": 10.91,
-          "baseline_date": "2026-10-05",
-          "threshold": 9.93
+          "baseline": 11.37,
+          "baseline_date": "2026-11-11",
+          "threshold": 11.0,
+          "tolerance_percent": 3.25
         },
         "trn3pds-b1": {
-          "baseline": 12.97,
-          "baseline_date": "2026-10-05",
-          "threshold": 12.45
+          "baseline": 13.34,
+          "baseline_date": "2026-11-11",
+          "threshold": 12.94,
+          "tolerance_percent": 3.0
         }
       },
       "n_layers": 4,
@@ -43,26 +47,30 @@
       "id": "qwen3-tp1-fsdp64",
       "mfu": {
         "trn2": {
-          "baseline": 24.14,
-          "baseline_date": "2026-04-28",
-          "threshold": 23.17
+          "baseline": 34.13,
+          "baseline_date": "2026-11-11",
+          "threshold": 33.62,
+          "tolerance_percent": 1.5
         },
         "trn3pds-b1": {
-          "baseline": 31.89,
-          "baseline_date": "2026-09-23",
-          "threshold": 30.61
+          "baseline": 41.48,
+          "baseline_date": "2026-11-11",
+          "threshold": 40.96,
+          "tolerance_percent": 1.25
         }
       },
       "mfu_hostcc": {
         "trn2": {
-          "baseline": 21.83,
-          "baseline_date": "2026-10-05",
-          "threshold": 20.96
+          "baseline": 22.28,
+          "baseline_date": "2026-11-11",
+          "threshold": 21.95,
+          "tolerance_percent": 1.5
         },
         "trn3pds-b1": {
-          "baseline": 24.92,
-          "baseline_date": "2026-10-05",
-          "threshold": 23.92
+          "baseline": 25.33,
+          "baseline_date": "2026-11-11",
+          "threshold": 25.01,
+          "tolerance_percent": 1.25
         }
       },
       "n_layers": 4,
@@ -78,14 +86,16 @@
       "id": "qwen3-tp4",
       "mfu": {
         "trn2": {
-          "baseline": 23.92,
-          "baseline_date": "2026-04-25",
-          "threshold": 22.96
+          "baseline": 30.23,
+          "baseline_date": "2026-11-11",
+          "threshold": 29.63,
+          "tolerance_percent": 2.0
         },
         "trn3pds-b1": {
-          "baseline": 32.72,
-          "baseline_date": "2026-08-27",
-          "threshold": 29.78
+          "baseline": 34.98,
+          "baseline_date": "2026-11-11",
+          "threshold": 34.46,
+          "tolerance_percent": 1.5
         }
       },
       "n_layers": 4,
@@ -103,26 +113,30 @@
       "id": "qwen3-tp4-fsdp16-compile",
       "mfu": {
         "trn2": {
-          "baseline": 24.6,
-          "baseline_date": "2026-07-10",
-          "threshold": 23.62
+          "baseline": 29.14,
+          "baseline_date": "2026-11-11",
+          "threshold": 28.7,
+          "tolerance_percent": 1.5
         },
         "trn3pds-b1": {
-          "baseline": 32.93,
-          "baseline_date": "2026-08-27",
-          "threshold": 30.95
+          "baseline": 37.62,
+          "baseline_date": "2026-11-11",
+          "threshold": 36.96,
+          "tolerance_percent": 1.75
         }
       },
       "mfu_hostcc": {
         "trn2": {
-          "baseline": 17.79,
-          "baseline_date": "2026-10-05",
-          "threshold": 17.08
+          "baseline": 18.02,
+          "baseline_date": "2026-11-11",
+          "threshold": 17.52,
+          "tolerance_percent": 2.75
         },
         "trn3pds-b1": {
-          "baseline": 21.38,
-          "baseline_date": "2026-10-05",
-          "threshold": 20.1
+          "baseline": 21.68,
+          "baseline_date": "2026-11-11",
+          "threshold": 21.25,
+          "tolerance_percent": 2.0
         }
       },
       "n_layers": 4,
@@ -140,26 +154,30 @@
       "id": "qwen3-tp1-fsdp64-compile",
       "mfu": {
         "trn2": {
-          "baseline": 29.47,
-          "baseline_date": "2026-09-23",
-          "threshold": 27.7
+          "baseline": 36.7,
+          "baseline_date": "2026-11-11",
+          "threshold": 36.06,
+          "tolerance_percent": 1.75
         },
         "trn3pds-b1": {
-          "baseline": 36.04,
-          "baseline_date": "2026-09-23",
-          "threshold": 34.6
+          "baseline": 47.26,
+          "baseline_date": "2026-11-11",
+          "threshold": 46.91,
+          "tolerance_percent": 0.75
         }
       },
       "mfu_hostcc": {
         "trn2": {
-          "baseline": 23.06,
-          "baseline_date": "2026-10-05",
-          "threshold": 21.68
+          "baseline": 23.4,
+          "baseline_date": "2026-11-11",
+          "threshold": 23.11,
+          "tolerance_percent": 1.25
         },
         "trn3pds-b1": {
-          "baseline": 26.88,
-          "baseline_date": "2026-10-05",
-          "threshold": 25.8
+          "baseline": 27.1,
+          "baseline_date": "2026-11-11",
+          "threshold": 26.9,
+          "tolerance_percent": 0.75
         }
       },
       "n_layers": 4,
@@ -176,14 +194,16 @@
       "id": "qwen3-tp4-compile",
       "mfu": {
         "trn2": {
-          "baseline": 54.3,
-          "baseline_date": "2026-06-02",
-          "threshold": 52.13
+          "baseline": 61.99,
+          "baseline_date": "2026-11-11",
+          "threshold": 60.75,
+          "tolerance_percent": 2.0
         },
         "trn3pds-b1": {
-          "baseline": 71.8,
-          "baseline_date": "2026-08-27",
-          "threshold": 67.49
+          "baseline": 77.66,
+          "baseline_date": "2026-11-11",
+          "threshold": 75.72,
+          "tolerance_percent": 2.5
         }
       },
       "n_layers": 4,

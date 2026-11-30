@@ -185,6 +185,8 @@ struct MergeResult {
 // Function Declarations
 // ============================================================================
 
+bool hasSingleTensorResult(mlir::func::FuncOp function);
+
 /**
  * @brief Analyzes tensor address relationships between two modules
  *

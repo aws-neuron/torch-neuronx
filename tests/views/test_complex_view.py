@@ -134,14 +134,15 @@ class TestViewAsComplex:
 
     @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128, torch.int32])
     def test_view_as_complex_on_non_real_fails(self, dtype):
-        if dtype in [torch.complex64, torch.complex128]:
-            x = torch.randn(4, 2, dtype=dtype, device="neuron")
-        else:
-            x = torch.randint(0, 10, (4, 2), dtype=dtype, device="neuron")
-        with pytest.raises(
-            RuntimeError, match="view_as_complex is only supported for half, float and double"
-        ):
-            torch.view_as_complex(x)
+        """Invalid dtypes raise the same exception type and message as CPU."""
+        x_cpu = torch.zeros(4, 2, dtype=dtype, device="cpu")
+        x_neuron = x_cpu.to("neuron")
+        with pytest.raises((TypeError, RuntimeError), match="view_as_complex") as cpu_error:
+            torch.view_as_complex(x_cpu)
+        with pytest.raises(type(cpu_error.value)) as neuron_error:
+            torch.view_as_complex(x_neuron)
+        assert type(neuron_error.value) is type(cpu_error.value)
+        assert str(neuron_error.value).splitlines()[0] == str(cpu_error.value).splitlines()[0]
 
     def test_view_as_complex_empty_tensor(self):
         x_cpu = torch.empty(0, 2, dtype=torch.float32)

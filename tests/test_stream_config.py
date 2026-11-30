@@ -6,11 +6,6 @@ import sys
 
 import pytest
 
-from torch_neuronx.utils import get_platform_target
-
-_DMA_TRANSPOSE_ENV = "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"
-_PLATFORM_TARGET = get_platform_target()
-
 
 def _import_with_flags(
     streams_enabled,
@@ -19,7 +14,6 @@ def _import_with_flags(
     python_code="import torch_neuronx",
 ):
     env = os.environ.copy()
-    env.pop(_DMA_TRANSPOSE_ENV, None)
     for name, value in (
         ("TORCH_NEURONX_ENABLE_STREAMS", streams_enabled),
         ("TORCH_NEURONX_ENABLE_HOST_CC", host_cc_enabled),
@@ -116,30 +110,17 @@ def test_stream_identity_survives_device_initialization(host_cc_enabled):
     assert result.returncode == 0, result.stderr
 
 
-def test_host_cc_disabled_rejects_enabled_dma_transpose():
-    result = _import_with_flags(
-        "0",
-        "0",
-        {_DMA_TRANSPOSE_ENV: "TRUE"},
-    )
-
-    assert result.returncode != 0
-    assert (
-        "TORCH_NEURONX_ENABLE_HOST_CC=0 does not support "
-        "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE=true" in result.stderr
-    )
-
-
-@pytest.mark.skipif(
-    _PLATFORM_TARGET not in ("trn2", "trn3"),
-    reason="requires Trn2 or Trn3",
-)
-def test_host_cc_rejects_disabled_dma_transpose():
+@pytest.mark.parametrize("host_cc_enabled", ["0", "1"])
+def test_host_cc_default_execution_timeout(host_cc_enabled):
     result = _import_with_flags(
         "1",
-        "1",
-        {_DMA_TRANSPOSE_ENV: "false"},
+        host_cc_enabled,
+        {"NEURON_RT_EXEC_TIMEOUT": None},
+        python_code=(
+            "import os, torch_neuronx; "
+            "assert os.environ.get('NEURON_RT_EXEC_TIMEOUT') == "
+            f"{'300' if host_cc_enabled == '1' else None!r}"
+        ),
     )
 
-    assert result.returncode != 0
-    assert "combination can lead to a hang" in result.stderr
+    assert result.returncode == 0, result.stderr

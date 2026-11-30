@@ -319,6 +319,16 @@ void SetMetricsEnabled(bool enabled);
     }                                                                                              \
   } while (0)
 
+// Record a duration in nanoseconds that another process or component measured.
+#define TORCH_NEURONX_TIME_NS_METRIC(name, duration_ns)                                       \
+  do {                                                                                        \
+    if (::at::neuron::metrics::IsMetricsEnabled()) {                                          \
+      static ::at::neuron::metrics::NeuronMetric* __metric =                                  \
+          new ::at::neuron::metrics::NeuronMetric(name, ::at::neuron::metrics::MetricFnTime); \
+      __metric->AddSample(duration_ns);                                                       \
+    }                                                                                         \
+  } while (0)
+
 // Do not gate this static on IsMetricsEnabled(). It runs once, so a first call
 // made while metrics were off would leave __timed_metric null for the process.
 // TimedSection checks enablement when it starts and when it records.
@@ -458,9 +468,10 @@ struct DeviceMemoryStats {
   std::atomic<int64_t> num_splits{0};
   std::atomic<int64_t> num_merges{0};
 
-  std::atomic<int64_t> num_alloc_deferred{0};          // Fresh kAlloc OOM parked as Deferred
-  std::atomic<int64_t> num_alloc_drain_retry_ok{0};    // RetryReady Schedule succeeded
-  std::atomic<int64_t> num_alloc_drain_retry_fail{0};  // RetryReady Schedule OOM'd again
+  std::atomic<int64_t> num_alloc_deferred{0};            // Fresh kAlloc OOM parked as Deferred
+  std::atomic<int64_t> num_alloc_drain_retry_ok{0};      // RetryReady Schedule succeeded
+  std::atomic<int64_t> num_alloc_drain_retry_fail{0};    // RetryReady Schedule OOM'd again
+  std::atomic<int64_t> num_alloc_deferred_predicted{0};  // Deferred without an NRT call
 
   // Scalar device memory cache counters.
   std::atomic<int64_t> num_scalar_cache_hits{0};
@@ -485,6 +496,7 @@ struct DeviceMemoryStats {
     num_alloc_deferred.store(0, std::memory_order_relaxed);
     num_alloc_drain_retry_ok.store(0, std::memory_order_relaxed);
     num_alloc_drain_retry_fail.store(0, std::memory_order_relaxed);
+    num_alloc_deferred_predicted.store(0, std::memory_order_relaxed);
     num_scalar_cache_hits.store(0, std::memory_order_relaxed);
     num_scalar_cache_misses.store(0, std::memory_order_relaxed);
     scalar_cache_size.store(0, std::memory_order_relaxed);
@@ -527,6 +539,7 @@ struct DeviceMemoryStatsInfo {
   int64_t num_alloc_deferred = 0;
   int64_t num_alloc_drain_retry_ok = 0;
   int64_t num_alloc_drain_retry_fail = 0;
+  int64_t num_alloc_deferred_predicted = 0;
   // Scalar device memory cache counters.
   int64_t num_scalar_cache_hits = 0;
   int64_t num_scalar_cache_misses = 0;
@@ -663,7 +676,9 @@ void RecordScalarCacheClear(int device_id);
  * emit ALLOC_DEFERRED / ALLOC_DRAIN_RETRY_OK / ALLOC_DRAIN_RETRY_FAIL trace
  * entries so the retry lifecycle can be reconstructed next to the alloc.
  */
-void RecordAllocDeferred(int device_id, size_t size_bytes, c10::StreamId stream_id);
+// predicted: the pool predicted the NRT failure, and the allocation deferred without the NRT call.
+void RecordAllocDeferred(int device_id, size_t size_bytes, c10::StreamId stream_id,
+                         bool predicted = false);
 void RecordAllocDrainRetryOk(int device_id, size_t size_bytes, c10::StreamId stream_id);
 void RecordAllocDrainRetryFail(int device_id, size_t size_bytes, c10::StreamId stream_id);
 

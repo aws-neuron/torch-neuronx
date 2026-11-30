@@ -91,7 +91,7 @@ bool CompilationServiceClient::EnsureServiceRunning(const std::string& socket_pa
 std::vector<uint8_t> CompilationServiceClient::CompileSync(
     const std::vector<uint8_t>& hlo_bytes, const std::string& ir_type, const std::string& op_name,
     const std::string& cache_key, const std::string& optimization_level,
-    const std::string& additional_args, std::string* out_error) {
+    const std::string& additional_args, std::string* out_error, ServiceCompileTiming* out_timing) {
   auto set_err = [out_error](const std::string& msg) {
     TORCH_NEURONX_ERROR("Compilation service connection failed: ", msg);
     if (out_error) *out_error = msg;
@@ -166,6 +166,7 @@ std::vector<uint8_t> CompilationServiceClient::CompileSync(
   }
 
   auto resp = CompileResponse::Deserialize(resp_payload.data(), resp_payload.size());
+  if (out_timing) *out_timing = {resp.queue_wait_ns, resp.compile_ns};
   if (!resp.success) {
     close(fd);
     std::remove(hlo_path.c_str());

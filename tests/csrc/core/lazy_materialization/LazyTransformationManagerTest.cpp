@@ -565,11 +565,12 @@ TEST_F(LazyTransformationManagerTest, ThreeDimensionalTensor_Transpose) {
 
 // Build a context with the fields that ComputeInputDedupMap reads.
 at::neuron::TensorContext DedupCtx(const std::vector<int64_t>& shape, size_t storage_offset,
-                                   size_t element_size) {
+                                   size_t element_size,
+                                   c10::ScalarType dtype = c10::ScalarType::Float) {
   size_t numel = 1;
   for (auto d : shape) numel *= static_cast<size_t>(d);
   return at::neuron::TensorContext{numel, numel * element_size, element_size,
-                                   shape, storage_offset,       c10::TensorOptions()};
+                                   shape, storage_offset,       c10::TensorOptions().dtype(dtype)};
 }
 
 TEST(ComputeInputDedupMapTest, MixedBaseOffsetsGetSeparateSlots) {
@@ -623,6 +624,21 @@ TEST(ComputeInputDedupMapTest, SameShapeDifferentOffsetGetSeparateSlots) {
   std::vector<void*> ptrs{storage_base, storage_base};
   std::vector<at::neuron::TensorContext> ctxs{DedupCtx({40, 36}, 100, 4),
                                               DedupCtx({40, 36}, 137, 4)};
+
+  auto [dedup_map, deduped_count] = ComputeInputDedupMap(ptrs, ctxs);
+
+  EXPECT_EQ(deduped_count, 2u);
+  EXPECT_EQ(dedup_map, (std::vector<size_t>{0, 1}));
+}
+
+TEST(ComputeInputDedupMapTest, SameAddressDifferentDtypeGetSeparateSlots) {
+  // The scalar cache gives the int32 and int64 0-d tensors with value 1 one address,
+  // for example `other` and `alpha` of add(x, 1). One slot has one element type, so
+  // they must not share a slot.
+  void* storage_base = reinterpret_cast<void*>(0x1000);
+  std::vector<void*> ptrs{storage_base, storage_base};
+  std::vector<at::neuron::TensorContext> ctxs{DedupCtx({}, 0, 4, c10::ScalarType::Int),
+                                              DedupCtx({}, 0, 8, c10::ScalarType::Long)};
 
   auto [dedup_map, deduped_count] = ComputeInputDedupMap(ptrs, ctxs);
 

@@ -1,6 +1,7 @@
 #include "CopyUtils.h"
 
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Logging.h>
 
 #include <algorithm>
@@ -271,6 +272,8 @@ bool StridedCopyKernelSupportsDtype(c10::ScalarType dt) {
   }
 }
 
+}  // namespace
+
 bool IsNkiStridedCopyEligible(const at::Tensor& src, const at::Tensor& dst) {
   // Only dtypes the strided-copy kernel handles correctly take the kernel path;
   // everything else (bool, float64, int64, complex, ...) stays on per-element.
@@ -284,12 +287,16 @@ bool IsNkiStridedCopyEligible(const at::Tensor& src, const at::Tensor& dst) {
   return false;
 }
 
+namespace {
+
 // Invoke the Python-registered NKI stride-S gather/scatter op. Mirrors
 // run_nki_strided_copy in PackedInt64Utils.cpp (typed handle resolved once).
 void RunNkiStridedCopy(const at::Tensor& src, at::Tensor& dst) {
   static const auto op = c10::Dispatcher::singleton()
                              .findSchemaOrThrow("neuron::nki_strided_copy_", "")
                              .typed<at::Tensor(const at::Tensor&, at::Tensor&)>();
+  c10::impl::ExcludeDispatchKeyGuard guard(
+      c10::DispatchKeySet({c10::DispatchKey::Python, c10::DispatchKey::PythonTLSSnapshot}));
   op.call(src, dst);
 }
 

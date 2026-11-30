@@ -76,6 +76,12 @@ torch_neuronx_cc_test(
 )
 
 torch_neuronx_cc_test(
+    name = "CompilationCacheLockPollTest",
+    srcs = ["core/compilation/CompilationCacheLockPollTest.cpp"],
+    deps = ["//:compilation"],
+)
+
+torch_neuronx_cc_test(
     name = "TensorizerCompilerTest",
     srcs = ["core/compilation/experimental/TensorizerCompilerTest.cpp"],
     deps = ["//:compilation"],
@@ -84,6 +90,13 @@ torch_neuronx_cc_test(
 torch_neuronx_cc_test(
     name = "NeuronCompilerTest",
     srcs = ["core/compilation/NeuronCompilerTest.cpp"],
+    deps = ["//:compilation"],
+)
+
+torch_neuronx_cc_test(
+    name = "NccWorkerTest",
+    srcs = ["core/compilation/NccWorkerTest.cpp"],
+    data = ["//:torch_neuronx/compilation_service/ncc_worker.py"],
     deps = ["//:compilation"],
 )
 
@@ -108,6 +121,12 @@ torch_neuronx_cc_test(
 torch_neuronx_cc_test(
     name = "CompilationCacheKeyTest",
     srcs = ["core/cache/CompilationCacheKeyTest.cpp"],
+    deps = ["//:compilation"],
+)
+
+torch_neuronx_cc_test(
+    name = "PrecompiledLibraryTest",
+    srcs = ["core/precompiled/PrecompiledLibraryTest.cpp"],
     deps = ["//:compilation"],
 )
 
@@ -197,8 +216,20 @@ torch_neuronx_cc_test(
 )
 
 torch_neuronx_cc_test(
+    name = "SmallRangeArgsortTest",
+    srcs = ["aten/SmallRangeArgsortTest.cpp"],
+    deps = ["//:device", "//:torch_neuronx_core", "//:runtime", "//:neuron_bindings"],
+)
+
+torch_neuronx_cc_test(
     name = "NeuronDispatcherTest",
     srcs = ["core/dispatch/NeuronDispatcherTest.cpp"],
+    deps = ["//:neuron_bindings"],
+)
+
+torch_neuronx_cc_test(
+    name = "CpuFallbackIfTest",
+    srcs = ["core/dispatch/CpuFallbackIfTest.cpp"],
     deps = ["//:neuron_bindings"],
 )
 
@@ -217,6 +248,12 @@ torch_neuronx_cc_test(
 torch_neuronx_cc_test(
     name = "OutputProcessingTest",
     srcs = ["core/dispatch/OutputProcessingTest.cpp"],
+    deps = ["//:neuron_bindings"],
+)
+
+torch_neuronx_cc_test(
+    name = "DispatchCacheRecordTest",
+    srcs = ["core/dispatch/DispatchCacheRecordTest.cpp"],
     deps = ["//:neuron_bindings"],
 )
 
@@ -265,7 +302,7 @@ torch_neuronx_cc_test(
 torch_neuronx_cc_test(
     name = "CPUFallbackExecutorTest",
     srcs = ["core/utils/CPUFallbackExecutorTest.cpp"],
-    deps = ["//:runtime"],
+    deps = ["//:runtime", "//:neuron_bindings"],
 )
 
 torch_neuronx_cc_test(
@@ -277,6 +314,12 @@ torch_neuronx_cc_test(
 torch_neuronx_cc_test(
     name = "PlatformUtilsTest",
     srcs = ["core/utils/PlatformUtilsTest.cpp"],
+    deps = ["//:compilation"],
+)
+
+torch_neuronx_cc_test(
+    name = "EnvironmentTest",
+    srcs = ["core/utils/EnvironmentTest.cpp"],
     deps = ["//:compilation"],
 )
 
@@ -347,6 +390,12 @@ torch_neuronx_cc_test(
         "//:neuron_bindings",
         "//:concatenation",
     ],
+)
+
+torch_neuronx_cc_test(
+    name = "ConcatenationValidationTest",
+    srcs = ["core/concatenation/ConcatenationValidationTest.cpp"],
+    deps = ["//:concatenation"],
 )
 
 torch_neuronx_cc_test(
@@ -513,6 +562,21 @@ cc_test(
 cc_test(
     name = "ProfilerEventBufferTest",
     srcs = ["profiler/ProfilerEventBufferTest.cpp"],
+    size = "small",
+    timeout = "short",
+    copts = ["-I."],
+    deps = [
+        "//:profiler_test_lib",
+        "@torch//:headers",
+        "@torch//:libc10",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# OpTimelineDumpTest - Unit tests for the op timeline JSON Lines dump
+cc_test(
+    name = "OpTimelineDumpTest",
+    srcs = ["profiler/OpTimelineDumpTest.cpp"],
     size = "small",
     timeout = "short",
     copts = ["-I."],
@@ -720,6 +784,12 @@ torch_neuronx_cc_test(
     name = "CompilationThreadPoolTest",
     srcs = ["core/compilation/CompilationThreadPoolTest.cpp"],
     deps = ["//:compilation"],
+)
+
+torch_neuronx_cc_test(
+    name = "ConcatenationGroupTrackingTest",
+    srcs = ["core/concatenation/ConcatenationGroupTrackingTest.cpp"],
+    deps = ["//:runtime"],
 )
 
 torch_neuronx_cc_test(

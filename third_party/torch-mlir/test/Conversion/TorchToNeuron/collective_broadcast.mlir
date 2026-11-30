@@ -18,7 +18,7 @@ module {
   // CHECK-LABEL: func.func @test_broadcast_default
   func.func @test_broadcast_default(%arg0: !torch.vtensor<[8],f32>) -> !torch.vtensor<[8],f32> {
     %int0 = torch.constant.int 0
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1, 2, 3, 4, 5, 6, 7]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8],f32> -> tensor<8xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.collective_broadcast"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]{{\]}}> : tensor<1x8xi64>}> : (tensor<8xf32>) -> tensor<8xf32>
@@ -32,7 +32,7 @@ module {
   // CHECK-LABEL: func.func @test_broadcast_non_default
   func.func @test_broadcast_non_default(%arg0: !torch.vtensor<[8],f32>) -> !torch.vtensor<[8],f32> {
     %int0 = torch.constant.int 0
-    %group = torch.constant.str "1"
+    %group = torch.constant.str "[[0, 1, 2, 3, 4, 5, 6, 7]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8],f32> -> tensor<8xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.collective_broadcast"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]{{\]}}> : tensor<1x8xi64>}> : (tensor<8xf32>) -> tensor<8xf32>

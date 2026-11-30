@@ -25,7 +25,7 @@ on:
   # hangs. They ran for real on the PR head; here they no-op pass (see jobs).
   merge_group:
     types: [checks_requested]
-    branches: [main, 'contribute-*']
+    branches: [main]
 permissions:
   contents: read
   id-token: write

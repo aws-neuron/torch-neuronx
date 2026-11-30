@@ -11,6 +11,8 @@ must follow these rules every time you touch GitHub.
 
 - Never act autonomously on GitHub. Do not open, edit, comment on, or merge a PR
   or issue unless the user reviewed and approved the exact content.
+  Exception: `pr-review` can post one `COMMENT` review when the human or the
+  automation configuration that started the run says `auto post comments`.
 - Do not create a PR on your own. Push a branch and stop. If you open a PR, open
   it in **draft**.
 - Do not submit code the user has not read. Keep the change minimal.
@@ -156,7 +158,7 @@ Contributors outside the core team: read [.external/README.md](.external/README.
 Route these tasks to the matching skill:
 
 - Repo questions ("how does X work", "where is Y") -> `torch-neuronx-docs`.
-- Review a PR or a branch -> `pr-review`.
+- Review a PR or a branch -> `pr-review`. The review rules are in `REVIEW.md` and in each folder `REVIEW.md`.
 - Fix a failing or xfailing upstream test -> `pytorch-upstream-test-debugger`.
 - Isolate a compiler bug and package the HLO/NEFF for the compiler team -> `compiler-artifact-repro`.
 - Lower or fix an ATen operation -> `aten-op-lowering`.

@@ -97,7 +97,7 @@ void EnsureDeviceStreamState(c10::DeviceIndex device) {
 
 void InitializeStreamPools() {
   if (config::IsHostCCEnabled()) {
-    EnableHostCC(kStreamPoolSize);
+    EnableHostCC(kUserStreamPoolSize);
   }
   auto devices = c10_neuron::get_visible_device_indices();
   for (auto device : devices) {
@@ -184,10 +184,14 @@ void NeuronStream::wait_event(const NeuronEvent& event) const {
 
   // Capture before querying so a later record cannot retarget this wait.
   const auto captured = event.capture();
-  if (captured.query()) {
-    TORCH_NEURONX_DEBUG("Event already complete, no wait needed", "stream_id=", id(),
-                        "event=", static_cast<const void*>(&event));
-    return;
+  try {
+    if (captured.query()) {
+      TORCH_NEURONX_DEBUG("Event already complete, no wait needed", "stream_id=", id(),
+                          "event=", static_cast<const void*>(&event));
+      return;
+    }
+  } catch (...) {
+    // Preserve FIFO order. The queued wait reports the event error.
   }
 
   // Submit event wait primitive
@@ -249,12 +253,24 @@ NeuronStream NeuronStream::createStream(c10::DeviceIndex device_index, int prior
   }
 
   // Round-robin pool assignment
-  uint32_t pool_index = round_robin_counter.fetch_add(1) % kStreamPoolSize;
+  uint32_t pool_index = round_robin_counter.fetch_add(1) % kUserStreamPoolSize;
   // Reserve ID zero without depending on device initialization.
   uint32_t counter = stream_counters[device_index].fetch_add(1) + 1;
 
   c10::StreamId stream_id = MakeStreamId(pool_index, priority, counter);
   return NeuronStream(stream_id, device_index, UNCHECKED);
+}
+
+NeuronStream NeuronStream::getP2PStream(c10::DeviceIndex device_index) {
+  device_index = resolve_device_index(device_index);
+
+  if (!config::AreStreamsEnabled()) {
+    return getDefaultStream(device_index);
+  }
+
+  // Counter zero gives a fixed ID. createStream() starts its counter at one, so no ID collides.
+  return NeuronStream(MakeStreamId(kP2PStreamPoolIndex, /*priority=*/0, /*counter=*/0),
+                      device_index, UNCHECKED);
 }
 
 void NeuronStream::SubmitEventSignal(const NeuronEvent& event) const {
@@ -314,6 +330,18 @@ void synchronize(c10::DeviceIndex device_index) {
   }
 }
 
+namespace {
+std::atomic<OffStreamSyncFn> g_off_stream_sync_fn{nullptr};
+}  // namespace
+
+void SetOffStreamSyncFn(OffStreamSyncFn fn) {
+  g_off_stream_sync_fn.store(fn, std::memory_order_release);
+}
+
+void synchronize_off_stream(c10::DeviceIndex device_index) {
+  if (auto fn = g_off_stream_sync_fn.load(std::memory_order_acquire)) fn(device_index);
+}
+
 void drain_visible_device_streams(const char* phase) noexcept {
   try {
     for (auto device : c10_neuron::get_visible_device_indices()) {
@@ -336,7 +364,11 @@ void SubmitOperationContext(const NeuronStream& stream,
   auto* stream_impl = GetStreamImplForOperation(stream, *operation, flattened);
   const NeuronStream execution_stream(flattened ? stream_impl->GetStreamId() : stream.id(),
                                       stream_impl->device_index, NeuronStream::UNCHECKED);
-  if (flattened) {
+  // With no worker for the device there is no device work to order.
+  const bool fenced =
+      flattened && NeuronResourceManager::Instance().GetOperationExecutionEngine().SchedulesDevice(
+                       stream_impl->device_index);
+  if (fenced) {
     // The collective must wait for the caller's allocations and producers.
     execution_stream.wait_stream(stream);
   }
@@ -369,7 +401,7 @@ void SubmitOperationContext(const NeuronStream& stream,
 
   auto shared_future = stream_impl->SubmitOperationContext(std::move(operation));
 
-  if (flattened) {
+  if (fenced) {
     // Keep later consumers and completion events behind the collective.
     stream.wait_stream(execution_stream);
   }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -69,8 +70,18 @@ class PersistentCacheBackend {
   //   key: Cache key (typically a hash string)
   //
   // Returns:
-  //   The cached bytes if found, std::nullopt otherwise
+  //   The cached bytes if found, else the bytes of the read fallback, else std::nullopt
   std::optional<std::vector<uint8_t>> Get(const std::string& key) const;
+
+  // Read-only source that Get() reads when the key is not in the cache directory. It must not
+  // throw. Set it before the backend is shared between threads.
+  using ReadFallback = std::function<std::optional<std::vector<uint8_t>>(const std::string&)>;
+  void SetReadFallback(ReadFallback fallback) { read_fallback_ = std::move(fallback); }
+
+  // Reads key from the read fallback only. Returns std::nullopt when there is no fallback.
+  std::optional<std::vector<uint8_t>> GetFallback(const std::string& key) const {
+    return read_fallback_ ? read_fallback_(key) : std::nullopt;
+  }
 
   // Stores data in the cache with the given key.
   //
@@ -123,6 +134,7 @@ class PersistentCacheBackend {
 
   std::filesystem::path cache_dir_;
   std::string extension_;
+  ReadFallback read_fallback_;
 };
 
 }  // namespace at::neuron

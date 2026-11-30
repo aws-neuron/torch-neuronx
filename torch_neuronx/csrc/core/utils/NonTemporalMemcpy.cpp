@@ -76,10 +76,10 @@ bool TestCPUFeatureAVX512F() {
 }
 
 void non_temporal_memcpy(void* dst, const void* src, size_t size) {
+#ifdef __x86_64__
   auto d = static_cast<uint8_t*>(dst);
   auto s = static_cast<const uint8_t*>(src);
 
-#ifdef __x86_64__
   static const bool have_avx512 = TestCPUFeatureAVX512F();
   if (have_avx512) {
     non_temporal_memcpy_avx512(d, s, size);

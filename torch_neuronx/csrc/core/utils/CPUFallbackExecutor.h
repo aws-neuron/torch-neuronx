@@ -66,6 +66,15 @@ class CPUFallbackExecutor {
       const std::vector<nrt_tensor_t*>& data_ptrs,
       const std::vector<TensorContext>& tensor_contexts);
 
+  /**
+   * Construct native PyTorch stack with proper argument order
+   */
+  std::vector<c10::IValue> ConstructNativeStack(const std::vector<torch::Tensor>& cpu_inputs,
+                                                const std::vector<torch::Tensor>& cpu_outputs,
+                                                const c10::FunctionSchema& schema,
+                                                bool has_out_params,
+                                                const OperationContext* op) const;
+
  private:
   /**
    * Execute the actual operation on CPU using PyTorch dispatcher
@@ -111,15 +120,6 @@ class CPUFallbackExecutor {
    * Check if schema has output parameters
    */
   bool SchemaHasOutParameters(const c10::FunctionSchema& schema) const;
-
-  /**
-   * Construct native PyTorch stack with proper argument order
-   */
-  std::vector<c10::IValue> ConstructNativeStack(const std::vector<torch::Tensor>& cpu_inputs,
-                                                const std::vector<torch::Tensor>& cpu_outputs,
-                                                const c10::FunctionSchema& schema,
-                                                bool has_out_params,
-                                                const OperationContext* op) const;
 
   bool enabled_;
 };

@@ -23,7 +23,9 @@ via the `torch_dynamo_backends` -> `neuron` entry point in `pyproject.toml`.
 **`CompileGraph` cache key** = `SHA256(mlir_bytes)`. It first strips non-deterministic
 MLIR attrs (e.g. `torch.debug_dump_path`) so keys are consistent across ranks. With
 `TORCH_NEURONX_NEFF_KEY_FROM_HLO=0` the key gains a `':' + global_version_hash()`
-salt; see `docs/AI-compilation-kernels.md`.
+salt; see `docs/AI-compilation-kernels.md`. `NeuronContextCache.get_node_location` writes each
+source path relative to its longest `sys.path` entry, so the install path does not change the key.
+A line number change still changes the key.
 
 **Eager fallback defaults OFF.** `TORCH_NEURONX_DISABLE_FALLBACK_EXECUTION`
 is `setdefault`-ed to `"1"` at import, so the backend **re-raises by default**
@@ -49,10 +51,32 @@ defined by `_can_use_nki_flash_attention` in
 the authority for the complete forward gate. `native_batch_norm` family is
 **unconditionally** decomposed through the standard FX->StableHLO path.
 
-**Grouped matrix multiply graph break.** `graph_break_ops.py` unconditionally
-breaks on `torch.nn.functional.grouped_mm` and `torch._grouped_mm` for the
-Neuron backend. This path requires `fullgraph=False`; `fullgraph=True` raises
-`Unsupported`. Eager support remains in `torch_neuronx/python_ops/grouped_mm.py`.
+**Grouped matrix multiply.** With the dynamic NKI kernels on (the default), the
+`aten._grouped_mm` decomposition runs the ragged NKI kernels in the graph. The
+predicate in `graph_break_ops.py` (`grouped_mm_in_graph`) keeps a call in the
+graph only if the call and its backward calls pass the ragged gate and need no
+in-graph transpose of an expert weight. Other calls break on
+`torch.nn.functional.grouped_mm` and `torch._grouped_mm`; with `fullgraph=True`
+they raise `Unsupported`. The kernels read each expert weight from its traced
+source, so the AOT partition never saves a transposed copy of it. A backend pass
+(`grouped_mm_weight_inputs.py`) passes a transposed weight or token-row graph
+input in its stored layout, so the executor does not copy it. With
+`TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=0`,
+`TORCH_NEURONX_USE_TILED_GROUPED_MM_KERNELS=1` lowers grouped_mm through the
+tiled kernels with no break. With neither, grouped_mm always breaks.
+
+**Per-op eager contract.** `op_contract.py` states how compile gives the eager
+result where an eager `@register_aten` compute function applies handling that
+the raw ATen graph lacks: a `NATIVE` reference in
+`get_compile_decomposition_table()`, a `FALLBACK` route in `graph_break_ops.py`
+(checked after the block lists), or, for a rule over a whole graph, a
+`GRAPH_RULES` entry checked in `neuron_backend_fx_compiler`. Its module
+docstring is the authority for the rules, the order of the compile decisions,
+the conditions for a shared-table entry, and the tests; samples are in
+`tests/neuron_dynamo_backend/op_contract_samples.py`. A route keys on Python
+callables and tensor methods, so library code that calls them (for example
+`torch.distributions` `log_prob`) also takes it, and a call that reaches the
+ATen op only through a decomposition stays in the graph.
 
 **MegaCache / precompile.** `NeuronOutputCode` **embeds StableHLO bytes
 directly** (`hlo_bytes`) so a warm `caching_precompile` load is

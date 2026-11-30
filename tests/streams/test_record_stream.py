@@ -122,5 +122,40 @@ class TestRecordStreamEdgeCases:
         tensor.record_stream(default_stream)
 
 
+class TestFsdpRecordGradOutputStream:
+    """Test the Neuron impl of the FSDP2 fsdp::record_grad_output_stream op."""
+
+    @pytest.fixture(autouse=True)
+    def _require_op(self):
+        import torch.distributed.fsdp._fully_shard._fsdp_collectives
+
+        if not hasattr(torch.ops.fsdp, "record_grad_output_stream"):
+            pytest.skip("Installed torch has no fsdp::record_grad_output_stream op.")
+
+    def test_neuron_impl_registered(self):
+        assert torch._C._dispatch_has_kernel_for_dispatch_key(
+            "fsdp::record_grad_output_stream", "PrivateUse1"
+        )
+
+    def test_records_consumer_stream(self, monkeypatch):
+        """The Neuron impl records the consumer stream on the buffer."""
+        from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
+            record_grad_output_stream,
+        )
+
+        buffer = torch.randn(8, 8, device="neuron")
+        stream = torch.neuron.Stream()
+        recorded = []
+        orig_record_stream = torch.Tensor.record_stream
+
+        def _spy(tensor, s):
+            recorded.append((tensor.data_ptr(), s.stream_id))
+            return orig_record_stream(tensor, s)
+
+        monkeypatch.setattr(torch.Tensor, "record_stream", _spy)
+        record_grad_output_stream(buffer, stream)
+        assert recorded == [(buffer.data_ptr(), stream.stream_id)]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

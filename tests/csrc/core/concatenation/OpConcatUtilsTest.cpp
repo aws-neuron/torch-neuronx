@@ -2593,6 +2593,11 @@ TEST_F(OpConcatUtilsTest, AliasingModule1SelfAliasing) {
   auto arrayAttr = mlir::dyn_cast<mlir::ArrayAttr>(aliasAttr);
   ASSERT_TRUE(arrayAttr);
   EXPECT_EQ(arrayAttr.size(), 1) << "Should have 1 alias";
+  auto alias = mlir::cast<mlir::DictionaryAttr>(arrayAttr[0]);
+  auto output_index = alias.getAs<mlir::DenseI64ArrayAttr>("output_index");
+  ASSERT_TRUE(output_index);
+  ASSERT_EQ(output_index.size(), 1u);
+  EXPECT_EQ(output_index[0], 0);
 
   unsetenv("TORCH_NEURONX_ENABLE_CONCATENATION_ALIASING");
 }
@@ -2745,4 +2750,36 @@ TEST_F(OpConcatUtilsTest, AliasingAttributeStructure) {
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST_F(OpConcatUtilsTest, SingleOutputAliasUsesRootIndex) {
+  setenv("TORCH_NEURONX_ENABLE_CONCATENATION_ALIASING", "1", 1);
+  struct ResetAliasing {
+    ~ResetAliasing() { unsetenv("TORCH_NEURONX_ENABLE_CONCATENATION_ALIASING"); }
+  } reset_aliasing;
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::func::FuncDialect>();
+  context.getOrLoadDialect<mlir::stablehlo::StablehloDialect>();
+  auto first = mlir::parseSourceString<mlir::ModuleOp>(mlir2_independent, &context);
+  auto second = mlir::parseSourceString<mlir::ModuleOp>(mlir2_independent, &context);
+  ASSERT_TRUE(first && second);
+  torch_neuronx::MergeMapping mapping;
+  auto merged = torch_neuronx::mergeModulesInOrder(
+      *first, *second, &context, createMockAddresses({100}), createMockAddresses({200}),
+      createMockAddresses({200}), createMockAddresses({100}), &mapping, true, {0}, {});
+  ASSERT_TRUE(merged);
+  auto main = merged->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_TRUE(main);
+  ASSERT_EQ(main.getNumResults(), 1u);
+  EXPECT_EQ(mapping.total_outputs, 1u);
+  auto aliases = (*merged)->getAttrOfType<mlir::ArrayAttr>("mhlo.input_output_alias");
+  ASSERT_TRUE(aliases);
+  ASSERT_EQ(aliases.size(), 1u);
+  auto alias = mlir::cast<mlir::DictionaryAttr>(aliases[0]);
+  auto output_index = alias.getAs<mlir::DenseI64ArrayAttr>("output_index");
+  ASSERT_TRUE(output_index);
+  EXPECT_TRUE(output_index.empty());
+  auto input_alias = alias.getAs<mlir::DictionaryAttr>("alias");
+  ASSERT_TRUE(input_alias);
+  EXPECT_EQ(input_alias.getAs<mlir::IntegerAttr>("parameter_number").getInt(), 0);
 }

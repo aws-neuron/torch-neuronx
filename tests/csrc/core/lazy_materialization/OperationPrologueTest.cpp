@@ -919,6 +919,44 @@ TEST_F(OperationPrologueTest, Dedup_InterleavedTwoTensors) {
                                                             << result.prologue_mlir_str;
 }
 
+TEST_F(OperationPrologueTest, Dedup_CacheHitKeepsDedupMetadata) {
+  // Two slices of one tensor dedup to 1 input slot. The second call hits the prologue cache.
+  // The caller sizes the prologue inputs from the dedup fields, so a hit must return them too.
+  // A new static scalar (for example add alpha) gives a new op key but the same prologue key.
+  auto base = CreateNeuronTensor({16, 64}, c10::ScalarType::Float);
+  std::vector<at::Tensor> inputs = {base, base};
+  std::vector<void*> input_ptrs;
+  std::vector<at::neuron::TensorContext> input_contexts;
+  ExtractInputPtrsAndContexts(inputs, input_ptrs, input_contexts);
+
+  std::vector<std::vector<TensorTransformation>> kernel_transforms = {
+      {TensorTransformation(TransformationType::SLICE, {16, 64}, {16, 16}, "f32", {0, 16, 0, 16})},
+      {TensorTransformation(TransformationType::SLICE, {16, 64}, {16, 16}, "f32", {0, 16, 0, 16})},
+  };
+
+  auto cache_key = OperationPrologue::ComputePrologueCacheKey(
+      input_ptrs, input_contexts, "dedup_cache_hit_op", kernel_transforms);
+  std::vector<size_t> dedup_map;
+  size_t deduped_count;
+  ComputeDedup(input_ptrs, input_contexts, dedup_map, deduped_count);
+  ASSERT_EQ(deduped_count, 1);
+
+  auto miss =
+      OperationPrologue::GeneratePrologue(input_ptrs, input_contexts, "dedup_cache_hit_op",
+                                          kernel_transforms, cache_key, dedup_map, deduped_count);
+  auto hit =
+      OperationPrologue::GeneratePrologue(input_ptrs, input_contexts, "dedup_cache_hit_op",
+                                          kernel_transforms, cache_key, dedup_map, deduped_count);
+
+  ASSERT_TRUE(miss.success);
+  ASSERT_TRUE(hit.success);
+  EXPECT_EQ(hit.prologue_mlir_str, miss.prologue_mlir_str);
+  EXPECT_EQ(CountMlirFuncArgs(hit.prologue_mlir_str), 1);
+  EXPECT_EQ(hit.deduped_input_count, miss.deduped_input_count);
+  EXPECT_EQ(hit.input_dedup_map, miss.input_dedup_map);
+  EXPECT_EQ(hit.deduped_input_count, 1);
+}
+
 TEST_F(OperationPrologueTest, Dedup_NoSharedStorage) {
   // 4 independent tensors — no dedup
   auto t0 = CreateNeuronTensor({16, 16}, c10::ScalarType::Float);

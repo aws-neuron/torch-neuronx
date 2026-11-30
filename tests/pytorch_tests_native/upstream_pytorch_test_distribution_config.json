@@ -100,22 +100,27 @@
     {
       "items": [
         "test_autograd.py",
-        "test_content_store.py",
         "test_indexing.py",
         "test_native_mha.py",
-        "test_numpy_interop.py",
         "test_prims.py",
         "test_python_dispatch.py",
         "test_scatter_gather_ops.py",
-        "test_serialization.py",
         "test_shape_ops.py",
         "test_sort_and_select.py",
         "test_tensor_creation_ops.py",
-        "test_testing.py",
         "test_type_promotion.py",
-        "test_utils.py",
         "test_view_ops.py",
         "test_transformers.py",
+        "test_varlen_attention.py"
+      ]
+    },
+    {
+      "items": [
+        "test_content_store.py",
+        "test_numpy_interop.py",
+        "test_serialization.py",
+        "test_testing.py",
+        "test_utils.py",
         "test_accelerator.py",
         "test_dataloader.py"
       ]
@@ -149,6 +154,32 @@
         "tests/pytorch_tests_native/neuron_compile_ops/test_neuron_compile_ops.py"
       ],
       "num_shards": 2
+    },
+    {
+      "also_in_root": true,
+      "execution_config": "hostcc",
+      "items": [
+        "distributed/_composable/fsdp",
+        "distributed/_composable/test_composability/test_2d_composability.py::TestFullyShard2DTraining",
+        "distributed/_composable/test_composability/test_2d_composability.py::TestFullyShard2DStateDict",
+        "distributed/_composable/test_replicate.py::ReplicateFullyShardInit::test_replicate_fully_shard_init",
+        "distributed/_composable/test_replicate_with_fsdp.py::ReplicateTest::test_replicate_transformer",
+        "distributed/_composable/test_replicate_with_fsdp.py::ReplicateTest::test_replicate_transformer_managed_modules",
+        "distributed/_composable/test_replicate_with_fsdp.py::ReplicateTest::test_train_parity_2d_mlp",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_fsdp2",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_strict",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_broadcast_from_rank0",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_optim_state_dict_param_matching",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_flattened_osd",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_setting_meta_device_model",
+        "distributed/checkpoint/test_state_dict.py::TestStateDict::test_setting_meta_device_model_broadcasting_and_memory",
+        "distributed/checkpoint/fsdp/test_fsdp_dsd.py::TestFullyShardWithDistributedStateDict",
+        "distributed/tensor/test_random_ops.py::DistTensorRandomInitTest::test_fsdp_tp_model_meta_init",
+        "distributed/tensor/test_random_ops.py::DistTensorRandomOpsTest3D",
+        "distributed/tensor/test_utils.py::Test_StridedShard_Optimizer"
+      ],
+      "num_workers": 8,
+      "report_label": "distributed-fsdp-v2"
     }
   ]
 }

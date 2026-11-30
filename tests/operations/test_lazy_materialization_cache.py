@@ -136,6 +136,35 @@ def test_bmm_transpose_different_shapes(device_id):
     print(f"✓ Test passed: All {len(shapes)} different shapes succeeded with correct results")
 
 
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda x, v: torch.addmm(x, torch.eye(5, device=x.device), x, beta=v),
+        lambda x, v: torch.add(x, x, alpha=v),
+    ],
+    ids=["addmm_beta", "add_alpha"],
+)
+def test_aliased_transpose_new_static_scalar(op):
+    # The same transposed view is passed twice, so the prologue dedups it to 1 input. A new
+    # static scalar gives a new op compilation, but the prologue comes from the cache.
+    # Before the fix, the cache hit lost the dedup metadata and the merge failed with
+    # "Module1 input address count (2) does not match function argument count (1)".
+    x_cpu = torch.randn(10, 5)
+    x = x_cpu.to("neuron").T
+    for value in (1.5, 2.5):
+        torch.testing.assert_close(op(x, value).cpu(), op(x_cpu.T, value))
+
+
+def test_muon_new_ns_coefficients():
+    # torch.optim.Muon transposes a tall update and calls addmm(X, B, X, beta=a).
+    for coefficients in [(3.4, -4.7, 2.0), (3.4445, -4.775, 2.0315)]:
+        param = torch.nn.Parameter(torch.randn(10, 5, device="neuron"))
+        optimizer = torch.optim.Muon([param], lr=0.02, ns_coefficients=coefficients)
+        param.grad = torch.randn_like(param)
+        optimizer.step()
+        torch.neuron.synchronize()
+
+
 if __name__ == "__main__":
     # Run tests directly
     print("Running test_bmm_transpose_cache_hit...")

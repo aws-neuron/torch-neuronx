@@ -208,3 +208,46 @@ class TestSubRegistration:
             assert result.device.type == "neuron"
             torch.testing.assert_close(result.cpu(), expected)
             assert_op_runs_on_neuron("aten::rsub")
+
+
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestSubRuntimeAlpha:
+    """alpha is a runtime NEFF input. A new alpha value must not recompile."""
+
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda x, y, alpha: torch.sub(x, y, alpha=alpha),
+            lambda x, y, alpha: x.clone().sub_(y, alpha=alpha),
+            lambda x, y, alpha: torch.ops.aten.rsub(x, y, alpha=alpha),
+        ],
+        ids=["sub", "sub_", "rsub"],
+    )
+    def test_sub_new_alpha_no_recompilation(self, op):
+        x_cpu, y_cpu = torch.randn(8, 16), torch.randn(8, 16)
+        x, y = x_cpu.to("neuron"), y_cpu.to("neuron")
+        op(x, y, 0.5)
+        torch.neuron.synchronize()
+        before = torch_neuronx._C._get_compilation_cache_stats()["total_entries"]
+        result = op(x, y, 0.25)
+        torch.neuron.synchronize()
+        after = torch_neuronx._C._get_compilation_cache_stats()["total_entries"]
+        assert after == before, "a new alpha value caused a recompilation"
+        torch.testing.assert_close(result.cpu(), op(x_cpu, y_cpu, 0.25))
+
+    @pytest.mark.parametrize(
+        "dtype, alpha", [(torch.float32, 0.3), (torch.bfloat16, -1.5), (torch.int32, 3)]
+    )
+    def test_sub_alpha_dtypes(self, dtype, alpha):
+        x_cpu = torch.arange(-8, 8).reshape(4, 4).to(dtype)
+        y_cpu = torch.arange(4).reshape(1, 4).to(dtype)
+        x, y = x_cpu.to("neuron"), y_cpu.to("neuron")
+        for got, expected in [
+            (torch.sub(x, y, alpha=alpha), torch.sub(x_cpu, y_cpu, alpha=alpha)),
+            (
+                torch.ops.aten.rsub(x, y, alpha=alpha),
+                torch.ops.aten.rsub(x_cpu, y_cpu, alpha=alpha),
+            ),
+        ]:
+            assert got.dtype == expected.dtype
+            torch.testing.assert_close(got.cpu(), expected)

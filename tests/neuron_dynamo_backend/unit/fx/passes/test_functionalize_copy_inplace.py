@@ -939,6 +939,26 @@ def _graph_copy_returned_twice():
     return fx.GraphModule(torch.nn.Module(), graph), arg1
 
 
+def _graph_input_returned_twice():
+    """The graph returns one input at two outputs, as the backward of `a + f(x) + b` does."""
+    graph = fx.Graph()
+    grad = graph.placeholder("tangents_1")
+    weight = graph.placeholder("w")
+    mm = graph.call_function(torch.ops.aten.mm.default, (grad, weight))
+    graph.output((mm, grad, grad))
+    return (fx.GraphModule(torch.nn.Module(), graph),)
+
+
+def _graph_mutated_input_returned():
+    """The graph returns the placeholder that copy_ changes, so it returns the copy_ result."""
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    add = graph.call_function(torch.ops.aten.add.Tensor, (x, 1))
+    graph.call_function(torch.ops.aten.copy_.default, (x, add))
+    graph.output((x,))
+    return (fx.GraphModule(torch.nn.Module(), graph),)
+
+
 def _graph_no_mutation():
     """No copy_ at all, so the pass must emit nothing."""
     graph = fx.Graph()
@@ -2548,6 +2568,24 @@ class TestEmittedIOMutations:
 
         assert state.pass_mutations == []
         assert get_alias_output_buffer_map(state.pass_mutations) == {}
+        assert _caller_output_slots(gm, state) == ["neff0"]
+
+    def test_input_returned_twice_aliases_once(self):
+        """XLA lets an input alias one output only. Thus the second pass-through has no alias."""
+        gm, state = _run_with_state(_graph_input_returned_twice)
+
+        assert len(_graph_outputs(gm)) == 3
+        assert get_alias_output_buffer_map(state.pass_mutations) == {1: 0}
+
+    def test_mutated_input_returned_is_the_mutation_output(self):
+        """The returned placeholder takes the copy_ result, so a pass-through is not necessary."""
+        gm, state = _run_with_state(_graph_mutated_input_returned)
+
+        (output,) = _graph_outputs(gm)
+        assert output.target is torch.ops.aten.add.Tensor
+        assert _add_indices(state) is None
+        assert get_alias_output_buffer_map(state.pass_mutations) == {0: 0}
+        assert get_mutation_copy_back_inputs(state.pass_mutations) == {0: 0}
         assert _caller_output_slots(gm, state) == ["neff0"]
 
 

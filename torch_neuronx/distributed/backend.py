@@ -1,6 +1,7 @@
 """Neuron distributed backend — registration, factory, and runtime setup."""
 
 import contextlib
+import logging
 import os
 import socket
 import time
@@ -9,8 +10,16 @@ import torch.distributed as dist
 
 import torch_neuronx
 
+from .core_reset import (
+    rank_reset_skipped,
+    start_core_reset_at_import,
+    visible_core_for_rank,
+    wait_core_reset,
+)
 from .ops.functional_collectives import register_neuron_collectives
-from .utils import get_free_port
+from .utils import get_free_port, local_agent_id
+
+logger = logging.getLogger(__name__)
 
 _WORLD_SIZE = None
 
@@ -91,6 +100,8 @@ register_neuron_collectives()
 
 _graph_break_object_collectives()
 
+start_core_reset_at_import()
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Runtime setup helpers
@@ -113,24 +124,7 @@ def resolve_visible_cores(visible_cores, local_rank):
         Updates ``NEURON_RT_VISIBLE_CORES``. A falsey value uses ``local_rank``;
         a single identifier is preserved unchanged.
     """
-    if not visible_cores:
-        os.environ["NEURON_RT_VISIBLE_CORES"] = str(local_rank)
-        return
-
-    if "," in visible_cores:
-        cores = [c.strip() for c in visible_cores.split(",")]
-    elif "-" in visible_cores:
-        start, end = visible_cores.split("-", 1)
-        cores = [str(c) for c in range(int(start), int(end) + 1)]
-    else:
-        os.environ["NEURON_RT_VISIBLE_CORES"] = visible_cores
-        return
-
-    if local_rank >= len(cores):
-        raise RuntimeError(
-            f"local_rank {local_rank} exceeds available visible cores ({len(cores)})"
-        )
-    os.environ["NEURON_RT_VISIBLE_CORES"] = cores[local_rank]
+    os.environ["NEURON_RT_VISIBLE_CORES"] = visible_core_for_rank(visible_cores, local_rank)
 
 
 def _set_rt_visible_cores(rank, world_size, store):
@@ -195,12 +189,66 @@ def _set_root_comm_id(rank, local_rank, world_size, store):
         os.environ["NEURON_RT_ROOT_COMM_ID"] = f"{root_addr}:{root_port}"
 
 
+def _init_runtime(skip_reset):
+    """Initialize the runtime. Skip the core reset when a device peer just reset the cores."""
+    if not skip_reset:
+        torch_neuronx._lazy_init()
+        return
+    try:
+        with rank_reset_skipped():
+            torch_neuronx._lazy_init()
+    except RuntimeError as exc:
+        if torch_neuronx.is_neuron_runtime_initialized():
+            raise
+        logger.warning(
+            "Runtime init without a core reset failed: %s. Retry with the core reset.", exc
+        )
+        torch_neuronx._lazy_init()
+
+
+def _uses_local_rank_env():
+    return (
+        os.environ.get("LOCAL_RANK") is not None and os.environ.get("LOCAL_WORLD_SIZE") is not None
+    )
+
+
+def _numa_topology_key():
+    from torch_neuronx import numa
+
+    if not _uses_local_rank_env() or not numa._is_enabled("NEURON_NUMA_PIN"):
+        return None
+    return f"torch_neuronx/neuron_ls/{local_agent_id()}"
+
+
+def _publish_numa_topology(store, local_rank):
+    """Run neuron-ls on local rank 0 only, before the runtime init, and publish its output."""
+    from torch_neuronx import numa
+
+    key = _numa_topology_key()
+    if key is None or local_rank != 0:
+        return
+    output = numa._run_neuron_ls()
+    store.set(key, output or "")
+    numa.seed_topology(output)
+
+
+def _read_numa_topology(store, local_rank):
+    """Seed the topology cache of the other local ranks with the output of local rank 0."""
+    from torch_neuronx import numa
+
+    key = _numa_topology_key()
+    if key is None or local_rank == 0:
+        return
+    numa.seed_topology(store.get(key).decode() or None)
+
+
 def _neuron_runtime_setup(rank, size, store):
     assert (
         not torch_neuronx.is_neuron_runtime_initialized()
     ), "Neuron runtime should not be initialized before the init_process_group."
 
     local_rank, local_world_size = _set_rt_visible_cores(rank, size, store)
+    _publish_numa_topology(store, local_rank)
     _set_root_comm_id(rank, local_rank, size, store)
 
     torch_neuronx._C._set_world_size(size)
@@ -208,11 +256,14 @@ def _neuron_runtime_setup(rank, size, store):
     torch_neuronx._C._set_local_world_size(local_world_size)
     torch_neuronx._C._set_local_device_start_index(local_rank)
 
-    torch_neuronx._lazy_init()
+    _init_runtime(wait_core_reset(os.environ.get("NEURON_RT_VISIBLE_CORES")))
 
     from torch_neuronx.numa import pin_to_numa
 
-    pin_to_numa(local_rank)
+    _read_numa_topology(store, local_rank)
+    # pin_to_numa takes a visible core, not a local rank. With no argument it reads
+    # NEURON_RT_VISIBLE_CORES, which now holds the core of this process.
+    pin_to_numa()
 
     assert (
         torch_neuronx._C._vnc_count() == 1

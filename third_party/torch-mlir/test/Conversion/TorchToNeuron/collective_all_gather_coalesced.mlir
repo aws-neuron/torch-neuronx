@@ -5,7 +5,7 @@ module {
   // CHECK-LABEL: func.func @test_all_gather_coalesced_default
   func.func @test_all_gather_coalesced_default(%arg0: !torch.vtensor<[2,4],f32>, %arg1: !torch.vtensor<[1,2],f32>) -> (!torch.vtensor<[16,4],f32>, !torch.vtensor<[8,2],f32>) {
     %int8 = torch.constant.int 8
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1, 2, 3, 4, 5, 6, 7]]"
 
     // CHECK: %[[INPUT0:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[2,4],f32> -> tensor<2x4xf32>
     // CHECK: %[[INPUT1:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[1,2],f32> -> tensor<1x2xf32>

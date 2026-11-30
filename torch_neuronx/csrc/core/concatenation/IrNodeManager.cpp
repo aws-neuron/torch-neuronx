@@ -10,10 +10,12 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ConcatenationMetrics.h"
 #include "IrNode.h"
 #include "llvm/Support/raw_ostream.h"
 #include "stablehlo/dialect/ChloOps.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/NeuronOpTracking.h"
 #include "torch_neuronx/csrc/core/concatenation/FunctionPruneUtils.h"
 #include "torch_neuronx/csrc/core/concatenation/OpConcatUtils.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
@@ -103,7 +105,7 @@ std::unique_ptr<StableHloNode> IrNodeManager::CreateConcatNode(StableHloNode* no
 
   if (auto concat_op_it = ir_resource_cache_.find(cache_key);
       concat_op_it != ir_resource_cache_.end()) {
-    TORCH_NEURONX_COUNTER("Concatenation.CacheHits", 1);
+    TORCH_NEURONX_CONCAT_COUNTER(MergeCacheHits);
     TORCH_NEURONX_DEBUG("Found cached concatenation result - returning existing node",
                         "cache_key:", cache_key, "cached_node_op:", concat_op_it->second->op_name);
     auto ir_resource = concat_op_it->second.get();
@@ -171,7 +173,7 @@ std::unique_ptr<StableHloNode> IrNodeManager::CreateConcatNode(StableHloNode* no
     return result_node;
   }
 
-  TORCH_NEURONX_COUNTER("Concatenation.CacheMisses", 1);
+  TORCH_NEURONX_CONCAT_COUNTER(MergeCacheMisses);
   TORCH_NEURONX_DEBUG("cache miss", "cache_key:", cache_key);
 
   std::unique_ptr<StableHloNode> concat_node;
@@ -362,7 +364,7 @@ std::unique_ptr<IrNode> IrNodeManager::CreateNodeFromOperationContext(
                       "has_collectives:", xla_kernel->HasCollectives());
 
   if (auto node = ir_resource_cache_.find(cache_key); node != ir_resource_cache_.end()) {
-    TORCH_NEURONX_COUNTER("Concatenation.CacheHits", 1);
+    TORCH_NEURONX_CONCAT_COUNTER(NodeCacheHits);
     TORCH_NEURONX_DEBUG("Found existing IrNode in cache - returning cached instance",
                         "cache_key:", cache_key, "cached_op:", node->second->op_name);
     auto ir_resource = node->second.get();
@@ -549,6 +551,15 @@ void IrNodeManager::SerializeMlirModule(StableHloNode* node) {
   node->ir_serialized.assign(pruned_mlir_string.begin(), pruned_mlir_string.end());
 }
 
+void IrNodeManager::RecordGroupDefinition(
+    const IrNode& node, const std::vector<at::neuron::OperationContext*>& operations) {
+  auto it = ir_resource_cache_.find(node.cache_key);
+  if (it != ir_resource_cache_.end()) {
+    ConcatenatedOpTracker::getInstance().record_cached(it->second->metrics_definition_id,
+                                                       node.op_name, operations);
+  }
+}
+
 void IrNodeManager::CacheIrResource(StableHloNode* node, const std::string& cache_key,
                                     std::unique_ptr<MergeMapping> merge_mapping) {
   // Invariant: callers must explicitly provide merge_mapping for concatenated nodes.
@@ -586,6 +597,7 @@ bool IrNodeManager::PruneMlirFunction(StableHloNode* node, void* dealloc_address
     TORCH_NEURONX_WARN("Could not find 'main' function in module during MLIR prune");
     return false;
   }
+  const bool hadSingleTensorResult = hasSingleTensorResult(funcOp);
 
   // Call the low-level index-based pruning API
   try {
@@ -595,6 +607,7 @@ bool IrNodeManager::PruneMlirFunction(StableHloNode* node, void* dealloc_address
     TORCH_NEURONX_WARN("Failed to prune MLIR function", "error:", e.what());
     return false;
   }
+  const bool hasSingleTensorResultAfterPruning = hasSingleTensorResult(funcOp);
 
   // Remap mhlo.input_output_alias output indices after pruning. Drop entries for
   // pruned outputs. Update both FuncOp and ModuleOp (alias can be on either).
@@ -619,9 +632,9 @@ bool IrNodeManager::PruneMlirFunction(StableHloNode* node, void* dealloc_address
       if (!dictAttr) continue;
 
       auto outputIdxAttr = dictAttr.getAs<mlir::DenseI64ArrayAttr>("output_index");
-      if (!outputIdxAttr || outputIdxAttr.empty()) continue;
+      if (!outputIdxAttr || (outputIdxAttr.empty() && !hadSingleTensorResult)) continue;
 
-      size_t old_out_idx = static_cast<size_t>(outputIdxAttr[0]);
+      size_t old_out_idx = outputIdxAttr.empty() ? 0 : static_cast<size_t>(outputIdxAttr[0]);
 
       // If this aliased output was pruned, drop the entry
       if (old_to_new.find(old_out_idx) == old_to_new.end()) {
@@ -632,7 +645,10 @@ bool IrNodeManager::PruneMlirFunction(StableHloNode* node, void* dealloc_address
       // Remap to new index
       size_t new_out_idx = old_to_new[old_out_idx];
       auto aliasInner = dictAttr.getAs<mlir::DictionaryAttr>("alias");
-      auto newOutputIdxAttr = builder.getDenseI64ArrayAttr({static_cast<int64_t>(new_out_idx)});
+      auto newOutputIdxAttr =
+          hasSingleTensorResultAfterPruning
+              ? builder.getDenseI64ArrayAttr({})
+              : builder.getDenseI64ArrayAttr({static_cast<int64_t>(new_out_idx)});
       auto newEntry =
           builder.getDictionaryAttr({builder.getNamedAttr("alias", aliasInner),
                                      builder.getNamedAttr("output_index", newOutputIdxAttr)});
@@ -849,6 +865,8 @@ static void validateAliasingAttributes(IrNode* node) {
     TORCH_NEURONX_ERROR("ALIASING VALIDATION FAILED: mhlo.input_output_alias is not an ArrayAttr");
     return;
   }
+  auto mainFunc = module->lookupSymbol<mlir::func::FuncOp>("main");
+  const bool singleTensorResult = hasSingleTensorResult(mainFunc);
 
   std::set<std::pair<size_t, size_t>> actual_aliases;
   for (auto attr : arrayAttr) {
@@ -874,7 +892,13 @@ static void validateAliasingAttributes(IrNode* node) {
     if (!paramNumberInt) continue;
 
     size_t input_idx = paramNumberInt.getInt();
-    size_t output_idx = outputIndexArray[0];
+    if (outputIndexArray.empty() && (!singleTensorResult || node->outputs.size() != 1)) {
+      TORCH_NEURONX_ERROR(
+          "ALIASING VALIDATION FAILED: Root alias requires one tensor output. Check the result "
+          "type.");
+      return;
+    }
+    size_t output_idx = outputIndexArray.empty() ? 0 : outputIndexArray[0];
 
     actual_aliases.insert({input_idx, output_idx});
   }
@@ -1019,6 +1043,8 @@ IrConcatResult IrNodeManager::ConcatAll(const std::list<IrNode*>& input_ir_list)
         // addAliasingForConcatenatedModule and what neuronx-cc reads).
         mlir::OpBuilder builder((*hlo_node->module)->getContext());
         llvm::SmallVector<mlir::Attribute> aliasList;
+        auto mainFunc = (*hlo_node->module)->lookupSymbol<mlir::func::FuncOp>("main");
+        const bool singleTensorResult = hasSingleTensorResult(mainFunc);
 
         for (auto& [out_idx, in_idx] : overlap_pairs) {
           auto paramNumAttr = builder.getI64IntegerAttr(static_cast<int64_t>(in_idx));
@@ -1028,7 +1054,10 @@ IrConcatResult IrNodeManager::ConcatAll(const std::list<IrNode*>& input_ir_list)
               builder.getDictionaryAttr({builder.getNamedAttr("kind", kindAttr),
                                          builder.getNamedAttr("parameter_number", paramNumAttr),
                                          builder.getNamedAttr("parameter_index", paramIdxAttr)});
-          auto outputIdxAttr = builder.getDenseI64ArrayAttr({static_cast<int64_t>(out_idx)});
+          // A single tensor result is the root XLA shape, not a tuple element.
+          auto outputIdxAttr = singleTensorResult
+                                   ? builder.getDenseI64ArrayAttr({})
+                                   : builder.getDenseI64ArrayAttr({static_cast<int64_t>(out_idx)});
           auto aliasOuter =
               builder.getDictionaryAttr({builder.getNamedAttr("alias", aliasInner),
                                          builder.getNamedAttr("output_index", outputIdxAttr)});
@@ -1039,15 +1068,23 @@ IrConcatResult IrNodeManager::ConcatAll(const std::list<IrNode*>& input_ir_list)
         }
 
         if (!aliasList.empty()) {
+          // The current node and the IR cache share this MLIR module.
+          // Change aliases on a clone so the cached module still matches its serialized IR.
+          hlo_node->module =
+              std::make_shared<mlir::OwningOpRef<mlir::ModuleOp>>((*hlo_node->module)->clone());
           auto moduleOp = (*hlo_node->module)->getOperation();
           moduleOp->setAttr(builder.getStringAttr("mhlo.input_output_alias"),
                             builder.getArrayAttr(aliasList));
+          // The compiler reads serialized IR, so update it after setting the full alias list.
+          SerializeMlirModule(hlo_node);
         }
         has_overlap = false;  // Handled via aliasing — don't discard
       }
     }
 
     if (has_overlap) {
+      ConcatenationMetrics::getInstance().record_fallback(ConcatFallbackReason::InputOutputOverlap,
+                                                          state.original_hlo_nodes.size());
       TORCH_NEURONX_DEBUG("Discarding concatenated IR due to input-output overlap. op names: ",
                           state.merged->op_name);
       res.compilable_irs.insert(res.compilable_irs.end(), state.original_hlo_nodes.begin(),

@@ -22,6 +22,9 @@ import torch_neuronx
 
 # Add testing module to path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "testing" / "vertical"))
+import correctness_gate
+from correctness_baseline import BASELINE_GROUPS
 from internal import NeuronOpInfo
 from internal.common import (
     STATUS_RANK as _STATUS_RANK,
@@ -29,6 +32,8 @@ from internal.common import (
 from internal.common import (
     CompileTimeoutError,
     compile_time_limit,
+    compile_timeout_for,
+    fail_device_fault,
     get_neuron_op_db,
     kill_compile_subprocesses,
 )
@@ -59,9 +64,10 @@ from internal.common import (
 from internal.common import (
     reset_cache_dirs as _reset_cache_dirs,
 )
+from internal.correctness import case_seed, check, record_verdict, seeded
 from internal.neuron_op_info import _resolve_op
 from internal.roofline import compute_roofline
-from known_coverage_gaps import EAGER_GAPS
+from known_coverage_gaps import EAGER_GAPS, EAGER_HOST_READ_OPS
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +121,17 @@ _OPS_SKIP_CPU_CORRECTNESS: tuple[str, ...] = (
     "uniform_",
     "aten::_weight_norm_interface_backward",
 )
+
+# Ops whose CPU reference computes a different (but valid) result, so a CPU
+# comparison is meaningless. Unlike _OPS_SKIP_CPU_CORRECTNESS, the CPU kernel is
+# cheap and the meta kernel probes fine, so only the correctness assert is
+# skipped: the meta output probe (roofline) and the CPU sample pre-flight still
+# run.
+#   - _dyn_quant_matmul_4bit: the CPU kernel quantizes the activation to int8
+#     first. Neuron runs the float matmul on the dequantized weight.
+#   - _scaled_mm, _scaled_mm_v2: CPU accepts only swizzled MX scales. Neuron
+#     accepts only unswizzled scales.
+_OPS_CPU_REFERENCE_DIVERGES: tuple[str, ...] = ("_dyn_quant_matmul_4bit", "_scaled_mm")
 
 # Session timestamp — set by conftest.py pytest_sessionstart
 if "NEURON_COVERAGE_TIMESTAMP" not in os.environ:
@@ -205,16 +222,22 @@ def _save_result(result: dict):
         json.dump(result, f)
 
 
-# Eager statuses that mean a shipped kernel did not run on Neuron.
-_EAGER_BLOCKING = frozenset({"cpu_fallback", "failed_lowering"})
+# Eager statuses that mean a shipped kernel did not run on Neuron. A compile timeout counts: the
+# slow-compile ops get a longer limit (see compile_timeout_for), so a timeout is a regression.
+_EAGER_BLOCKING = frozenset({"cpu_fallback", "failed_lowering", "compile_timeout"})
 
 
 def _gate_check(op_name: str, status: str, error: str) -> None:
     """Merge-queue gate: fail on a registered eager kernel that regressed.
 
     The eager gate covers only a registered kernel (a shipped PrivateUse1 op).
-    A known gap is on the allowlist, so it reports xfail, not a failure.
+    A known gap is on the allowlist, so it reports xfail, not a failure. A device
+    fault fails any other op, because the op was not tested.
     """
+    if status == "infra_error":
+        if op_name in EAGER_GAPS:
+            pytest.xfail(f"known eager gap: {EAGER_GAPS[op_name]}")
+        fail_device_fault(op_name, error)
     if _classify_op(op_name) != "registered" or status not in _EAGER_BLOCKING:
         return
     if op_name in EAGER_GAPS:
@@ -258,7 +281,11 @@ def _run_one_sample(op, op_name: str, classification: str, sample) -> dict:
     # Local hack: force int64 inputs for a curated set of ops when running
     # against a model-trace JSON (--shape-registry). See _INT64_DTYPE_OPS.
     if _INT64_HACK_ENABLED and op_name in _INT64_DTYPE_OPS:
-        sample = _cast_sample_to_int64(sample)
+        with seeded(case_seed(op_name, "int64")):
+            sample = _cast_sample_to_int64(sample)
+    positional = (sample.input, *sample.args)
+    out["case_dtype"] = correctness_gate.case_dtype(positional)
+    out["case_shape"] = correctness_gate.shape_signature(positional, sample.kwargs)
 
     # Compute roofline from CPU-side inputs before device allocation
     # Handle List[Tensor] inputs (foreach ops) by unwrapping lists
@@ -308,7 +335,7 @@ def _run_one_sample(op, op_name: str, classification: str, sample) -> dict:
         start = time.perf_counter()
         # Eager runs lazily: the neuronx-cc compile fires at synchronize, so the
         # time limit must cover it too, not just the op call.
-        with torch.no_grad(), compile_time_limit():
+        with torch.no_grad(), compile_time_limit(compile_timeout_for(op_name)):
             _ = op(*neuron_args, **neuron_kwargs)
             torch_neuronx.synchronize()
         out["ttf_ms"] = (time.perf_counter() - start) * 1000
@@ -340,9 +367,11 @@ def _run_one_sample(op, op_name: str, classification: str, sample) -> dict:
         out["status"] = "cpu_fallback"
     elif err_class == "compile_timeout":
         out["status"] = "compile_timeout"
+    elif err_class == "infra_error":
+        out["status"] = "infra_error"
     elif err_class == "failed_lowering":
         out["status"] = "failed_lowering"
-    elif out["fallback"] or has_cpu_roundtrip:
+    elif out["fallback"] or (has_cpu_roundtrip and op_name not in EAGER_HOST_READ_OPS):
         out["status"] = "cpu_fallback"
     else:
         out["status"] = "runs_on_neuron"
@@ -368,7 +397,7 @@ def _run_one_sample(op, op_name: str, classification: str, sample) -> dict:
         for i in range(NUM_EXEC_ITERATIONS + 1):
             torch_neuronx.synchronize()
             start = time.perf_counter()
-            with torch.no_grad(), compile_time_limit():
+            with torch.no_grad(), compile_time_limit(compile_timeout_for(op_name)):
                 _ = op(*neuron_args, **neuron_kwargs)
                 torch_neuronx.synchronize()
             if i > 0:  # skip warmup
@@ -387,51 +416,52 @@ def _run_one_sample(op, op_name: str, classification: str, sample) -> dict:
         # status intact.
         if any(pat in op_name for pat in _OPS_SKIP_CPU_CORRECTNESS):
             out["correctness"] = "skip_slow_cpu"
+        elif any(pat in op_name for pat in _OPS_CPU_REFERENCE_DIVERGES):
+            out["correctness"] = "skip_cpu_reference_diverges"
         else:
             try:
                 cpu_args = tuple(
                     _allocate_to_device(a, "cpu") for a in (sample.input, *sample.args)
                 )
                 cpu_kwargs = {k: _allocate_to_device(v, "cpu") for k, v in sample.kwargs.items()}
-                fresh_neuron_args = tuple(
-                    _allocate_to_device(a, "neuron") for a in (sample.input, *sample.args)
-                )
-                fresh_neuron_kwargs = {
-                    k: _allocate_to_device(v, "neuron") for k, v in sample.kwargs.items()
-                }
-                with torch.no_grad():
-                    cpu_out = op(*cpu_args, **cpu_kwargs)
-                    neuron_out = op(*fresh_neuron_args, **fresh_neuron_kwargs)
-                torch.testing.assert_close(
-                    _allocate_to_device(neuron_out, "cpu"),
-                    cpu_out,
-                    rtol=1e-2,
-                    atol=1e-3,
-                    equal_nan=True,
-                )
-                out["correctness"] = "pass"
-            except Exception as e:
-                exc_str = str(e)
-                # CPU-side limitation (not a Neuron bug) — mark skip_no_cpu so the
-                # dashboard doesn't falsely flag the op as a Neuron regression.
-                #   - "Could not run ... backend":   no CPU kernel at all
-                #   - "not implemented for":         CPU kernel exists but rejects the dtype
-                #                                    (e.g. "lshift_cpu not implemented for 'Float'")
-                #   - "does not support":            CPU kernel limitation on output shape/dtype
-                #                                    (e.g. "signbit does not support non-boolean
-                #                                    outputs")
-                is_cpu_gap = (
-                    ("backend" in exc_str and "Could not run" in exc_str)
-                    or "not implemented for" in exc_str
-                    or "does not support" in exc_str
-                )
-                out["correctness"] = "skip_no_cpu" if is_cpu_gap else "fail"
-                if not out["error"]:
-                    out["error"] = (
-                        f"correctness: {exc_str.replace(chr(10),' ').replace(chr(13),'')[:200]}"
+
+                def run_device():
+                    fresh_args = tuple(
+                        _allocate_to_device(a, "neuron") for a in (sample.input, *sample.args)
                     )
+                    fresh_kwargs = {
+                        k: _allocate_to_device(v, "neuron") for k, v in sample.kwargs.items()
+                    }
+                    with torch.no_grad():
+                        return _allocate_to_device(op(*fresh_args, **fresh_kwargs), "cpu")
+
+                record_verdict(out, check(op, cpu_args, cpu_kwargs, run_device, op_name))
+                if out["correctness"] == "fail" and not out["error"]:
+                    out["error"] = f"correctness: {out['correctness_detail']}"
+            except Exception as e:
+                # check() gives a skip state for a CPU reference error, so this is a device error.
+                out["correctness"] = "fail"
+                clean = str(e).replace(chr(10), " ").replace(chr(13), "")[:200]
+                out["correctness_detail"] = f"{type(e).__name__}: {clean}"
+                if not out["error"]:
+                    out["error"] = f"correctness: {clean}"
 
     return out
+
+
+def _run_sample_with_retry(op, op_name: str, classification: str, sample) -> dict:
+    """Run one sample; retry once on a transient failure.
+
+    A neuronx-cc cache collision or a flaky compiler crash can fail one shape
+    that a rerun runs cleanly. A real lowering gap fails again. This retries only
+    ``failed_lowering``. It mirrors the gate rule: a failure counts only if it repeats.
+    The gate does not retry here. It has its own run-level retry, and a retry
+    here can hide a real failure from the gate.
+    """
+    result = _run_one_sample(op, op_name, classification, sample)
+    if result.get("status") == "failed_lowering" and not _gate_enabled():
+        result = _run_one_sample(op, op_name, classification, sample)
+    return result
 
 
 def _aggregate_into(result: dict, per_shape: list[dict], classification: str) -> None:
@@ -516,6 +546,8 @@ def _aggregate_into(result: dict, per_shape: list[dict], classification: str) ->
             result["correctness_test"] = "pass"
         elif "skip_no_cpu" in correctness:
             result["correctness_test"] = "skip_no_cpu"
+        elif skips := sorted(c for c in correctness if c.startswith("skip_")):
+            result["correctness_test"] = skips[0]
 
 
 class TestTargetOpsCoverage:
@@ -556,7 +588,13 @@ class TestTargetOpsCoverage:
             pytest.skip(f"{op_name}: op not found")
 
         try:
-            samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
+            try:
+                samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
+            except Exception:
+                # Sample construction compiles a probe NEFF for some ops. A
+                # transient neuronx-cc failure or a cache collision can break it.
+                # Retry once; a real failure repeats.
+                samples = list(op_info.sample_inputs("cpu", torch.float32, requires_grad=False))
         except Exception as e:
             exc_str = str(e)
             result["error"] = f"sample_inputs failed: {exc_str[:200]}"
@@ -564,6 +602,9 @@ class TestTargetOpsCoverage:
             if err_class == "unsupported":
                 # No Neuron kernel; eager path would fall back to CPU.
                 result["status"] = "cpu_fallback"
+            elif err_class == "infra_error":
+                # Runtime device fault during sample construction, not a gap.
+                result["status"] = "infra_error"
             elif err_class == "failed_lowering":
                 # Real Neuron failure raised during sample construction.
                 result["status"] = "failed_lowering"
@@ -572,6 +613,8 @@ class TestTargetOpsCoverage:
                 result["status"] = "no_input_sample"
                 result["input_source"] = "pending_registry"
             _save_result(result)
+            if _gate_enabled() and result["status"] == "infra_error":
+                _gate_check(op_name, result["status"], result["error"])
             pytest.skip(f"{op_name}: {result['status']}")
 
         # Clamp zeros in divisor args for remainder — integer division by zero
@@ -600,13 +643,25 @@ class TestTargetOpsCoverage:
         result["input_count"] = str(len(samples))
         op = _resolve_op(op_name)
 
-        # Run every registered shape, aggregate across shapes.
-        per_shape = [_run_one_sample(op, op_name, classification, s) for s in samples]
+        # Run every registered shape, aggregate across shapes. The coverage run
+        # forks each op into its own process, so one op's NRT models free on
+        # exit and cannot wedge the next op.
+        per_shape = [_run_sample_with_retry(op, op_name, classification, s) for s in samples]
         _aggregate_into(result, per_shape, classification)
         _save_result(result)
+        records = correctness_gate.build_records(
+            op_name, "eager", per_shape, op_judged=classification == "registered"
+        )
+        correctness_gate.write_records(correctness_gate.cases_dir(), op_name, "eager", records)
 
         if _gate_enabled():
+            failures, known = correctness_gate.judge(records, BASELINE_GROUPS)
+            # A device fault explains a bad output, so the status gate reports it first.
+            if failures and result["status"] != "infra_error":
+                pytest.fail("\n".join(failures), pytrace=False)
             _gate_check(op_name, result["status"], result["error"])
+            if known:
+                pytest.xfail("; ".join(known))
 
         all_fallback = sorted({f for r in per_shape for f in r["fallback"]})
         if all_fallback:

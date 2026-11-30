@@ -342,6 +342,25 @@ func.func @torch.aten.index.Tensor_hacked_twin$dynamic_trailing(%arg0: !torch.vt
 
 // -----
 
+// CHECK-LABEL:  func.func @torch.aten.index.Tensor_hacked_twin$rank0_index(
+// CHECK-SAME:         %[[ARG0:.*]]: !torch.vtensor<[1,2048],si32>, %[[ARG1:.*]]: !torch.vtensor<[],si64>) -> !torch.vtensor<[2048],si32> {
+// CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[1,2048],si32> -> tensor<1x2048xi32>
+// CHECK:           %[[IDX:.*]] = torch_c.to_builtin_tensor %[[ARG1]] : !torch.vtensor<[],si64> -> tensor<i64>
+// CHECK:           %[[RESHAPE:.*]] = stablehlo.reshape %[[IDX]] : (tensor<i64>) -> tensor<1xi64>
+// CHECK:           %[[RESULT:.*]] = "stablehlo.gather"(%[[INPUT]], %[[RESHAPE]])
+// CHECK-SAME:        collapsed_slice_dims = [0], start_index_map = [0]
+// CHECK-SAME:        slice_sizes = array<i64: 1, 2048>
+// CHECK-SAME:        (tensor<1x2048xi32>, tensor<1xi64>) -> tensor<2048xi32>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RESULT]] : tensor<2048xi32> -> !torch.vtensor<[2048],si32>
+// CHECK:           return %[[OUT]] : !torch.vtensor<[2048],si32>
+func.func @torch.aten.index.Tensor_hacked_twin$rank0_index(%arg0: !torch.vtensor<[1,2048],si32>, %arg1: !torch.vtensor<[],si64>) -> !torch.vtensor<[2048],si32> {
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[],si64>) -> !torch.list<vtensor>
+  %1 = torch.aten.index.Tensor_hacked_twin %arg0, %0 : !torch.vtensor<[1,2048],si32>, !torch.list<vtensor> -> !torch.vtensor<[2048],si32>
+  return %1 : !torch.vtensor<[2048],si32>
+}
+
+// -----
+
 // CHECK-LABEL:  func.func @torch.aten.index.Tensor_hacked_twin$dynamic_all_trailing(
 // CHECK-SAME:         %[[ARG0:.*]]: !torch.vtensor<[4,?,?],f32>, %[[ARG1:.*]]: !torch.vtensor<[3],si64>) -> !torch.vtensor<[3,?,?],f32> {
 // CHECK:           %[[INPUT:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[4,?,?],f32> -> tensor<4x?x?xf32>

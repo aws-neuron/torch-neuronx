@@ -57,9 +57,8 @@ class TestTorchMlirKernelCompilationJob:
 
             job_dir = None
             with compilation_job("test_op") as job:
-                mock_gm = MagicMock()
-                mock_gm.print_readable.return_value = "graph content"
-                job.save_fx_graph("test", mock_gm)
+                # Create the job directory (the save_* dumps need preservation)
+                job.get_err_mlir_path("test")
                 job_dir = job._job_dir
                 assert job_dir.exists()
 
@@ -107,9 +106,8 @@ class TestTorchMlirKernelCompilationJob:
             pytest.raises(ValueError, match="Simulated compilation error"),
             compilation_job("test_op") as job,
         ):
-            mock_gm = MagicMock()
-            mock_gm.print_readable.return_value = "graph content"
-            job.save_fx_graph("test", mock_gm)
+            # Create the job directory (the save_* dumps need preservation)
+            job.get_err_mlir_path("test")
             job_dir = job._job_dir
             assert job_dir.exists()
             raise ValueError("Simulated compilation error")

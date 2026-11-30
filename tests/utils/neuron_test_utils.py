@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import Any, Optional, TextIO
 
@@ -12,6 +12,43 @@ import torch
 from neuronxcc.starfish.support.dtype import is_float_type
 
 import torch_neuronx
+
+
+def assert_frobenius_ratio(actual, cpu, truth, max_ratio):
+    """Assert that device error stays within a multiple of same-dtype CPU error."""
+    neuron_error = (actual.cpu().double() - truth).norm().item()
+    cpu_error = (cpu.double() - truth).norm().item()
+    ratio = neuron_error / cpu_error if cpu_error else 0.0 if neuron_error == 0.0 else float("inf")
+    assert ratio <= max_ratio, (
+        f"Frobenius ratio {ratio:.9g} exceeds {max_ratio:.9g}: "
+        f"Neuron error={neuron_error:.9g}, CPU error={cpu_error:.9g}"
+    )
+
+
+@contextmanager
+def collect_concatenation_metrics():
+    """Collect concat metrics in this scope and restore the previous setting."""
+    import torch_neuronx.metrics as met
+
+    torch.neuron.synchronize()
+    old_enabled = met.get_concatenation_metrics()["enabled"]
+    met.set_concatenation_metrics_enabled(True)
+    try:
+        yield
+    finally:
+        torch.neuron.synchronize()
+        met.set_concatenation_metrics_enabled(old_enabled)
+
+
+@pytest.fixture
+def concat_metrics():
+    """Start each test with empty metrics and retain its results for inspection."""
+    import torch_neuronx.metrics as met
+
+    with collect_concatenation_metrics():
+        met.clear_all()
+        torch_neuronx.clear_op_tracking()
+        yield
 
 
 @contextmanager
@@ -29,15 +66,10 @@ def track_neuron_ops():
             output = model(input)
             assert_op_runs_on_neuron("aten::linear")
     """
-    # Clear any existing tracking state
-    torch_neuronx.clear_op_tracking()
-
-    try:
+    track_concat = os.environ.get("TORCH_NEURONX_ENABLE_CONCATENATION") == "1"
+    with collect_concatenation_metrics() if track_concat else nullcontext():
+        torch_neuronx.clear_op_tracking()
         yield
-    finally:
-        # Op tracking persists after context exits
-        # Users can call assert_op_runs_on_neuron or get_executed_op_list
-        pass
 
 
 def force_cold_hlo_cache(monkeypatch):
@@ -47,13 +79,15 @@ def force_cold_hlo_cache(monkeypatch):
     keeps that key off disk. Keep the hash a constant: a fresh value per call also misses the
     in-memory NEFF entry and forces a redundant model load. The C++ dispatch cache is not
     reachable from Python, so a caller needing two cold captures in one process has to vary
-    the op signature.
+    the op signature. A dispatch record from an earlier process also skips the capture, so
+    turn the records off.
     """
     from torch_neuronx.python_ops.compilation import hlo_cache
     from torch_neuronx.python_ops.torch_mlir import kernel
 
     monkeypatch.setattr(kernel, "global_version_hash", lambda: "cold-hlo-cache")
     monkeypatch.setattr(hlo_cache, "_enabled", False)
+    monkeypatch.setenv("TORCH_NEURONX_HLO_CACHE", "off")
 
 
 def check_op_runs_on_neuron(op_name: str) -> tuple[bool, list, list]:
@@ -319,11 +353,6 @@ def _requires_stream_config(test_func, host_cc_enabled):
                 "The NRT stream environment does not match this decorator. "
                 "Check the pytest setup hook."
             )
-        if host_cc_enabled and os.environ.get("NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE") != "true":
-            raise RuntimeError(
-                "The HostCC test environment does not enable DMA transpose. "
-                "Check the pytest setup hook."
-            )
         return test_func(*args, **kwargs)
 
     wrapper._nrt_stream_config_seeded = False
@@ -334,7 +363,7 @@ def requires_nrt_streams(test_func):
     """Enable distinct streams and keep HostCC off.
 
     Use this for a test that only needs a stream separate from the default
-    stream. HostCC costs kernel performance, so do not enable it here.
+    stream.
 
     Apply this decorator directly to a collected test. Mark the test with
     needs_process_isolation. The C++ stream configuration keeps both flags for
@@ -347,8 +376,7 @@ def requires_nrt_streams_with_host_cc(test_func):
     """Enable distinct streams and HostCC.
 
     Use this only for a test that asserts HostCC behavior, such as which copy
-    path runs on a non-default stream. HostCC also enables the DMA transpose
-    setting that the hang guard needs.
+    path runs on a non-default stream.
 
     Apply this decorator directly to a collected test. Mark the test with
     needs_process_isolation. See "Trap 2" in docs/AI-testing.md.

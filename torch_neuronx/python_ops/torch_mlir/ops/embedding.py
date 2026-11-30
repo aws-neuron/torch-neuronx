@@ -91,3 +91,166 @@ def torch_one_hot(x, num_classes=-1):
         num_classes = int(torch.max(x)) + 1
 
     return torch_one_hot_fn, (x, num_classes), {}
+
+
+def _validate_embedding_bag(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+    out0=None,
+    out1=None,
+    out2=None,
+    out3=None,
+):
+    """Match aten's shape and bounds checks on the raw inputs."""
+    if weight.dim() != 2:
+        raise RuntimeError(
+            f"weight has to be a 2D Tensor, but got Tensor of dimension {weight.dim()}"
+        )
+    if indices.dim() != 1:
+        raise RuntimeError(
+            f"input has to be a 1D or 2D Tensor, but got Tensor of dimension {indices.dim()}"
+        )
+    if offsets.dim() != 1:
+        raise RuntimeError(
+            f"offsets has to be a 1D Tensor, but got Tensor of dimension {offsets.dim()}"
+        )
+    if indices.numel() > 0:
+        num_embeddings = weight.shape[0]
+        idx_min = int(indices.min())
+        idx_max = int(indices.max())
+        if idx_min < 0 or idx_max >= num_embeddings:
+            raise RuntimeError(
+                f"Expected idx >= 0 && idx < num_embeddings ({num_embeddings}), "
+                f"but got idx range [{idx_min}, {idx_max}]"
+            )
+
+
+@register_aten(
+    ["aten::_embedding_bag", "aten::_embedding_bag.out"],
+    output_params=("out0", "out1", "out2", "out3"),
+    static_argnums=(3, 4, 5, 7, 8),
+    validate_static_inputs=_validate_embedding_bag,
+)
+def torch__embedding_bag(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+    out0=None,
+    out1=None,
+    out2=None,
+    out3=None,
+):
+    return torch.ops.aten._embedding_bag.default(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
+    )
+
+
+@register_aten(
+    ["aten::_embedding_bag_forward_only", "aten::_embedding_bag_forward_only.out"],
+    output_params=("out0", "out1", "out2", "out3"),
+    static_argnums=(3, 4, 5, 7, 8),
+    validate_static_inputs=_validate_embedding_bag,
+)
+def torch__embedding_bag_forward_only(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+    out0=None,
+    out1=None,
+    out2=None,
+    out3=None,
+):
+    return torch.ops.aten._embedding_bag_forward_only.default(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
+    )
+
+
+@register_aten(
+    ["aten::_embedding_bag_backward"],
+    static_argnums=(6, 7, 8, 9, 11),
+)
+def torch__embedding_bag_backward(
+    grad,
+    indices,
+    offsets,
+    offset2bag,
+    bag_size,
+    maximum_indices,
+    num_weights,
+    scale_grad_by_freq,
+    mode,
+    sparse,
+    per_sample_weights=None,
+    padding_idx=-1,
+):
+    return torch.ops.aten._embedding_bag_backward.default(
+        grad,
+        indices,
+        offsets,
+        offset2bag,
+        bag_size,
+        maximum_indices,
+        num_weights,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        padding_idx,
+    )
+
+
+@register_aten(
+    [
+        "aten::_embedding_bag_per_sample_weights_backward",
+        "aten::_embedding_bag_per_sample_weights_backward.out",
+    ],
+    static_argnums=(5, 6),
+)
+def torch__embedding_bag_per_sample_weights_backward(
+    grad,
+    weight,
+    indices,
+    offsets,
+    offset2bag,
+    mode,
+    padding_idx=-1,
+    out=None,
+):
+    return torch.ops.aten._embedding_bag_per_sample_weights_backward.default(
+        grad, weight, indices, offsets, offset2bag, mode, padding_idx
+    )

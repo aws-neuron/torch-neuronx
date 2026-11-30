@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -19,6 +21,116 @@
 
 namespace torch_neuronx {
 namespace dispatch {
+
+/// Ops that may get a dynamic NKI kernel while TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST is on.
+/// dynamic_kernels/registry.py reads this list through _C._dynamic_nki_allow_list().
+inline constexpr std::string_view kDynNkiAllowList[] = {"_fused_adamw_",
+                                                        "scatter_add",
+                                                        "scatter_add_",
+                                                        "_index_put_impl_",
+                                                        "index_add",
+                                                        "index_add_",
+                                                        "index_select_backward",
+                                                        "index",
+                                                        "gather",
+                                                        "mul_row_split",
+                                                        "add_row_split",
+                                                        "sub_row_split",
+                                                        "sum_row_split",
+                                                        "add_inplace_row_split",
+                                                        "index_select_cliff",
+                                                        "clamp_lane",
+                                                        "lt_lane",
+                                                        "gt_lane",
+                                                        "le_lane",
+                                                        "ge_lane"};
+
+/// Ops whose dynamic kernel serves only some shapes: the row split on the bandwidth cliff
+/// (dispatch_entry._ROW_SPLIT_OPS) and the stride-2 lane kernel (strided_lane.LANE_OPS).
+inline constexpr std::string_view kDynNkiRowSplitOps[] = {"mul", "add", "sub", "sum", "add_"};
+inline constexpr std::string_view kDynNkiLaneOps[] = {"clamp", "lt", "gt", "le", "ge"};
+
+/// Shape thresholds of the row split and lane adapters. row_split.py and strided_lane.py read
+/// them through _C._dynamic_nki_shape_gates(). Tests lower them through
+/// _C._set_dynamic_nki_shape_gate().
+struct DynNkiShapeGates {
+  int64_t pow2_split_min = int64_t{1} << 27;
+  int64_t cliff_min_bytes = int64_t{1} << 29;
+  int64_t cliff_align_bytes = int64_t{1} << 28;
+  int64_t lane_min_numel = 128 * 128;
+  int64_t lane_clamp_min_numel = int64_t{1} << 24;
+  int64_t lane_max_numel = ((int64_t{1} << 31) - 1) / 2;
+};
+inline DynNkiShapeGates g_dyn_nki_shape_gates;
+
+/// Set by registry.unrestricted_dynamic_kernels(): every op may get a dynamic kernel.
+inline thread_local bool g_dyn_nki_unrestricted = false;
+
+/// "aten::mul.Tensor" -> "mul".
+inline std::string_view DynNkiBaseName(std::string_view name) {
+  if (name.rfind("aten::", 0) == 0) {
+    name.remove_prefix(6);
+  }
+  return name.substr(0, name.find('.'));
+}
+
+template <size_t N>
+inline bool DynNkiListHas(const std::string_view (&list)[N], std::string_view name) {
+  return std::find(std::begin(list), std::end(list), name) != std::end(list);
+}
+
+/// row_split.is_cliff without the device check.
+inline bool DynNkiIsCliff(const c10::IValue& v) {
+  if (!v.isTensor()) {
+    return false;
+  }
+  const at::Tensor& t = v.toTensor();
+  if (!t.defined() || t.dim() < 2) {
+    return false;
+  }
+  const auto st = t.scalar_type();
+  if (st != c10::ScalarType::Float && st != c10::ScalarType::BFloat16 &&
+      st != c10::ScalarType::Half) {
+    return false;
+  }
+  if (!t.is_contiguous()) {
+    return false;
+  }
+  const auto& g = g_dyn_nki_shape_gates;
+  const int64_t n = t.numel();
+  if (n >= g.pow2_split_min && (n & (n - 1)) == 0) {
+    return true;
+  }
+  const int64_t nbytes = n * static_cast<int64_t>(t.element_size());
+  return nbytes >= g.cliff_min_bytes && nbytes % g.cliff_align_bytes == 0;
+}
+
+/// The size and last-dim stride checks of strided_lane.lane_view.
+inline bool DynNkiIsLaneView(const c10::IValue& v, bool clamp) {
+  if (!v.isTensor()) {
+    return false;
+  }
+  const at::Tensor& t = v.toTensor();
+  if (!t.defined() || t.dim() < 1 || t.stride(-1) != 2) {
+    return false;
+  }
+  const auto& g = g_dyn_nki_shape_gates;
+  const int64_t n = t.numel();
+  return n >= (clamp ? g.lane_clamp_min_numel : g.lane_min_numel) && n <= g.lane_max_numel;
+}
+
+/// False when the shape-gated adapters of `base_name` decline these args for sure.
+/// dispatch_entry.py still makes the final decision.
+inline bool DynNkiShapeGateMayHandle(std::string_view base_name,
+                                     const std::vector<c10::IValue>& args) {
+  if (DynNkiListHas(kDynNkiRowSplitOps, base_name)) {
+    return (!args.empty() && DynNkiIsCliff(args[0])) || (args.size() > 1 && DynNkiIsCliff(args[1]));
+  }
+  if (DynNkiListHas(kDynNkiLaneOps, base_name)) {
+    return !args.empty() && DynNkiIsLaneView(args[0], base_name == "clamp");
+  }
+  return false;
+}
 
 /// Int64 execution mode — controls how int64 tensors are handled during dispatch.
 ///
@@ -75,6 +187,15 @@ inline void SetInt64ModeForTesting(Int64Mode mode) { detail::Int64ModeStorage() 
 
 /// Test-only: re-parse TORCH_NEURONX_INT64_MODE into the mode storage.
 inline void ResetInt64ModeFromEnv() { detail::Int64ModeStorage() = detail::ParseInt64ModeEnv(); }
+
+/// True unless TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS is "0". Read once.
+inline bool IsDynamicNkiEnabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS");
+    return env == nullptr || std::string(env) != "0";
+  }();
+  return enabled;
+}
 
 /// True when int64 flows to the compiler as S64 (native or native_strict).
 /// This is the gate the dispatch policy keys off.
@@ -182,6 +303,22 @@ bool HasComplexNonOutputInput(const std::vector<c10::IValue>& args,
                               const c10::FunctionSchema& schema);
 
 /**
+ * Return the device of a tensor argument that ATen's same-device check rejects
+ * for an op on `device`: a tensor with at least one dimension on another device.
+ * A 0-dim CPU tensor is a scalar operand and is allowed. Written arguments
+ * (out=, in-place self) and Tensor[] arguments are not checked here.
+ */
+std::optional<c10::Device> FindInputOnOtherDevice(const std::vector<c10::IValue>& args,
+                                                  const c10::FunctionSchema& schema,
+                                                  c10::Device device);
+
+/** True when any schema argument is written (out=, in-place self). */
+bool HasWrittenArgument(const c10::FunctionSchema& schema);
+
+/** True when any schema argument is a Tensor[] or Tensor?[] list. */
+bool HasTensorListArgument(const c10::FunctionSchema& schema);
+
+/**
  * Raise the standard "CPU fallback disabled for complex input" error.
  * Used at all dispatch sites that detect complex input with
  * TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1.
@@ -210,6 +347,11 @@ bool ShouldUseComplexDecomposition(const std::string& lookup_name, bool has_lowe
  * via CPU bounce in DispatchCopy/DispatchToCopy and downcast in DowncastArgs.
  */
 bool IsSupportedDtype(c10::ScalarType dt);
+
+/// int8, uint8 or int16: the narrow ints the dispatcher widens to int32.
+inline bool IsNarrowInt(c10::ScalarType dt) {
+  return dt == c10::ScalarType::Char || dt == c10::ScalarType::Byte || dt == c10::ScalarType::Short;
+}
 
 /**
  * Downcast int64→int32 and float64→float32 tensors in-place.
@@ -333,6 +475,19 @@ bool RawNrtCopyOverlaps(const at::Tensor& src, const at::Tensor& dst);
  * is a property of the list's storage geometry rather than of any one operator.
  */
 at::Tensor CoalesceAdjacentViews(const c10::List<at::Tensor>& tensors);
+
+/**
+ * Merge the outer dims of a rank >= 3 float32, bfloat16, float16 or int32 view whose rows are
+ * unit-stride and 65 to 128 bytes long. Drop the size-1 dims and keep the row dim. Merge two
+ * adjacent dims when the outer stride equals the inner stride times the inner size. The
+ * merged view then addresses the same elements in the same order.
+ *
+ * Returns true and fills `sizes` and `strides` when the merged rank is lower than
+ * `t.dim()`. neuronx-cc lowers a strided copy at rank >= 3 with rows in that range to a
+ * much slower kernel than the same copy at the merged rank.
+ */
+bool CoalesceSmallRowView(const at::Tensor& t, std::vector<int64_t>& sizes,
+                          std::vector<int64_t>& strides);
 
 /**
  * Reduction op configuration for empty tensor handling.
@@ -491,6 +646,14 @@ torch::jit::Stack RunMetaDispatch(const c10::OperatorHandle& op,
  * so the compiler or Python validation catches errors.
  */
 bool IsIndexOp(const std::string& op_name);
+
+/**
+ * Check if an op receives an empty tensor as a "reconstruct me" sentinel
+ * (e.g., ``_embedding_bag_backward``'s ``offset2bag`` from aten's forward
+ * fast path). The empty-input short-circuit must not fire for these; the op's
+ * decomposition rebuilds the sentinel from other args.
+ */
+bool IsEmptySentinelOp(const std::string& op_name);
 
 /**
  * Output specification inferred from Meta dispatch.

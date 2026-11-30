@@ -176,6 +176,21 @@ def run_with_special_values_test(rank, world_size, kwargs):
     assert torch.isnan(outputs[1][0, 0])
 
 
+def run_zero_dim_coalesced_test(rank, world_size, kwargs):
+    """Test coalesced all_gather_into_tensor with a 0-d input."""
+    input0 = torch.tensor(float(rank + 1)).to("neuron")
+    input1 = (torch.ones(2, 3) * rank).to("neuron")
+    output0 = torch.zeros(world_size).to("neuron")
+    output1 = torch.zeros(2 * world_size, 3).to("neuron")
+
+    with dist._coalescing_manager():
+        dist.all_gather_into_tensor(output0, input0)
+        dist.all_gather_into_tensor(output1, input1)
+
+    assert torch.equal(output0.cpu(), torch.arange(1, world_size + 1, dtype=torch.float32))
+    assert torch.equal(output1.cpu(), torch.cat([torch.ones(2, 3) * i for i in range(world_size)]))
+
+
 def run_single_tensor_test(rank, world_size, kwargs):
     """Test functional API with single tensor."""
     input_tensor = torch.ones(3, 4) * (rank + 1)
@@ -193,6 +208,18 @@ def run_single_tensor_test(rank, world_size, kwargs):
     # Verify result
     expected = torch.cat([torch.ones(3, 4) * (i + 1) for i in range(world_size)], dim=0)
     assert torch.allclose(output.cpu(), expected)
+
+
+def run_single_tensor_zero_dim_test(rank, world_size, kwargs):
+    """Test functional API with a single 0-d tensor."""
+    input_tensor = torch.tensor(float(rank + 1)).to("neuron")
+
+    output = _c10d_functional.all_gather_into_tensor(
+        input_tensor, world_size, dist.group.WORLD.group_name
+    )
+    _c10d_functional.wait_tensor(output)
+
+    assert torch.equal(output.cpu(), torch.arange(1, world_size + 1, dtype=torch.float32))
 
 
 def run_group_coalesced_test(rank, world_size, kwargs):
@@ -375,9 +402,17 @@ class TestAllGatherIntoTensorCoalesced(BaseCollectiveOpTest):
         """Test coalesced all-gather with inf and nan values."""
         self.distributed_tester.run_test(run_with_special_values_test)
 
+    def test_zero_dim_coalesced(self):
+        """Test coalesced all_gather_into_tensor with a 0-d input."""
+        self.distributed_tester.run_test(run_zero_dim_coalesced_test)
+
     def test_single_tensor(self):
         """Test single tensor functional API."""
         self.distributed_tester.run_test(run_single_tensor_test)
+
+    def test_single_tensor_zero_dim(self):
+        """Test single tensor functional API with a 0-d input."""
+        self.distributed_tester.run_test(run_single_tensor_zero_dim_test)
 
     def test_group_coalesced(self):
         """Test coalesced all-gather with specific process groups."""
