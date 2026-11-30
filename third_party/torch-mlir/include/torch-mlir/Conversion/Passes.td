@@ -58,11 +58,13 @@ def ConvertTorchToStablehloCustomLowering : Pass<"convert-torch-to-neuron-custom
  }
 
 def StablehloCustomLegalization : Pass<"stablehlo-custom-legalization", "func::FuncOp"> {
-   let summary = "Custom legalization for StableHLO scatter ops with integer types";
+   let summary = "Custom legalization for bool StableHLO scatter ops and bool arguments";
    let description = [{
-     This pass legalizes StableHLO scatter operations that use integer types by
-     upcasting them to F32, performing the operation, and then converting back.
-     This is extracted from the legalizeScatterTypes function to be a standalone pass.
+     This pass upcasts a bool StableHLO scatter to F32, does the scatter, and
+     converts the result back. neuronx-cc cannot compile a bool scatter that
+     combines values. Other integer scatters keep their type, because the F32
+     round trip changes int32 and int64 values above 2^24. The pass also
+     normalizes each bool function argument.
    }];
    let constructor = "mlir::torch::createStablehloCustomLegalizationPass()";
    let dependentDialects = ["::mlir::stablehlo::StablehloDialect"];

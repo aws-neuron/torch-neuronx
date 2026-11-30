@@ -27,6 +27,7 @@ import torch
 import torch_neuronx
 import torch_neuronx.metrics as met
 from tests.utils.neuron_test_utils import (
+    concat_metrics,
     track_neuron_ops,
 )
 
@@ -41,12 +42,7 @@ skip_if_not_enabled = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def setup_metrics():
-    met.set_enabled(True)
-    met.clear_all()
-    torch_neuronx.clear_op_tracking()
-    yield
+pytestmark = pytest.mark.usefixtures("concat_metrics")
 
 
 def print_concat_summary(test_name: str):

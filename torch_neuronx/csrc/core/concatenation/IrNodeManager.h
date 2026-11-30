@@ -108,6 +108,9 @@ struct IrConcatResult {
  * @see IrNodeManager for public API to access cached resources
  */
 struct IrResource {
+  // Cache-local token avoids a second name lookup. The tracker owns the bounded records.
+  uint64_t metrics_definition_id = 0;
+
   /// Shared MLIR module containing concatenated operations
   std::shared_ptr<mlir::OwningOpRef<mlir::ModuleOp>> module;
 
@@ -225,6 +228,8 @@ struct IrResource {
 class IrNodeManager {
  public:
   IrNodeManager();
+  void RecordGroupDefinition(const IrNode& node,
+                             const std::vector<at::neuron::OperationContext*>& operations);
 
   IrNodeManager(const IrNodeManager&) = delete;
 
@@ -402,6 +407,8 @@ class IrNodeManager {
    */
   IrConcatResult ConcatAll(const std::list<IrNode*>& input_ir_list);
 
+  void ClearCache() { ir_resource_cache_.clear(); }
+  size_t GetCacheSize() const { return ir_resource_cache_.size(); }
   /**
    * @brief State container for incremental concatenation in ConcatAll
    *

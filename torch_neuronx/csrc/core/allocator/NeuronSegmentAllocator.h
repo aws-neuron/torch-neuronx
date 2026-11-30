@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -184,6 +185,12 @@ class NeuronSegmentPool {
   /// Release all cached memory back to NRT.
   void EmptyCache();
 
+  /// Return true if Allocate(size) must get a new segment, and NRT already
+  /// failed for a segment of the same size or smaller. NRT free memory can only
+  /// increase when a segment is released, so the NRT call will fail again.
+  /// The result is a hint. Memory that is freed outside the pool can make it wrong.
+  bool PredictNrtFailure(size_t size) const;
+
   /// Return the total number of free (cached) blocks across both pools.
   size_t GetFreeBlockCount() const;
 
@@ -221,6 +228,9 @@ class NeuronSegmentPool {
 
   /// Find the best-fit free block in the matching pool.
   Block* FindFreeBlock(size_t size);
+
+  /// Return the block that FindFreeBlock(size) would take. Does not change the pool.
+  Block* PeekFreeBlock(size_t size) const;
 
   /// Allocate a new segment (super tensor) from NRT.
   /// @param size Minimum usable size needed.
@@ -268,6 +278,11 @@ class NeuronSegmentPool {
 
   // Lookup: data_ptr -> Block* for O(1) Free()
   std::unordered_map<void*, Block*> ptr_to_block_;
+
+  // Smallest segment size that NRT failed to allocate since the last segment
+  // release. 0 if there is no such failure. Write it only with mutex_ held.
+  // PredictNrtFailure reads it without the lock first, to skip the lock when it is 0.
+  std::atomic<size_t> nrt_fail_segment_size_{0};
 
   mutable std::mutex mutex_;
 };

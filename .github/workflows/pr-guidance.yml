@@ -1,0 +1,65 @@
+name: PR guidance
+
+# Post one comment on a fork pull request when it is ready for review. The
+# comment tells the author that CI waits for a maintainer, and what to put in
+# the pull request.
+#
+# WARNING: this file works only while its branch is the default branch. See
+# pr-gate.yml.
+#
+# WARNING: this workflow must never check out or run pull request code.
+# pull_request_target gives the job a write-scoped token while the pull request
+# is untrusted. The body is two API calls.
+on:
+  pull_request_target:
+    types: [opened, ready_for_review]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  comment:
+    name: Post the guidance comment
+    # A branch in this repository has a maintainer as author. A draft gets the
+    # comment when it becomes ready for review.
+    if: >-
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.type != 'Bot'
+    runs-on: [self-hosted, linux, "neuron.image:neuron-gate-tools", "neuron.run-${{ github.run_id }}-guidance"]
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const marker = '<!-- pr-guidance -->';
+
+            // A pull request can go back to draft and become ready again.
+            // Post the comment one time only.
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: pr.number, per_page: 100,
+            });
+            if (comments.some((comment) => comment.body?.includes(marker))) {
+              core.info(`PR #${pr.number} already has the guidance comment.`);
+              return;
+            }
+
+            const contributing = 'https://github.com/aws-neuron/torch-neuronx/blob/main/CONTRIBUTING.md';
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: pr.number,
+              body: [
+                marker,
+                `Thanks for contributing to torch-neuronx, @${pr.user.login}.`,
+                '',
+                'A maintainer must review a fork pull request before CI can start. ' +
+                  'No action is required while the check waits.',
+                '',
+                `Please follow [CONTRIBUTING.md](${contributing}). ` +
+                  'Include the exact test commands and results. ' +
+                  'State clearly if you did not have Neuron hardware.',
+              ].join('\n'),
+            });

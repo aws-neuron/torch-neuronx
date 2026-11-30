@@ -5,6 +5,9 @@
 #include <c10/util/Optional.h>
 #include <torch/library.h>
 
+#include <algorithm>
+#include <vector>
+
 #include "torch_neuronx/csrc/aten/NeuronNativeFunctions.h"
 #include "torch_neuronx/csrc/utils/SymIntUtils.h"
 
@@ -95,11 +98,55 @@ at::Tensor _reshape_alias_neuron(const at::Tensor& self, at::IntArrayRef sizes,
   return view_neuron(self, sizes);
 }
 
+// Stable counting sort for a 1-D integer tensor with a small value range, else undefined.
+at::Tensor small_range_argsort_cpu(const at::Tensor& x, int64_t dim, bool descending) {
+  const auto st = x.scalar_type();
+  // Outside these bounds the parallel CPU sort is faster.
+  constexpr int64_t kMaxNumel = int64_t{1} << 17;
+  if (x.dim() != 1 || (dim != 0 && dim != -1) || x.numel() < 1024 || x.numel() > kMaxNumel ||
+      !(st == at::kByte || st == at::kChar || st == at::kShort || st == at::kInt ||
+        st == at::kLong)) {
+    return {};
+  }
+  const auto v = x.to(at::kLong).contiguous();
+  const int64_t n = v.numel();
+  const int64_t* p = v.const_data_ptr<int64_t>();
+  const uint64_t max_range = std::min<uint64_t>(n, uint64_t{1} << 16);
+  int64_t lo = p[0], hi = p[0];
+  for (int64_t i = 1; i < n; ++i) {
+    lo = std::min(lo, p[i]);
+    hi = std::max(hi, p[i]);
+    if (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) >= max_range) {
+      return {};
+    }
+  }
+  const uint64_t range = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  std::vector<int64_t> pos(range + 1, 0);
+  for (int64_t i = 0; i < n; ++i) {
+    ++pos[descending ? hi - p[i] : p[i] - lo];
+  }
+  int64_t acc = 0;
+  for (auto& c : pos) {
+    const int64_t k = c;
+    c = acc;
+    acc += k;
+  }
+  auto out = at::empty({n}, v.options());
+  int64_t* o = out.mutable_data_ptr<int64_t>();
+  for (int64_t i = 0; i < n; ++i) {
+    o[pos[descending ? hi - p[i] : p[i] - lo]++] = i;
+  }
+  return out;
+}
+
 // argsort.stable to workaround limitation on writing to non-contiguous destination on device
 at::Tensor argsort_stable_neuron(const at::Tensor& self, bool stable, int64_t dim,
                                  bool descending) {
   auto self_cpu = self.to(at::kCPU);
-  auto result_cpu = self_cpu.argsort(stable, dim, descending);
+  auto result_cpu = small_range_argsort_cpu(self_cpu, dim, descending);
+  if (!result_cpu.defined()) {
+    result_cpu = self_cpu.argsort(stable, dim, descending);
+  }
   return result_cpu.to(self.device());
 }
 

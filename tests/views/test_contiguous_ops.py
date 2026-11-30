@@ -7,7 +7,7 @@ import torch
 
 import torch_neuronx
 import torch_neuronx._C as _C
-from tests.utils.neuron_test_utils import track_neuron_ops
+from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
 
 from .view_test_utils import (
     assert_storage_shared,
@@ -492,6 +492,119 @@ class TestStridedCopyStrideS:
         """Strides, lane offsets, and both tiling paths (tail: 8, main: 256)."""
         self._check_scatter(torch.float32, stride, rows, lane)
         self._check_gather(torch.float32, stride, rows, lane)
+
+
+class TestNarrowIntStridedCopyDispatch:
+    _DTYPES: typing.ClassVar = [torch.int8, torch.uint8, torch.int16]
+    _HOST_COPIES: typing.ClassVar = {"neuron::copy::neuron_to_cpu", "neuron::copy::cpu_to_neuron"}
+
+    _values = staticmethod(TestStridedCopyStrideS._values)
+
+    def _assert_on_device(self, op_name):
+        executed = set(torch_neuronx.get_executed_ops())
+        assert not executed & self._HOST_COPIES, f"{op_name} took a host round-trip: {executed}"
+        assert_op_runs_on_neuron(op_name)
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    @pytest.mark.parametrize("n", [8, 65536])
+    def test_interleave_slice_assign(self, dtype, n):
+        a = self._values(n, dtype)
+        b = self._values(n, dtype).flip(0)
+        a_n, b_n = a.to("neuron"), b.to("neuron")
+        out = torch.empty(2 * n, dtype=dtype, device="neuron")
+
+        with track_neuron_ops():
+            out[0::2] = a_n
+            out[1::2] = b_n
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::copy_")
+
+        expected = torch.stack([a, b], dim=-1).flatten()
+        assert torch.equal(out.cpu(), expected)
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    def test_scatter_2d_lane_keeps_other_lanes(self, dtype):
+        base_cpu = self._values(64 * 3 * 40, dtype).reshape(64, 3 * 40)
+        src_cpu = self._values(64 * 40, dtype).reshape(64, 40).flip(1)
+        base = base_cpu.to("neuron")
+        src = src_cpu.to("neuron")
+
+        with track_neuron_ops():
+            base[:, 1::3].copy_(src)
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::copy_")
+
+        base_cpu[:, 1::3] = src_cpu
+        assert torch.equal(base.cpu(), base_cpu)
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    @pytest.mark.parametrize("lane", [0, 1])
+    def test_deinterleave_contiguous(self, dtype, lane):
+        x_cpu = self._values(2 * 1000, dtype)
+        x = x_cpu.to("neuron")
+
+        with track_neuron_ops():
+            y = x[lane::2].contiguous()
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::contiguous")
+
+        assert y.is_contiguous()
+        assert torch.equal(y.cpu(), x_cpu[lane::2])
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    def test_deinterleave_copy_into_contiguous(self, dtype):
+        x_cpu = self._values(3 * 500, dtype)
+        x = x_cpu.to("neuron")
+        dst = torch.empty(500, dtype=dtype, device="neuron")
+
+        with track_neuron_ops():
+            dst.copy_(x[2::3])
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::copy_")
+
+        assert torch.equal(dst.cpu(), x_cpu[2::3])
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    def test_contiguous_copy(self, dtype):
+        x_cpu = self._values(64 * 128, dtype).reshape(64, 128)
+        x = x_cpu.to("neuron")
+        dst = torch.empty_like(x)
+
+        with track_neuron_ops():
+            dst.copy_(x)
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::copy_")
+
+        assert torch.equal(dst.cpu(), x_cpu)
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    def test_offset_contiguous_copy(self, dtype):
+        x_cpu = self._values(512, dtype)
+        dst_cpu = torch.zeros(512, dtype=dtype)
+        x, dst = x_cpu.to("neuron"), dst_cpu.to("neuron")
+
+        with track_neuron_ops():
+            dst[100:300].copy_(x[7:207])
+            torch.neuron.synchronize()
+            self._assert_on_device("aten::copy_")
+
+        dst_cpu[100:300].copy_(x_cpu[7:207])
+        assert torch.equal(dst.cpu(), dst_cpu)
+
+    def test_strided_both_sides_matches_cpu(self):
+        a_cpu = torch.zeros(64, dtype=torch.int8)
+        b_cpu = self._values(96, torch.int8)
+        a, b = a_cpu.to("neuron"), b_cpu.to("neuron")
+        a[::2].copy_(b[::3])
+        a_cpu[::2].copy_(b_cpu[::3])
+        assert torch.equal(a.cpu(), a_cpu)
+
+    def test_same_storage_scatter_matches_cpu(self):
+        x_cpu = self._values(24, torch.int8)
+        x = x_cpu.to("neuron")
+        x[:16:2].copy_(x[16:])
+        x_cpu[:16:2].copy_(x_cpu[16:])
+        assert torch.equal(x.cpu(), x_cpu)
 
 
 class TestStridedCopySpanDecomposition:

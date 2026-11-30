@@ -9,6 +9,8 @@
 
 #include "torch_neuronx/csrc/core/cache/CacheUtils.h"
 #include "torch_neuronx/csrc/core/compilation/CompilerDebugUtils.h"
+#include "torch_neuronx/csrc/core/compilation/service/NccWorker.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
 #include "torch_neuronx/csrc/core/utils/ProcessExecutor.h"
 #include "torch_neuronx/csrc/core/utils/TempDirectory.h"
@@ -20,10 +22,8 @@ CompilationConfig CompilationConfig::FromEnvironment() {
   config.framework = "XLA";
   config.platform_target = utils::GetPlatformTarget();
   config.logical_neuron_cores = utils::GetLogicalNeuronCores();
-  const char* opt_env = std::getenv("NEURON_COMPILER_OPT_LEVEL");
-  config.optimization_level = opt_env ? opt_env : "-O1";
-  const char* flags_env = std::getenv("NEURON_CC_FLAGS");
-  if (flags_env) config.additional_args = flags_env;
+  config.optimization_level = utils::GetEnv("NEURON_COMPILER_OPT_LEVEL").value_or("-O1");
+  config.additional_args = utils::GetEnv("NEURON_CC_FLAGS").value_or("");
   return config;
 }
 
@@ -132,8 +132,10 @@ CompileResult CompileHloToNeffImpl(const std::vector<uint8_t>& hlo_bytes,
     }
   }
 
-  ProcessExecutor::Execute(compiler_args, std::string(kNeuronxCCExecutable) + " compilation",
-                           workdir_str);
+  const std::string context = std::string(kNeuronxCCExecutable) + " compilation";
+  if (!config.ncc_worker || !config.ncc_worker->TryExecute(compiler_args, context, workdir_str)) {
+    ProcessExecutor::Execute(compiler_args, context, workdir_str);
+  }
 
   CompileResult result;
   result.neff_bytes = temp_compilation_dir.ReadFile(kNeffFilename);

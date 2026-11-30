@@ -131,6 +131,52 @@ class TestNkiEagerDispatch:
         )
         assert isinstance(results, list | tuple | torch.Tensor)
 
+    def test_parameter_arg_uses_eager_bypass(self, device):
+        """nn.Parameter args take the eager bypass and keep unwritten entries of a mutated input."""
+        from unittest.mock import patch
+
+        import torch_neuronx._C as _C
+
+        @nki.jit
+        def write_left_half(w, out):
+            sw = nl.ndarray(w.shape, dtype=w.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=sw, src=w)
+            nisa.dma_copy(dst=out[:, 0:64], src=sw[:, 0:64])
+            return out
+
+        w_cpu = torch.randn(128, 128)
+        out = torch.full((128, 128), -7.0, device=device)
+        with patch.object(_C, "_nki_dispatch_eager", wraps=_C._nki_dispatch_eager) as eager:
+            result = wrap_nki(write_left_half)(torch.nn.Parameter(w_cpu.to(device)), out)
+        assert eager.call_count == 1
+
+        expected = torch.full((128, 128), -7.0)
+        expected[:, :64] = w_cpu[:, :64]
+        assert torch.equal(result.cpu(), expected)
+        assert torch.equal(out.cpu(), expected)
+
+    @pytest.mark.parametrize("make_weight", [lambda t: t, torch.nn.Parameter])
+    def test_hop_path_honors_mutated_input(self, device, monkeypatch, make_weight):
+        """HOP path keeps unwritten entries of a mutated input and commits the kernel's writes."""
+        monkeypatch.setenv("TORCH_NEURONX_NKI_EAGER_DISPATCH", "0")
+
+        @nki.jit
+        def write_left_half(w, out):
+            sw = nl.ndarray(w.shape, dtype=w.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=sw, src=w)
+            nisa.dma_copy(dst=out[:, 0:64], src=sw[:, 0:64])
+            return out
+
+        w_cpu = torch.randn(128, 128)
+        out = torch.full((128, 128), -7.0, device=device)
+        result = wrap_nki(write_left_half)(make_weight(w_cpu.to(device)), out)
+
+        expected = torch.full((128, 128), -7.0)
+        expected[:, :64] = w_cpu[:, :64]
+        assert torch.equal(result.cpu(), expected)
+        assert torch.equal(out.cpu(), expected)
+        assert result.data_ptr() != out.data_ptr()
+
     def test_eager_bypass_not_used_for_compile(self, device):
         """torch.compile path still uses HOP dispatch, not eager bypass."""
         from torch_neuronx import nki_op

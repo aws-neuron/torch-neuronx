@@ -1,10 +1,10 @@
 """Dynamic-K mm adapter: grad_weight = mat1[M,K] @ mat2[K,N], contraction K dynamic.
 
 K (per-expert token count) is the dynamic dim; M, N are baked. bf16-only. The
-K-major kernel takes x_e=[K,M], dout=[K,N] and contracts the K partition dim via a
-dynamic-count loop, so one NEFF serves any 128-multiple K. mat1=[M,K] is passed as
-x_e=mat1ᵀ=[K,M]. compile_key=(M,N). Registered as "mm_k"; the dispatcher routes an
-aten::mm with a transposed mat1 (the grad_weight signature) here.
+K-major kernel takes x_e=[K,M], dout=[K,N] and contracts full K tiles followed by
+a runtime-count tail, so one NEFF serves every K. mat1=[M,K] is passed as
+x_e=mat1ᵀ=[K,M]. compile_key=(M,N). Registered as "mm_k"; the dispatcher routes
+an aten::mm with a transposed mat1 (the grad_weight signature) here.
 
 M and N do not need tile alignment. The kernel peels a short final tile. A decline is not
 free here. This op is the MoE backward dW, so a decline becomes a `prologue` recompile.
@@ -17,11 +17,12 @@ from ..adapter_utils import (
     _TILE_M,
     _ceil_to_tile,
     _compile_or_load_neff,
+    _num_rows_tensor,
     _pad_rows_to,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
 
-_K_COMPILE = 128  # one K-tile; runtime K supplied via num_k_tiles
+_K_COMPILE = 128  # one K-tile; runtime K supplied via num_rows
 
 
 def _can_handle_mm_k(mat1, mat2, out=None) -> bool:
@@ -35,7 +36,7 @@ def _can_handle_mm_k(mat1, mat2, out=None) -> bool:
         return False
     M, K = mat1.shape  # noqa: N806
     K2, N = mat2.shape  # noqa: N806
-    if K != K2 or K == 0:  # K (contraction) dynamic — any K > 0, prepare_io pads it
+    if K != K2 or K == 0:  # K (contraction) is dynamic
         return False
     if M == 0 or N == 0:
         return False
@@ -59,28 +60,31 @@ def _compile_mm_k(compile_key) -> tuple[bytes, str]:
     M, N = compile_key  # noqa: N806
     x_e = torch.empty(_K_COMPILE, M, dtype=torch.bfloat16, device="meta")
     dout = torch.empty(_K_COMPILE, N, dtype=torch.bfloat16, device="meta")
-    num_k_tiles = torch.tensor([[1]], dtype=torch.int32, device="meta")
+    num_rows = torch.tensor([[_K_COMPILE]], dtype=torch.int32, device="meta")
     out = torch.empty(M, N, dtype=torch.bfloat16, device="meta")
 
     kernel = TorchMlirKernel(torch_fn=dynamic_matmul_k_nki, op_name="dynamic_nki_matmul_k")
-    return _compile_or_load_neff(kernel, "dynamic_nki_matmul_k", (x_e, dout, num_k_tiles), out)
+    return _compile_or_load_neff(kernel, "dynamic_nki_matmul_k", (x_e, dout, num_rows), out)
 
 
 def _prepare_mm_k_io(mat1, mat2, dest=None) -> tuple[tuple, tuple, int]:
     """out[M,N] = mat1[M,K] @ mat2[K,N], contracting K (dynamic).
 
     Kernel is K-major: x_e=[K,M], dout=[K,N]. mat1=[M,K] -> x_e = mat1.T = [K,M];
-    mat2=[K,N] is already dout. K padded to K_ceil (128-multiple) with zero rows in
-    both operands -> 0 contribution to the contraction, so the output needs no slicing.
+    mat2=[K,N] is already dout. K is exact when at least 128 rows are present;
+    smaller contractions retain zero padding to the minimum compiled IO size.
     """
     M, K = mat1.shape  # noqa: N806
     N = mat2.shape[1]  # noqa: N806
     K_ceil = _ceil_to_tile(K)  # noqa: N806
     device = mat1.device
-    x_e = _pad_rows_to(mat1.t().contiguous(), K_ceil)  # [K_ceil, M]
-    dout = _pad_rows_to(mat2.contiguous(), K_ceil)  # [K_ceil, N]
-    num_k_tiles = torch.tensor([[K_ceil // _TILE_M]], dtype=torch.int32, device=device)
-    inputs = (x_e, dout, num_k_tiles)
+    exact_rows = K >= _TILE_M
+    x_e_unpadded = mat1.t().contiguous()
+    dout_unpadded = mat2.contiguous()
+    x_e = x_e_unpadded if exact_rows else _pad_rows_to(x_e_unpadded, K_ceil)
+    dout = dout_unpadded if exact_rows else _pad_rows_to(dout_unpadded, K_ceil)
+    num_rows = _num_rows_tensor(K if exact_rows else K_ceil, device)
+    inputs = (x_e, dout, num_rows)
     outputs = (torch.empty((M, N), dtype=mat1.dtype, device=device),)
     return inputs, outputs, K
 

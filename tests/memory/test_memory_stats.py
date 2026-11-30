@@ -47,6 +47,7 @@ class TestMemoryStats:
         assert "num_alloc_deferred" in stats
         assert "num_alloc_drain_retry_ok" in stats
         assert "num_alloc_drain_retry_fail" in stats
+        assert "num_alloc_deferred_predicted" in stats
         assert "num_scalar_cache_hits" in stats
         assert "num_scalar_cache_misses" in stats
         assert "scalar_cache_size" in stats
@@ -403,12 +404,13 @@ class TestMemoryStats:
         """One slot serves every width of 0; each dtype must still read 0."""
         torch_neuronx.empty_cache()
         size_before = torch_neuronx.memory_stats(0)["scalar_cache_size"]
-        x = torch.zeros(4, device="neuron")
+        x = torch.ones(4, device="neuron")
 
         # A CPU 0-dim arg is cached at its own element_size. Narrowest first: this
-        # order exposes a slot that holds only the low bytes.
+        # order exposes a slot that holds only the low bytes. Use mul: add also caches
+        # its runtime alpha.
         for dtype in (torch.bool, torch.int32, torch.float32, torch.int64):
-            out = x + torch.zeros((), dtype=dtype)
+            out = x * torch.zeros((), dtype=dtype)
             torch_neuronx.synchronize()
             assert torch.equal(out.cpu(), torch.zeros(4)), f"{dtype} read a non-zero cached scalar"
 
@@ -433,11 +435,12 @@ class TestMemoryStats:
         # RNG-free setup tensor: on-device random ops (randn/normal_) draw via
         # Box-Muller, whose structural constants occupy scalar-cache slots; use
         # torch.empty so this test isolates the x+v scalar accounting it asserts.
+        # Use mul: add also caches its runtime alpha.
         x = torch.empty(8, device="neuron")
 
         for v in (101, 103, 107):
-            _ = x + v
-            _ = x + v
+            _ = x * v
+            _ = x * v
         torch_neuronx.synchronize()
 
         stats = torch_neuronx.memory_stats(0)
@@ -751,6 +754,30 @@ class TestLazyAllocDeferRetry:
             f"{stats['num_alloc_drain_retry_fail']}, deferred="
             f"{stats['num_alloc_deferred']}"
         )
+
+    def test_repeated_defer_retry_cycles_keep_cache(self):
+        """Run the pressure cycles without empty_cache(). The cached big segment can stay
+        in the pool, so a cycle can defer more than once. Each deferral must recover
+        without a hard OOM, and each big tensor must hold the correct values."""
+        n_iters = 3
+        n_check = 1024
+
+        for i in range(n_iters):
+            stage_pending_kdeallocs()
+            big = torch.empty(floats_for_mib(big_mib()), device="neuron", dtype=torch.float32)
+            big.fill_(float(i + 1))
+            expected = torch.full((n_check,), float(i + 1))
+            assert torch.equal(big[:n_check].cpu(), expected), f"cycle {i}: wrong head values"
+            assert torch.equal(big[-n_check:].cpu(), expected), f"cycle {i}: wrong tail values"
+            del big
+
+        torch_neuronx.synchronize()
+        stats = torch_neuronx.memory_stats(device=0)
+
+        assert stats["num_ooms"] == 0, f"unexpected hard OOM: stats={stats}"
+        assert stats["num_alloc_deferred"] >= n_iters, f"pressure missed: stats={stats}"
+        resolved = stats["num_alloc_drain_retry_ok"] + stats["num_alloc_drain_retry_fail"]
+        assert resolved == stats["num_alloc_deferred"], f"unresolved defer: stats={stats}"
 
     def test_synchronize_returns_when_deferred_alloc_completes(self):
         """synchronize() must return once a Deferred kAlloc completes or escalates."""

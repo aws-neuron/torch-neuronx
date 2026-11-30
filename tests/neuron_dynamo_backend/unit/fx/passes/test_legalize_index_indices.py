@@ -9,7 +9,9 @@ indices to positive equivalents.
 import pytest
 import torch
 import torch.fx as fx
+from torch._subclasses.fake_tensor import FakeTensorMode
 
+from torch_neuronx.neuron_dynamo_backend.fx.passes import legalize_index_indices
 from torch_neuronx.neuron_dynamo_backend.fx.passes.legalize_index_indices import (
     LegalizeIndexIndices,
 )
@@ -627,3 +629,131 @@ class TestNormalizationCorrectness:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.fixture
+def created_fake_modes(monkeypatch):
+    """Record each FakeTensorMode that is created while the test runs."""
+    created = []
+    orig_init = FakeTensorMode.__init__
+
+    def counting_init(self, *args, **kwargs):
+        created.append(self)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeTensorMode, "__init__", counting_init)
+    return created
+
+
+def _inserted_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    index_ops = {torch.ops.aten.index.Tensor, torch.ops.aten.index_put.default}
+    return [n for n in gm.graph.nodes if n.op == "call_function" and n.target not in index_ops]
+
+
+def _layout(gm: fx.GraphModule) -> list[tuple]:
+    rows = []
+    for n in gm.graph.nodes:
+        val = n.meta.get("val")
+        meta = (
+            None if val is None else (tuple(val.shape), tuple(val.stride()), val.dtype, val.device)
+        )
+        rows.append((n.op, n.name, str(n.target), str(n.args), meta))
+    return rows
+
+
+class TestSharedFakeMode:
+    """The pass creates at most one FakeTensorMode for the nodes that it inserts.
+
+    Each new FakeTensorMode records the full Python stack. One mode per node is slow when the
+    pass runs inside a deep torch.compile stack.
+    """
+
+    @pytest.fixture
+    def pass_instance(self):
+        return LegalizeIndexIndices()
+
+    def test_inserted_nodes_share_one_fake_mode(self, pass_instance, created_fake_modes):
+        """All the normalization nodes get their metadata from one mode."""
+        gm = _build_index_put_graph(
+            input_shape=(5, 4, 3),
+            index_shapes=[(2,), (2,)],
+            values_shape=(2, 3),
+        )
+        created_fake_modes.clear()
+        pass_instance.call(gm)
+
+        inserted = _inserted_nodes(gm)
+        assert len(inserted) == 10
+        assert len(created_fake_modes) == 1
+        assert all(n.meta["val"].fake_mode is created_fake_modes[0] for n in inserted)
+
+    def test_no_index_ops_create_no_fake_mode(self, pass_instance, created_fake_modes):
+        """A graph without index ops creates no mode."""
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        _add_metadata_to_node(x, shape=(4,), dtype=torch.float32)
+        y = graph.call_function(torch.ops.aten.relu.default, args=(x,))
+        _add_metadata_to_node(y, shape=(4,), dtype=torch.float32)
+        graph.output(y)
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+        created_fake_modes.clear()
+
+        result = pass_instance.call(gm)
+
+        assert not result.modified
+        assert created_fake_modes == []
+
+    def test_empty_index_slice_uses_shared_mode(self, pass_instance, created_fake_modes):
+        """The empty tensor that replaces an empty-slice index gets the shared mode."""
+        gm = _build_index_graph(input_shape=(5, 4), index_shapes=[(0,)], output_shape=(0, 4))
+        created_fake_modes.clear()
+        pass_instance.call(gm)
+
+        empty = next(
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.empty.memory_format
+        )
+        assert len(created_fake_modes) == 1
+        assert empty.meta["val"].fake_mode is created_fake_modes[0]
+
+    def test_graph_matches_one_mode_per_node(self, pass_instance, monkeypatch):
+        """The output graph and metadata match the one-mode-per-node result exactly."""
+
+        def build():
+            graph = fx.Graph()
+            inp = graph.placeholder("input")
+            _add_metadata_to_node(inp, shape=(6, 5, 4), dtype=torch.float32)
+            i0 = graph.placeholder("i0")
+            _add_metadata_to_node(i0, shape=(3,), dtype=torch.int64)
+            i1 = graph.placeholder("i1")
+            _add_metadata_to_node(i1, shape=(3,), dtype=torch.int32)
+            empty_idx = graph.placeholder("empty_idx")
+            _add_metadata_to_node(empty_idx, shape=(0,), dtype=torch.int64)
+            values = graph.placeholder("values")
+            _add_metadata_to_node(values, shape=(3, 4), dtype=torch.float32)
+            put = graph.call_function(
+                torch.ops.aten.index_put.default, args=(inp, [i0, i1], values)
+            )
+            _add_metadata_to_node(put, shape=(6, 5, 4), dtype=torch.float32)
+            got = graph.call_function(torch.ops.aten.index.Tensor, args=(put, [None, i1]))
+            _add_metadata_to_node(got, shape=(6, 3, 4), dtype=torch.float32)
+            none = graph.call_function(torch.ops.aten.index.Tensor, args=(got, [empty_idx]))
+            _add_metadata_to_node(none, shape=(0, 3, 4), dtype=torch.float32)
+            graph.output((got, none))
+            return fx.GraphModule(torch.nn.Module(), graph)
+
+        shared = build()
+        pass_instance.call(shared)
+
+        original = legalize_index_indices._add_metadata_to_node
+
+        def one_mode_per_node(node, shape, dtype, fake_mode=None):
+            return original(node, shape=shape, dtype=dtype)
+
+        monkeypatch.setattr(legalize_index_indices, "_add_metadata_to_node", one_mode_per_node)
+        per_node = build()
+        LegalizeIndexIndices().call(per_node)
+
+        assert shared.code == per_node.code
+        assert _layout(shared) == _layout(per_node)

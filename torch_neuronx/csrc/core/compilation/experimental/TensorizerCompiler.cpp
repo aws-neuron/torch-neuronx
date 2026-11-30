@@ -6,6 +6,7 @@
 #include <string>
 
 #include "torch_neuronx/csrc/core/compilation/NeuronCompiler.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/ProcessExecutor.h"
 #include "torch_neuronx/csrc/core/utils/TempDirectory.h"
 
@@ -24,16 +25,14 @@ constexpr const char* kDefaultNkiOptPath = "nki-opt";
 
 std::string TensorizerCompiler::GetNeuronOptPath() {
   static const std::string path = []() {
-    const char* env = std::getenv("NEURON_OPT_PATH");
-    return env ? std::string(env) : std::string(kDefaultNeuronOptPath);
+    return utils::GetEnv("NEURON_OPT_PATH").value_or(kDefaultNeuronOptPath);
   }();
   return path;
 }
 
 std::string TensorizerCompiler::GetNkiOptPath() {
   static const std::string path = []() {
-    const char* env = std::getenv("NKI_OPT_PATH");
-    return env ? std::string(env) : std::string(kDefaultNkiOptPath);
+    return utils::GetEnv("NKI_OPT_PATH").value_or(kDefaultNkiOptPath);
   }();
   return path;
 }
@@ -110,9 +109,9 @@ std::vector<uint8_t> TensorizerCompiler::CompileBirToNeff(const std::string& bir
       "--verbose=info --pipeline compile SaveTemps "
       "--enable-internal-bir-e2e-compilation "
       "--internal-backend-options=--skip-pass=unroll";
-  if (const char* cc_flags = std::getenv("NEURON_CC_FLAGS")) {
+  if (auto cc_flags = utils::GetEnv("NEURON_CC_FLAGS")) {
     additional_args += " ";
-    additional_args += cc_flags;
+    additional_args += *cc_flags;
   }
 
   CompilationConfig config{.framework = "XLA",

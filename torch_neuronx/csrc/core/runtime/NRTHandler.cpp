@@ -13,6 +13,7 @@
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/NeuronOpTracking.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/runtime/ModelHandleCache.h"
 #include "torch_neuronx/csrc/core/utils/CopyUtils.h"
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
@@ -137,10 +138,16 @@ void NRTHandler::PrepareOutputTensorSet(const std::vector<nrt_tensor_t*>& output
 
 std::shared_ptr<nrt::ModelHandle> NRTHandler::GetOrLoadModel(
     const CompilableKernelExecution& compilable_kernel, const ExecutionConfig& config) {
+  return GetOrLoadModel(compilable_kernel, config,
+                        NeuronResourceManager::Instance().GetModelHandleCache());
+}
+
+std::shared_ptr<nrt::ModelHandle> NRTHandler::GetOrLoadModel(
+    const CompilableKernelExecution& compilable_kernel, const ExecutionConfig& config,
+    ModelHandleCache& cache) {
   TORCH_NEURONX_DEBUG("NRTHandler getting model from cache", "device_id=", config.device_id,
                       "num_cores=", config.num_cores);
 
-  auto& cache = NeuronResourceManager::Instance().GetModelHandleCache();
   const auto& neff_bytes = compilable_kernel.GetCachedNeff();
   std::string cache_key = cache.MakeCacheKey(compilable_kernel.GetCompileKey(), config.device_id);
 
@@ -149,6 +156,9 @@ std::shared_ptr<nrt::ModelHandle> NRTHandler::GetOrLoadModel(
   if (model) return model;
 
   // Cache miss — resolve device params and load
+  auto& timeline = compilable_kernel.GetTimeline();
+  const auto load_start = std::chrono::steady_clock::now();
+  KernelTimeline::Mark(timeline.load_start_ns, load_start);
   int vnc_id = c10_neuron::get_vnc_id(config.device_id);
   bool has_collectives = compilable_kernel.HasCollectives();
   nrt::ModelPtr model_ptr;
@@ -165,7 +175,12 @@ std::shared_ptr<nrt::ModelHandle> NRTHandler::GetOrLoadModel(
   }
 
   // Store in cache
-  return cache.StoreModel(cache_key, std::move(model_ptr), config.device_id, has_collectives);
+  auto stored =
+      cache.StoreModel(cache_key, std::move(model_ptr), config.device_id, has_collectives);
+  const auto load_end = std::chrono::steady_clock::now();
+  KernelTimeline::Mark(timeline.load_end_ns, load_end);
+  TORCH_NEURONX_TIME_METRIC("NRTHandler.NeffLoadTime", load_start, load_end);
+  return stored;
 }
 
 }  // namespace at::neuron

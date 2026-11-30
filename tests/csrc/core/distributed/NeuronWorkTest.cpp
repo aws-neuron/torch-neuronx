@@ -15,6 +15,7 @@
 #include "tests/csrc/utils/TestUtils.h"
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/NeuronGuardImpl.h"
+#include "torch_neuronx/csrc/core/streams/StreamConfig.h"
 #include "torch_neuronx/csrc/distributed/NeuronWork.h"
 
 using namespace at::neuron;
@@ -434,6 +435,27 @@ class PublicEventWorkTest : public NeuronWorkTest {
   StreamImpl* stream_impl_{nullptr};
 };
 
+// The c10d::Work default implementation throws on Neuron.
+TEST_F(PublicEventWorkTest, BlockCurrentStreamQueuesStreamWaitWithoutHostWait) {
+  auto stream = NeuronStream::getDefaultStream(0);
+  auto work = createWork();
+  work->recordEndEvent(&stream);
+  auto completion = work->getEndEvent().get_impl();
+  c10::intrusive_ptr<c10d::Work> base = work;
+  EXPECT_NO_THROW(base->blockCurrentStream());
+  scoped_engine_->engine().Shutdown();
+
+  EXPECT_FALSE(work->isCompleted());
+  bool queued_wait = false;
+  for (auto* op : scoped_engine_->engine().RuntimeQueueSnapshot(stream_impl_)) {
+    if (op->GetOpName() == "event_wait" &&
+        op->GetKernel<KernelTypeEnum::kEvent>().GetEvent().get_impl() == completion) {
+      queued_wait = true;
+    }
+  }
+  EXPECT_TRUE(queued_wait);
+}
+
 TEST_F(PublicEventWorkTest, AbortCompletesOwnRecordAfterPublicEndEventRerecord) {
   auto stream = NeuronStream::getDefaultStream(0);
   auto work = createWork();
@@ -526,6 +548,28 @@ TEST_F(PublicEventWorkTest, KernelSnapshotRerecordDoesNotRetargetWorkCompletion)
   EXPECT_TRUE(completion.query());
   EXPECT_EQ(work->getEndEvent().get_impl(), completion.get_impl());
   EXPECT_FALSE(snapshot.query());
+}
+
+// The runtime worker parks while a stream wait is not ready. abort() must wake it.
+TEST_F(PublicEventWorkTest, AbortWakesRuntimeWorkerForParkedStreamWait) {
+  if (!config::AreStreamsEnabled()) GTEST_SKIP() << "Requires streams enabled";
+  auto stream = NeuronStream::getDefaultStream(0);
+  auto consumer = NeuronStream::createStream(0);
+  auto work = createWork();
+  work->recordEndEvent(&stream);
+  consumer.wait_event(work->getEndEvent());
+  std::this_thread::sleep_for(50ms);
+  ASSERT_FALSE(consumer.query());
+
+  work->abort();
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!consumer.query() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_TRUE(consumer.query());
+
+  scoped_engine_->engine().Shutdown();
+  scoped_engine_->engine().ClearRuntimeQueue(consumer.get_stream_impl());
 }
 
 // Test getFuture returns nullptr before recordEndEvent

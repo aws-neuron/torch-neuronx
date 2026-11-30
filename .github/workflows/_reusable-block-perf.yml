@@ -7,10 +7,17 @@ name: Block Perf Tests
 #   - pull.yml (PR checks, TRN2)
 #   - _reusable-full-wheel-tests.yml (Nightly and Dependency Guard, both platforms)
 #
+# tests/blocks/block_perf/group_configs/groups.json lists the groups. Each
+# group has its platforms, the caller suites that run it ("pr" or "full") and
+# both_modes. The plan job selects the groups of the caller suite and the
+# platforms of this run, without the group IDs in the repository variable
+# BLOCK_PERF_DISABLED_GROUPS (comma-separated). To add a group, add it to
+# groups.json. No workflow input changes.
+#
 # Tests are grouped by model and run sequentially on a single node per
 # group via run_group.py. This reduces each platform's node usage from 8 to 3.
 # Model groups run 1/0, then FSDPv2 entries at 1/1 on the same node.
-# HostCC failures are advisory. Baseline failures and interruptions remain strict.
+# Failures in either execution mode fail the job.
 #
 # Platform-specific MFU goldens in the JSON configs are the reconstructible
 # seed. Every MFU-bearing group automatically hydrates a higher high-water
@@ -27,10 +34,10 @@ name: Block Perf Tests
 #   - PR and dependency-guard jobs read but never write.
 #   - Only nightly.yml on main, or nightly.yml on a release or contribute
 #     branch when CI_CACHE_REFRESH_ENABLED is true, gets write access.
-#   - Each passing test updates a median-of-5 history under a monotone baseline
-#     floor, and retained values are rewritten to refresh their TTL.
-#   - A failed test keeps its cached entry; passing siblings still update.
-#   - If no MFU test passes, the group does not write.
+#   - Five first-attempt observations must meet the baseline before promotion
+#     to their median. Retained values are rewritten to refresh their TTL.
+#   - Failed first attempts clear history, including tests with passing retries.
+#   - The writer persists resets even if no first attempt passes.
 #
 # See tests/blocks/block_perf/group_configs/README.md for full details.
 # =============================================================================
@@ -62,6 +69,11 @@ on:
         required: false
         type: boolean
         default: false
+      suite:
+        description: 'Caller suite: "pr" (pull request checks) or "full" (full wheel suites). groups.json lists the suites of each group.'
+        required: false
+        type: string
+        default: 'pr'
       enforce-mfu-threshold:
         description: 'If true, enforce the selected platform MFU regression gates'
         required: false
@@ -98,7 +110,29 @@ permissions:
   id-token: write  # required by the internal-compute dispatcher (OIDC auth for StartWorkload)
 
 jobs:
+  plan:
+    name: Plan the block perf groups
+    # The gate runner drops env:, so the step writes its values inline.
+    runs-on: [self-hosted, linux, "neuron.image:neuron-gate-tools", "neuron.run-${{ github.run_id }}-${{ inputs.runner-label-prefix || inputs.artifact-prefix }}-plan"]
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout-ref }}
+          sparse-checkout: tests/blocks/block_perf
+      - name: Select the groups
+        id: plan
+        run: >-
+          python3 tests/blocks/block_perf/plan_groups.py
+          --suite '${{ inputs.suite }}'
+          --platforms '${{ inputs.include-trn3pds-b1 && 'trn2,trn3pds-b1' || 'trn2' }}'
+          --disabled '${{ vars.BLOCK_PERF_DISABLED_GROUPS }}'
+          --github-output "$GITHUB_OUTPUT"
+
   block-perf:
+    needs: [plan]
     name: ${{ matrix.group.display_name }} (${{ matrix.platform == 'trn2' && 'trn2' || 'trn3pds B1' }})
     env:
       MATRIX_LABEL: ${{ format('{0}{1}', matrix.group.id, matrix.platform != 'trn2' && format('-{0}', matrix.platform) || '') }}
@@ -127,20 +161,8 @@ jobs:
     timeout-minutes: 600
     strategy:
       fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.include-trn3pds-b1 && '["trn2","trn3pds-b1"]' || '["trn2"]') }}
-        group:
-          - id: qwen3-group
-            display_name: Block Perf Qwen3
-            config: tests/blocks/block_perf/group_configs/qwen3.json
-
-          - id: gpt-oss-group
-            display_name: Block Perf GPT-OSS
-            config: tests/blocks/block_perf/group_configs/gpt_oss.json
-
-          - id: infra-group
-            display_name: Block Perf Infra
-            config: tests/blocks/block_perf/group_configs/infra.json
+      # {"include": [{"platform": ..., "group": {id, display_name, config, both_modes}}, ...]}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     # Serialize the only writers for a platform/group. Read-only runs retain
     # run-scoped groups and do not block one another.
@@ -171,7 +193,7 @@ jobs:
             GITHUB_RUN_ID=${{ github.run_id }}
             GITHUB_SHA=${{ github.sha }}
             python tests/blocks/block_perf/run_group.py
-            ${{ matrix.group.id != 'infra-group' && '--both-modes --hostcc-advisory' || '' }}
+            ${{ matrix.group.both_modes && '--both-modes' || '' }}
             --config ${{ matrix.group.config }}
             --platform ${{ matrix.platform }}
             ${{ inputs.refresh-persistent-goldens && ((github.ref == 'refs/heads/main' && endsWith(github.workflow_ref, '/.github/workflows/nightly.yml@refs/heads/main')) || (vars.CI_CACHE_REFRESH_ENABLED == 'true' && (startsWith(github.ref, 'refs/heads/contribute-') || startsWith(github.ref, 'refs/heads/release-')) && endsWith(github.workflow_ref, format('/.github/workflows/nightly.yml@{0}', github.ref)))) && matrix.group.id != 'infra-group' && '--refresh-persistent-goldens' || '' }}

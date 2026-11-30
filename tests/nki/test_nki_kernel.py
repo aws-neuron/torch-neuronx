@@ -1,5 +1,7 @@
 """Tests for nki kernel integration."""
 
+import importlib.util
+import sys
 from unittest.mock import MagicMock
 
 import nki
@@ -307,6 +309,331 @@ class TestGetConfigCache:
         assert max_concurrent == 1  # but never at the same time — the lock serialized them
 
 
+class TestGetConfigTraceKeyLock:
+    """With the trace cache on, get_config takes the cross-rank lock before the NKI trace."""
+
+    def _make_kernel(self, trace_key="tkey1"):
+        from nki.framework.torch_native import TorchNativeKernel
+
+        kernel = MagicMock(spec=TorchNativeKernel)
+        kernel.func = type("FakeFunc", (), {})()
+        kernel.compile = MagicMock(return_value=(MagicMock(), "bir1"))
+        kernel.get_cache_key = MagicMock(return_value="bir1")
+        kernel._get_compile_cache = MagicMock(return_value={})
+        kernel._convert_inputs = MagicMock(return_value={"x": ((1, 128), "torch.float32")})
+        kernel._bind_args = MagicMock(return_value={})
+        kernel._compile_opts = MagicMock(return_value=MagicMock())
+        kernel._generate_trace_cache_key = MagicMock(return_value=trace_key)
+        return kernel
+
+    @pytest.fixture(autouse=True)
+    def _trace_cache_on(self, tmp_path):
+        from unittest.mock import patch
+
+        with (
+            patch("torch_neuronx.nki_kernel.CACHE_DIR", str(tmp_path)),
+            patch("torch_neuronx.nki_kernel._trace_cache_enabled", return_value=True),
+        ):
+            yield
+
+    def test_lock_before_trace_and_no_get_cache_key(self):
+        """The trace runs once, inside the lock, and get_cache_key (a second trace) never runs."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        order = []
+
+        def fake_compile(**_kw):
+            order.append("compile")
+            return MagicMock(), "bir1"
+
+        kernel.compile.side_effect = fake_compile
+        with (
+            patch("torch_neuronx.nki_kernel._trace_cache_has", side_effect=[False, False, True]),
+            patch("torch_neuronx.nki_kernel.FileLock") as mock_lock,
+        ):
+            mock_lock.return_value.__enter__.side_effect = lambda *a: order.append("lock")
+            get_config(kernel, x=torch.randn(1, 128))
+            get_config(kernel, x=torch.randn(1, 128))
+        assert order == ["lock", "compile"]
+        kernel.get_cache_key.assert_not_called()
+
+    def test_waiters_serialize_on_trace_key(self):
+        """Two ranks with the same trace key never trace at the same time."""
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel("shared")
+        kernel._get_compile_cache.return_value = None
+        inside, peak = [0], [0]
+        guard = threading.Lock()
+
+        def fake_compile(**_kw):
+            with guard:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.2)
+            with guard:
+                inside[0] -= 1
+            return MagicMock(), "bir"
+
+        cached = threading.Event()
+
+        def compile_then_cache(**kw):
+            out = fake_compile(**kw)
+            cached.set()
+            return out
+
+        kernel.compile = MagicMock(side_effect=compile_then_cache)
+        with patch(
+            "torch_neuronx.nki_kernel._trace_cache_has", side_effect=lambda *_a: cached.is_set()
+        ):
+            threads = [
+                threading.Thread(target=lambda: get_config(kernel, x=torch.randn(1, 128)))
+                for _ in range(2)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert kernel.compile.call_count == 2
+        assert peak[0] == 1
+
+    def test_uncacheable_kernel_waiters_trace_in_parallel(self, tmp_path):
+        """When the trace cache cannot hold the kernel, a rank that waited on the lock traces
+        after releasing it, so later traces run in parallel instead of one at a time."""
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel("uncacheable")
+        kernel._get_compile_cache.return_value = None
+        inside, peak = [0], [0]
+        guard = threading.Lock()
+        started = threading.Event()
+
+        def fake_compile(**_kw):
+            started.set()
+            with guard:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.3)
+            with guard:
+                inside[0] -= 1
+            return MagicMock(), "bir"
+
+        kernel.compile = MagicMock(side_effect=fake_compile)
+        with patch("torch_neuronx.nki_kernel._trace_cache_has", return_value=False):
+            first = threading.Thread(target=lambda: get_config(kernel, x=torch.randn(1, 128)))
+            first.start()
+            started.wait()
+            rest = [
+                threading.Thread(target=lambda: get_config(kernel, x=torch.randn(1, 128)))
+                for _ in range(3)
+            ]
+            for t in rest:
+                t.start()
+            for t in [first, *rest]:
+                t.join()
+        assert kernel.compile.call_count == 4
+        assert peak[0] >= 2
+        assert len(list(tmp_path.glob("*.not_trace_cached"))) == 1
+
+    def test_failed_trace_waiters_trace_in_parallel(self, tmp_path):
+        """When the locked trace raises, the waiters trace in parallel and do not retry it one at a
+        time under the lock."""
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel("fails")
+        kernel._get_compile_cache.return_value = None
+        inside, peak, errors = [0], [0], []
+        guard = threading.Lock()
+        started = threading.Event()
+
+        def fake_compile(**_kw):
+            started.set()
+            with guard:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.3)
+            with guard:
+                inside[0] -= 1
+            raise RuntimeError("allocation failed")
+
+        def call():
+            try:
+                get_config(kernel, x=torch.randn(1, 128))
+            except RuntimeError as e:
+                errors.append(e)
+
+        kernel.compile = MagicMock(side_effect=fake_compile)
+        with patch("torch_neuronx.nki_kernel._trace_cache_has", return_value=False):
+            first = threading.Thread(target=call)
+            first.start()
+            started.wait()
+            rest = [threading.Thread(target=call) for _ in range(3)]
+            for t in rest:
+                t.start()
+            for t in [first, *rest]:
+                t.join()
+        assert len(errors) == 4
+        assert peak[0] >= 2
+        assert len(list(tmp_path.glob("*.not_trace_cached"))) == 1
+
+    def _marker(self, tmp_path, kernel, trace_dir):
+        import hashlib
+
+        from torch_neuronx import nki_kernel
+
+        key = nki_kernel._trace_key(kernel, {})
+        scope = hashlib.sha256(f"{key}\0{trace_dir}".encode()).hexdigest()
+        return tmp_path / f"{scope}.not_trace_cached"
+
+    def test_marker_skips_the_lock(self, tmp_path):
+        """A marker for this trace cache sends the rank to trace without the lock."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        kernel._get_compile_cache.return_value = None
+        self._marker(tmp_path, kernel, "/trace/a").write_text("")
+        with (
+            patch("nki.compiler._trace_cache.get_trace_cache_dir", return_value="/trace/a"),
+            patch("torch_neuronx.nki_kernel._trace_cache_has", return_value=False),
+            patch("torch_neuronx.nki_kernel.FileLock") as mock_lock,
+        ):
+            get_config(kernel, x=torch.randn(1, 128))
+        mock_lock.assert_not_called()
+        kernel.compile.assert_called_once()
+
+    def test_marker_of_another_trace_cache_is_ignored(self, tmp_path):
+        """A marker written for another trace-cache dir does not skip the lock."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        kernel._get_compile_cache.return_value = None
+        self._marker(tmp_path, kernel, "/trace/old").write_text("")
+        with (
+            patch("nki.compiler._trace_cache.get_trace_cache_dir", return_value="/trace/new"),
+            patch("torch_neuronx.nki_kernel._trace_cache_has", side_effect=[False, False, True]),
+            patch("torch_neuronx.nki_kernel.FileLock") as mock_lock,
+        ):
+            get_config(kernel, x=torch.randn(1, 128))
+        mock_lock.assert_called_once()
+        assert not self._marker(tmp_path, kernel, "/trace/new").exists()
+
+    def test_trace_cache_hit_takes_no_lock(self):
+        """A call whose trace is already in the persistent trace cache loads it without the lock."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        kernel._get_compile_cache.return_value = None
+        with (
+            patch("torch_neuronx.nki_kernel._trace_cache_has", return_value=True),
+            patch("torch_neuronx.nki_kernel.FileLock") as mock_lock,
+        ):
+            get_config(kernel, x=torch.randn(1, 128))
+        mock_lock.assert_not_called()
+        kernel.compile.assert_called_once()
+
+    def test_lock_timeout_traces_without_lock(self):
+        """A lock that times out does not fail the compile."""
+        from unittest.mock import patch
+
+        from filelock import Timeout
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        with patch("torch_neuronx.nki_kernel.FileLock") as mock_lock:
+            mock_lock.return_value.__enter__.side_effect = Timeout("lock")
+            get_config(kernel, x=torch.randn(1, 128))
+        kernel.compile.assert_called_once()
+
+    def test_timeout_inside_the_trace_is_not_retried(self):
+        """A Timeout raised by the trace itself propagates; it is not taken for a lock timeout."""
+        from unittest.mock import patch
+
+        from filelock import Timeout
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        kernel.compile.side_effect = Timeout("inner")
+        with patch("torch_neuronx.nki_kernel.FileLock") as mock_lock, pytest.raises(Timeout):
+            mock_lock.return_value.__exit__.return_value = False
+            get_config(kernel, x=torch.randn(1, 128))
+        kernel.compile.assert_called_once()
+
+    def test_restart_events_only_before_a_trace(self, monkeypatch):
+        """Only a call that traces re-arms sys.monitoring: not a trace-cache hit, not a waiter
+        that finds the entry after the lock, and not an in-memory hit."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        restarts = MagicMock()
+        monkeypatch.setattr(sys, "monitoring", MagicMock(restart_events=restarts), raising=False)
+        kernel = self._make_kernel()
+        with (
+            patch("torch_neuronx.nki_kernel._trace_cache_has", side_effect=[False, False, True]),
+            patch("torch_neuronx.nki_kernel.FileLock"),
+        ):
+            get_config(kernel, x=torch.randn(1, 128))
+            get_config(kernel, x=torch.randn(1, 128))
+        assert restarts.call_count == 1
+        assert kernel.compile.call_count == 1
+
+        waiter = self._make_kernel("tkey2")
+        with (
+            patch("torch_neuronx.nki_kernel._trace_cache_has", side_effect=[False, True]),
+            patch("torch_neuronx.nki_kernel.FileLock"),
+        ):
+            get_config(waiter, x=torch.randn(1, 128))
+        hit = self._make_kernel("tkey3")
+        with patch("torch_neuronx.nki_kernel._trace_cache_has", return_value=True):
+            get_config(hit, x=torch.randn(1, 128))
+        assert restarts.call_count == 1
+        waiter.compile.assert_called_once()
+        hit.compile.assert_called_once()
+
+    def test_trace_cache_off_uses_bir_key_path(self):
+        """With the trace cache off, the lock stays keyed by get_cache_key."""
+        from unittest.mock import patch
+
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel()
+        with patch("torch_neuronx.nki_kernel._trace_cache_enabled", return_value=False):
+            get_config(kernel, x=torch.randn(1, 128))
+        kernel.get_cache_key.assert_called_once()
+        kernel._generate_trace_cache_key.assert_not_called()
+
+    def test_no_trace_key_falls_back(self):
+        """A kernel without a trace-free key (unhashable args) keeps the get_cache_key path."""
+        from torch_neuronx.nki_kernel import get_config
+
+        kernel = self._make_kernel(trace_key=None)
+        get_config(kernel, x=torch.randn(1, 128))
+        kernel.get_cache_key.assert_called_once()
+
+
 class TestCacheKeyInvalidation:
     """Test that get_cache_key changes when kernel source is modified."""
 
@@ -371,6 +698,63 @@ def scale_kernel(x):
             "get_cache_key must differ when kernel source is modified "
             f"(operand0=2.0 vs 3.0). Both produced: {key_v1}"
         )
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="needs sys.monitoring")
+class TestTraceCacheDependencies:
+    """Every NKI trace in a process records its dependency files, so the trace cache stores it."""
+
+    _KERNEL_SOURCE = TestCacheKeyInvalidation._KERNEL_SOURCE.format(operand="2.0")
+
+    def _load(self, tmp_path, name):
+        path = tmp_path / f"{name}.py"
+        path.write_text(self._KERNEL_SOURCE)
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, path
+
+    def test_second_collection_sees_the_same_files(self, tmp_path):
+        """After a re-arm, a second collector records a function the first one already saw."""
+        from nki.compiler._trace_cache import ExecutedFileCollector
+
+        from torch_neuronx.nki_kernel import _trace
+
+        src = tmp_path / "dep_helper_mod.py"
+        src.write_text("def helper():\n    return 1\n")
+        spec = importlib.util.spec_from_file_location("dep_helper_mod", str(src))
+        helper_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper_mod)
+
+        def run():
+            with ExecutedFileCollector() as collector:
+                helper_mod.helper()
+            return collector.files
+
+        seen = []
+        kernel = MagicMock()
+        kernel.compile.side_effect = lambda **_kw: (seen.append(run()), "bir")
+        assert str(src) in run()
+        assert str(src) not in run()
+        _trace(kernel, {})
+        assert str(src) in seen[0]
+
+    def test_two_kernel_traces_both_stored(self, tmp_path, monkeypatch):
+        """Two shapes of one kernel in one process give two trace-cache entries."""
+        from nki.framework.torch_native import TorchNativeKernel
+
+        from torch_neuronx.nki_kernel import get_config
+
+        trace_dir = tmp_path / "trace"
+        monkeypatch.setenv("NKI_ENABLE_TRACE_CACHE", "1")
+        monkeypatch.setenv("NKI_TRACE_CACHE_URL", str(trace_dir))
+        monkeypatch.setenv("NKI_COMPILE_CACHE_URL", str(tmp_path / "compile"))
+        mod, _ = self._load(tmp_path, "trace_deps_kernel_mod")
+        kernel = TorchNativeKernel(mod.scale_kernel.func)[1]
+        for rows in (1, 2):
+            get_config(kernel, x=torch.empty(rows, 128, device="meta"))
+        entries = list(trace_dir.rglob("entry.json"))
+        assert len(entries) == 2, f"expected 2 stored trace-cache entries, found {len(entries)}"
 
 
 class TestNkiHloCacheSourceInvalidation:

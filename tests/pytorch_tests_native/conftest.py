@@ -201,6 +201,21 @@ def _reset_fx_tracing_flag():
     torch.fx._symbolic_trace._is_fx_tracing_flag = False
 
 
+_DYNAMO_TEST_DIR = f"{os.sep}pytorch_tests_native{os.sep}test{os.sep}dynamo{os.sep}"
+
+
+@pytest.fixture(autouse=True)
+def _retain_device_for_dynamo_tests(request, monkeypatch):
+    """Keep each compiled output on the device that the trace gives it.
+
+    The upstream Dynamo tests expect the torch.compile device contract: a CPU input or
+    an explicit ``device="cpu"`` gives a CPU output. By default, the Neuron backend
+    returns a Neuron tensor for a CPU input.
+    """
+    if _DYNAMO_TEST_DIR in str(request.node.fspath):
+        monkeypatch.setenv("TORCH_NEURONX_RETAIN_DEVICE_MODE", "1")
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
     """Charge a queued async Neuron error to the test that caused it.

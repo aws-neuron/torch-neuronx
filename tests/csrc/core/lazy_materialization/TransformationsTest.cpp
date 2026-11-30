@@ -314,6 +314,96 @@ TEST_F(TransformationsTest, DetectSlicePattern_AcceptSingleAxisSliceWithOffset) 
   EXPECT_TRUE(result.has_value()) << "Single-axis slice with offset < stride should be accepted";
 }
 
+TEST_F(TransformationsTest, TryCreateSlice_CoalescesSmallRows) {
+  // [4,16,2,64] narrow(3, 32, 32): rows of 2 x 32 floats are 256 bytes.
+  auto base = at::zeros({4, 16, 2, 64}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(3, 32, 32);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 2);
+  const auto& slice = result->transformations[0];
+  EXPECT_EQ(slice.type, TransformationType::SLICE);
+  EXPECT_EQ(slice.input_shape, (std::vector<int64_t>{64, 2, 64}));
+  EXPECT_EQ(slice.output_shape, (std::vector<int64_t>{64, 2, 32}));
+  EXPECT_EQ(slice.params, (std::vector<int64_t>{0, 64, 0, 2, 32, 64}));
+  const auto& reshape = result->transformations[1];
+  EXPECT_EQ(reshape.type, TransformationType::RESHAPE);
+  EXPECT_EQ(reshape.input_shape, (std::vector<int64_t>{64, 2, 32}));
+  EXPECT_EQ(reshape.output_shape, (std::vector<int64_t>{4, 16, 2, 32}));
+  EXPECT_EQ(result->processed_input.sizes(), (c10::IntArrayRef{64, 2, 64}));
+  EXPECT_EQ(result->processed_input.storage_offset(), 0);
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_CoalescesSmallRowsForCatOut) {
+  auto base = at::zeros({4, 16, 2, 128}, at::TensorOptions().dtype(c10::ScalarType::BFloat16));
+  auto view = base.narrow(3, 0, 64);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat.out", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 2);
+  EXPECT_EQ(result->transformations[0].input_shape, (std::vector<int64_t>{64, 2, 128}));
+  EXPECT_EQ(result->transformations[1].output_shape, (std::vector<int64_t>{4, 16, 2, 64}));
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_KeepsRankForRank5) {
+  auto base = at::zeros({2, 4, 16, 2, 64}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(4, 32, 32);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 1);
+  EXPECT_EQ(result->transformations[0].input_shape, (std::vector<int64_t>{2, 4, 16, 2, 64}));
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_KeepsRankForMiddleAxis) {
+  auto base = at::zeros({64, 4, 6, 8}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(2, 1, 3);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 1);
+  EXPECT_EQ(result->transformations[0].input_shape, (std::vector<int64_t>{64, 4, 6, 8}));
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_KeepsRankForLargeRows) {
+  // [4,16,8,64] narrow(3, 0, 32): rows of 8 x 32 floats are 1024 bytes.
+  auto base = at::zeros({4, 16, 8, 64}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(3, 0, 32);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 1);
+  EXPECT_EQ(result->transformations[0].input_shape, (std::vector<int64_t>{4, 16, 8, 64}));
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_KeepsRankForTinyRows) {
+  // [4,16,2,32] narrow(3, 0, 16): rows of 2 x 16 floats are 128 bytes.
+  auto base = at::zeros({4, 16, 2, 32}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(3, 0, 16);
+
+  auto result = Creators::TryCreateSlice(view, "aten::cat", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 1);
+}
+
+TEST_F(TransformationsTest, TryCreateSlice_KeepsRankForOtherOps) {
+  auto base = at::zeros({4, 16, 2, 64}, at::TensorOptions().dtype(c10::ScalarType::Float));
+  auto view = base.narrow(3, 32, 32);
+
+  auto result = Creators::TryCreateSlice(view, "aten::neg", 0);
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->transformations.size(), 1);
+  EXPECT_EQ(result->transformations[0].input_shape, (std::vector<int64_t>{4, 16, 2, 64}));
+}
+
 TEST_F(TransformationsTest, DetectSlicePattern_RejectStridedSlice_Step3) {
   // Strided slice (step>1) produces strides that DetectSlicePattern cannot handle.
   // [7,3,2].slice(0, 0, 7, 3) → [3,3,2] strides [18,2,1].
@@ -1678,6 +1768,75 @@ TEST_F(TransformationsTest, TryCreateCompound_Reject4GBBaseTensor) {
   auto result = Creators::TryCreateCompound(sliced, "test_4gb_compound_reject", 0);
   EXPECT_FALSE(result.has_value())
       << "TryCreateCompound must reject patterns where the base tensor >= 4GB";
+}
+
+//============================================================================
+// Offset-Anchored Transpose Tests
+//============================================================================
+
+// A dense [rows, cols] transpose of the block at `offset` in a 1-D storage of `storage_elements`.
+at::Tensor TransposedBlock(int64_t storage_elements, int64_t offset, int64_t rows, int64_t cols,
+                           c10::ScalarType dtype = c10::ScalarType::Float) {
+  auto base = at::empty({storage_elements}, at::TensorOptions().dtype(dtype));
+  return base.as_strided({cols, rows}, {1, cols}, offset);
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_InteriorBlock) {
+  auto w = at::zeros({4, 8, 6});
+  EXPECT_TRUE(IsOffsetAnchoredTranspose(w.transpose(-2, -1)[1]));
+  EXPECT_TRUE(IsOffsetAnchoredTranspose(w.transpose(-2, -1)[3]));
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_FirstBlockOfLargerStorage) {
+  auto w = at::zeros({4, 8, 6});
+  EXPECT_TRUE(IsOffsetAnchoredTranspose(w.transpose(-2, -1)[0]));
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_RejectsFullStorage) {
+  EXPECT_FALSE(IsOffsetAnchoredTranspose(at::zeros({8, 6}).t()));
+  EXPECT_FALSE(IsOffsetAnchoredTranspose(at::zeros({4, 8, 6}).transpose(-2, -1)));
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_RejectsContiguousAndEmpty) {
+  auto w = at::zeros({4, 8, 6});
+  EXPECT_FALSE(IsOffsetAnchoredTranspose(w[1]));
+  EXPECT_FALSE(IsOffsetAnchoredTranspose(at::zeros({4, 0, 6}).transpose(-2, -1)[1]));
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_RejectsNonDenseView) {
+  auto w = at::zeros({4, 8, 6});
+  auto strided = w[1].slice(1, 0, 6, 2).t();
+  ASSERT_FALSE(strided.is_contiguous());
+  EXPECT_FALSE(IsOffsetAnchoredTranspose(strided));
+}
+
+TEST_F(TransformationsTest, IsOffsetAnchoredTranspose_4GBViewBytes) {
+  // at::empty does not touch the pages, so the large storages cost no physical memory.
+  constexpr int64_t kRows = 32768;
+  constexpr int64_t kPad = 128;
+  {
+    auto below = TransposedBlock(kRows * 32767 + 2 * kPad, kPad, kRows, 32767);
+    EXPECT_LT(below.numel() * 4, 4LL << 30);
+    EXPECT_TRUE(IsOffsetAnchoredTranspose(below));
+  }
+  {
+    auto at_limit = TransposedBlock(kRows * 32768 + 2 * kPad, kPad, kRows, 32768);
+    EXPECT_EQ(at_limit.numel() * 4, 4LL << 30);
+    EXPECT_FALSE(IsOffsetAnchoredTranspose(at_limit));
+  }
+  {
+    auto above = TransposedBlock(kRows * 32769 + 2 * kPad, kPad, kRows, 32769);
+    EXPECT_FALSE(IsOffsetAnchoredTranspose(above));
+  }
+}
+
+TEST_F(TransformationsTest, TryCreateTranspose_AnchorsOnlyContiguous) {
+  auto view = at::zeros({4, 8, 6}).transpose(-2, -1)[2];
+  ASSERT_NE(view.storage_offset(), 0);
+  auto anchored = Creators::TryCreateTranspose(view, "aten::contiguous", 0);
+  ASSERT_TRUE(anchored.has_value());
+  EXPECT_EQ(anchored->pattern_name, "TRANSPOSE");
+  EXPECT_FALSE(Creators::TryCreateTranspose(view, "aten::add", 0).has_value());
 }
 
 TEST_F(TransformationsTest, TryCreateAnyTransformation_RejectComplexDtype) {

@@ -559,6 +559,23 @@ class TestNonDefaultStream:
         expected = torch.ones(4, 4, device="neuron") * expected_val
         assert torch.allclose(tensor, expected), "Allreduce on non-default stream failed"
 
+    def test_allreduce_block_current_stream(self, dist_setup):
+        """Test that block_current_stream() orders the current stream after the work."""
+        size = dist.get_world_size()
+
+        tensor = torch.ones(4, 4, device="neuron")
+
+        stream = torch_neuronx.Stream()
+        stream.wait_stream(torch_neuronx.current_stream())
+        with torch_neuronx.stream(stream):
+            work = dist.all_reduce(tensor, async_op=True)
+
+        work.block_current_stream()
+        out = tensor * 2
+
+        expected = torch.ones(4, 4, device="neuron") * (2 * size)
+        assert torch.allclose(out, expected), "block_current_stream() did not order the consumer"
+
     def test_broadcast_non_default_stream(self, dist_setup):
         """Test async broadcast on a non-default stream."""
         rank = dist.get_rank()

@@ -273,6 +273,17 @@ class TestCpuFallbackAsync:
             else:
                 assert_op_falls_back_on_cpu("mul")
 
+    # A hang blocks in C++, so only the thread method can stop it.
+    @pytest.mark.timeout(300, method="thread")
+    def test_factory_op_without_tensor_inputs(self):
+        """Test CPU fallback for a factory op: zeros(device="neuron") runs on CPU, not on Neuron."""
+        with track_neuron_ops():
+            result = torch.zeros(3, 7, device="neuron")
+            torch.neuron.synchronize()
+            assert result.device.type == "neuron"
+            assert torch.equal(result.cpu(), torch.zeros(3, 7))
+            assert_op_falls_back_on_cpu("aten::zeros")
+
     def test_static_arg_single_int(self):
         """Test CPU fallback with single int static arg: index_select(x, dim, index)."""
         x = torch.randn(3, 4).to("neuron")

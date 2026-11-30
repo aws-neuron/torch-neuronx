@@ -27,7 +27,7 @@ _TEMPLATE = os.path.join(
 )
 
 
-def _render_bwd_template(has_grad_lse: bool, static_tile_elimination: bool) -> str:
+def _render_bwd_template(has_grad_lse: bool) -> str:
     """Render the backward template with stub subgraph bodies."""
 
     def stub(*args, **kwargs):
@@ -37,7 +37,6 @@ def _render_bwd_template(has_grad_lse: bool, static_tile_elimination: bool) -> s
         template = jinja_env.from_string(f.read())
     return template.render(
         k_tile_size=512,
-        static_tile_elimination=static_tile_elimination,
         qk_tile_types=[[2]],
         pv_tile_types=[[2]],
         qk_mask_index=[[0]],
@@ -52,9 +51,6 @@ def _render_bwd_template(has_grad_lse: bool, static_tile_elimination: bool) -> s
         score_buffer_allocator=stub,
         mask_buffer_allocator=stub,
         joint_buffer_allocator=stub,
-        score_extra_names=[],
-        mask_extra_names=[],
-        all_extra_names=[],
         has_grad_lse=has_grad_lse,
     )
 
@@ -133,10 +129,9 @@ class TestLseRescaleBound:
 class TestBackwardTemplateGradLse:
     """The kernel takes the gradient operand only when the caller supplies one."""
 
-    @pytest.mark.parametrize("static_tile_elimination", [False, True])
-    def test_operand_is_conditional(self, static_tile_elimination):
-        with_grad = _render_bwd_template(True, static_tile_elimination)
-        without_grad = _render_bwd_template(False, static_tile_elimination)
+    def test_operand_is_conditional(self):
+        with_grad = _render_bwd_template(True)
+        without_grad = _render_bwd_template(False)
 
         param = "    dlse_ref: Optional[nl.ndarray] = None,"
         assert param in with_grad
@@ -148,7 +143,7 @@ class TestBackwardTemplateGradLse:
 
     def test_operand_follows_lse_in_the_signature(self):
         """get_bwd_dumped_config maps meta tensors onto parameters by position."""
-        rendered = _render_bwd_template(True, False)
+        rendered = _render_bwd_template(True)
         tree = ast.parse(rendered)
         entry = next(
             node

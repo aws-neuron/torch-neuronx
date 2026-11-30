@@ -38,6 +38,10 @@ std::string GetPlatformTarget();
 //   std::runtime_error if the instance type is unknown or unsupported
 std::string GetLogicalNeuronCores();
 
+// Returns active_LNC / default_LNC, clamped to <= 1.0 (1.0 on error). Scales an
+// NRT per-vNC HBM limit, which NRT reports for the platform default LNC.
+double GetVncHbmLimitScale();
+
 // Gets the neuronx-cc compiler version for cache key composition.
 // Reads NEURONXCC_VERSION environment variable, set by torch_neuronx Python
 // init from neuronxcc.__version__. Returns empty string if not set, in which
@@ -54,6 +58,20 @@ std::string GetCompilerVersion();
 // Default on. Set TORCH_NEURONX_NEFF_KEY_FROM_HLO=0 for the legacy base_key key, which
 // breaks on any source or version change.
 bool IsHloContentKeyEnabled();
+
+// Modes of TORCH_NEURONX_HLO_CACHE, the persistent HLO cache of eager ops.
+enum class HloCacheMode {
+  // "off" or "0". Every process lowers each op again.
+  kOff,
+  // "read_hlo". Each process runs the Python lowering of an op, which reads the HLO from the cache.
+  kReadHlo,
+  // "read_hint" or "1", the default. The dispatch metadata and the base_key -> persistent_key
+  // hints also persist, so eager dispatch can resolve a NEFF from disk without a lowering.
+  kReadHint,
+};
+
+// Reads TORCH_NEURONX_HLO_CACHE on each call. An unknown value gives kOff, as in hlo_cache.py.
+HloCacheMode GetHloCacheMode();
 
 }  // namespace utils
 

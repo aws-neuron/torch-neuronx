@@ -244,6 +244,24 @@ std::string OperationPrologue::ComputePrologueCacheKey(
   return cache_key_ss.str();
 }
 
+std::vector<std::vector<int64_t>> OperationPrologue::DedupedInputShapes(
+    const std::vector<void*>& input_ptrs,
+    const std::vector<at::neuron::TensorContext>& input_contexts, const std::string& op_name,
+    const std::vector<std::vector<TensorTransformation>>& kernel_transforms,
+    const std::vector<size_t>& input_dedup_map, size_t deduped_input_count) {
+  auto tasks = CollectTransformationTasks(input_ptrs, input_contexts, op_name, kernel_transforms);
+  std::vector<std::vector<int64_t>> shapes(deduped_input_count);
+  std::vector<bool> filled(deduped_input_count, false);
+  for (size_t i = 0; i < input_dedup_map.size() && i < tasks.size(); ++i) {
+    const size_t slot = input_dedup_map[i];
+    if (slot < deduped_input_count && !filled[slot]) {
+      shapes[slot] = tasks[i].input_shape;
+      filled[slot] = true;
+    }
+  }
+  return shapes;
+}
+
 std::vector<TransformationTask> OperationPrologue::CollectTransformationTasks(
     const std::vector<void*>& input_ptrs,
     const std::vector<at::neuron::TensorContext>& input_contexts, const std::string& op_name,
@@ -348,6 +366,10 @@ PrologueResult OperationPrologue::MergeTransformations(const std::vector<Transfo
 
   // Initialize metadata
   result.input_was_transformed.resize(num_inputs, false);
+  // Set the dedup metadata before the cache lookup. The cached MLIR has the deduped arity, and
+  // the caller sizes the prologue inputs from these fields on a hit too.
+  result.input_dedup_map = input_dedup_map;
+  result.deduped_input_count = deduped_input_count;
 
   // STEP 1: Use provided cache key (computed once by caller)
   std::string merged_cache_key = prologue_cache_key;
@@ -486,8 +508,6 @@ PrologueResult OperationPrologue::MergeTransformations(const std::vector<Transfo
 
   // With order conservation verified, just store the MLIR
   result.prologue_mlir_str = accumulated_mlir;
-  result.input_dedup_map = input_dedup_map;
-  result.deduped_input_count = deduped_input_count;
 
   // STEP 6: Cache the merged MLIR directly (no need to store indices since order is conserved)
   {
@@ -540,6 +560,14 @@ static std::vector<size_t> CollectScatterIotaOutputIndices(
 }
 
 }  // anonymous namespace
+
+std::vector<size_t> OperationEpilogue::ScatterIotaOutputIndices(
+    const std::vector<void*>& output_ptrs,
+    const std::vector<at::neuron::TensorContext>& output_contexts, const std::string& op_name,
+    const std::vector<std::vector<TensorTransformation>>& kernel_transforms) {
+  return CollectScatterIotaOutputIndices(OperationPrologue::CollectTransformationTasks(
+      output_ptrs, output_contexts, op_name, kernel_transforms));
+}
 
 std::string OperationEpilogue::ComputeEpilogueCacheKey(
     const std::vector<void*>& output_ptrs,

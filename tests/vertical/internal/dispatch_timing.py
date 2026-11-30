@@ -50,9 +50,9 @@ DISPATCH_FIELDS = [
 def _versions():
     """Component versions for this host, or "" for any that cannot be read.
 
-    Probed the same way as the upstream test runner
-    (``tests/pytorch_tests_native/runner/job_metadata.py``): Python packages report
-    their ``__version__``, and runtime-lib comes from dpkg.
+    A local copy of three probes from
+    ``tests/pytorch_tests_native/runner/job_metadata.py``. That tree is not an
+    importable package, so this module cannot call ``collect_versions()``.
     """
     try:
         runtime_lib = subprocess.run(
@@ -60,8 +60,9 @@ def _versions():
             capture_output=True,
             text=True,
             check=True,
+            timeout=15,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.SubprocessError):
         runtime_lib = ""
     return {
         "torch_neuronx_version": getattr(torch_neuronx, "__version__", ""),
@@ -237,7 +238,7 @@ def measure_op(op, sample, iters, warmup):
 
 
 def _reduce(samples):
-    """Extract the fastest dispatch time to minimise device noise.
+    """Report the dispatch time of the fastest end-to-end call, not the lowest dispatch time.
 
     We measure each op several times. This picks the fastest end-to-end run and
     reports the corresponding dispatch time; the fastest run is the one least
@@ -273,7 +274,8 @@ def measure_one_op(op_info, iters=5, warmup=2, last_updated=None):
     because for this benchmark those are data rather than test failures.
     """
     if last_updated is None:
-        last_updated = os.environ.get("NEURON_DISPATCH_TIMESTAMP") or datetime.now(
+        # One session value, so every row of a sweep shares it (set by conftest.py).
+        last_updated = os.environ.get("NEURON_COVERAGE_TIMESTAMP") or datetime.now(
             timezone.utc
         ).strftime("%Y-%m-%d %H:%M:%S")
     row = dict.fromkeys(DISPATCH_FIELDS, "")

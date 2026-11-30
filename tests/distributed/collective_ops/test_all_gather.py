@@ -27,6 +27,23 @@ def run_different_dtype_test(rank, world_size, kwargs):
         assert torch.allclose(output.cpu(), expected)
 
 
+def run_fp8_fraction_test(rank, world_size, kwargs):
+    # Each rank sends fractions. An int32 cast truncated 0.5 to 0, so check the raw bytes.
+    base = torch.tensor([0.25, 0.5, 0.75, 1.5, -2.5, 3.0], dtype=torch.float32)
+    sent = [torch.roll(base, r).to(kwargs["dtype"]) for r in range(world_size)]
+    tensor_neuron = sent[rank].to("neuron")
+
+    output_list = [torch.zeros_like(tensor_neuron) for _ in range(world_size)]
+    dist.all_gather(output_list, tensor_neuron)
+    for output, expected in zip(output_list, sent, strict=False):
+        assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+    output = torch.zeros(world_size * base.numel(), dtype=kwargs["dtype"], device="neuron")
+    dist.all_gather_into_tensor(output, tensor_neuron)
+    expected = torch.cat(sent)
+    assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
 def run_different_shape_test_gather(rank, world_size, kwargs):
     tensor = torch.ones(kwargs["shape"]) * (rank + 1)  # Different value for each rank
     tensor_neuron = tensor.to("neuron")
@@ -247,8 +264,71 @@ def run_all_gather_partial_group_test(rank, world_size, kwargs):
     dist.barrier()
 
 
+def run_zero_dim_test(rank, world_size, kwargs):
+    # FlexShard all-gathers a 0-d int64 plan hash to check that the ranks agree.
+    tensor = torch.tensor(rank + 1, dtype=kwargs["dtype"]).to("neuron")
+    output_list = [torch.zeros_like(tensor) for _ in range(world_size)]
+
+    dist.all_gather(output_list, tensor)
+
+    for i, output in enumerate(output_list):
+        assert output.shape == ()
+        assert output.cpu().item() == i + 1
+
+
+def full_range_int64(k):
+    """Return int64 values that use both int32 words. Each k gives different values."""
+    return torch.tensor([-1 - k, -(2**63) + k, 2**63 - 1 - k, (1 << 40) + (1 << 31) + k])
+
+
+def run_int64_large_values_test(rank, world_size, kwargs):
+    """Test all_gather with int64 values that do not fit in 32 bits."""
+    tensor = full_range_int64(rank).to("neuron")
+    output_list = [torch.zeros_like(tensor) for _ in range(world_size)]
+
+    dist.all_gather(output_list, tensor)
+
+    for i, output in enumerate(output_list):
+        assert torch.equal(output.cpu(), full_range_int64(i))
+
+
+def run_int64_scalar_test(rank, world_size, kwargs):
+    """Test all_gather with a 0-d int64 tensor that holds a full-width value, for example a hash."""
+    hashes = [-(2**63) + (1 << 31) + r for r in range(world_size)]
+    tensor = torch.tensor(hashes[rank]).to("neuron")
+    output_list = [torch.zeros_like(tensor) for _ in range(world_size)]
+
+    dist.all_gather(output_list, tensor)
+
+    assert [output.item() for output in output_list] == hashes
+
+
+def run_int64_non_contiguous_output_test(rank, world_size, kwargs):
+    """Test all_gather of int64 values into transposed (non-contiguous) output tensors."""
+    tensor = full_range_int64(rank).reshape(2, 2).to("neuron")
+    output_list = [torch.zeros_like(tensor).t() for _ in range(world_size)]
+    assert not output_list[0].is_contiguous()
+
+    dist.all_gather(output_list, tensor)
+
+    for i, output in enumerate(output_list):
+        assert torch.equal(output.cpu(), full_range_int64(i).reshape(2, 2))
+
+
 class TestAllGather(BaseCollectiveOpTest):
     """Test cases for torch.distributed.all_reduce."""
+
+    def test_int64_large_values(self):
+        """Test all_gather with int64 values that do not fit in 32 bits."""
+        self.distributed_tester.run_test(run_int64_large_values_test)
+
+    def test_int64_scalar(self):
+        """Test all_gather with a 0-d int64 tensor that holds a full-width value."""
+        self.distributed_tester.run_test(run_int64_scalar_test)
+
+    def test_int64_non_contiguous_output(self):
+        """Test all_gather of int64 values into transposed (non-contiguous) output tensors."""
+        self.distributed_tester.run_test(run_int64_non_contiguous_output_test)
 
     @pytest.mark.parametrize(
         "dtype",
@@ -266,6 +346,16 @@ class TestAllGather(BaseCollectiveOpTest):
     def test_different_dtypes(self, dtype):
         """Test all_reduce with different data types."""
         self.distributed_tester.run_test(run_different_dtype_test, dtype=dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_fp8_keeps_fractions(self, dtype):
+        """Test all_gather returns fp8 values with a fractional part unchanged."""
+        self.distributed_tester.run_test(run_fp8_fraction_test, dtype=dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+    def test_zero_dim_tensor(self, dtype):
+        """Test all_gather with 0-d tensors."""
+        self.distributed_tester.run_test(run_zero_dim_test, dtype=dtype)
 
     @pytest.mark.parametrize("shape", [(10,), (10, 20), (5, 5, 5), (2, 3, 4, 5)])
     def test_different_shapes_gather(self, shape):

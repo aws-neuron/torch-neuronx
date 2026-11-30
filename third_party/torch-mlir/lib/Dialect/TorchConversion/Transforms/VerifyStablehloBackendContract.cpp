@@ -53,9 +53,10 @@ class VerifyStablehloBackendContractPass
       MLIRContext *context = &getContext();
       ConversionTarget target(*context);
 
-      // Structural operations.
-      target.addDynamicallyLegalOp<ModuleOp, func::FuncOp, func::ReturnOp>(
-          opHasLegalTypes);
+      // Structural operations. func.call keeps an outlined region, for
+      // example an invoke_subgraph body, as one function.
+      target.addDynamicallyLegalOp<ModuleOp, func::FuncOp, func::ReturnOp,
+                                   func::CallOp>(opHasLegalTypes);
 
       target.addLegalDialect<chlo::ChloDialect>();
       target.addLegalDialect<stablehlo::StablehloDialect>();

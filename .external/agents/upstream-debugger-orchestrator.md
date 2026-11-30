@@ -379,20 +379,15 @@ it round-by-round.
 The pr-review subagent has its own skeleton (much shorter):
 
 ```
-You are a /pr-review subagent.
+You are a /pr-review subagent. Run the /pr-review skill.
 
 == Inputs ==
 - PR URL: <PR_URL>
 - Category context: <BATCH_ROOT>/triage.json entry for slug <SLUG>
 
 == Default delivery: PUBLISH ==
-Post the review to the PR via the GitHub Reviews API
-(POST /repos/.../pulls/<N>/reviews, event: "COMMENT"  -  agent-raised
-PRs are self-reviews; APPROVE / REQUEST_CHANGES will 422). One
-top-level body + N inline comments. Severity tags
-(`**[blocker]**` / `**[important]**` / `**[nit]**`) inside the
-[AI review] prefix. See pr-review SKILL.md "Posting the review back
-to GitHub".
+auto post comments. Post one review with event "COMMENT", as the
+pr-review SKILL.md "Review delivery" and "Output" sections define.
 
 == Don't ==
 - Don't push commits or amend the PR description.
@@ -413,13 +408,11 @@ each turn the harness reports completions, for each newly-done NN:
     record completion.json result for NN
     if status == done and pr_url is non-null:
         Agent({
-            subagent_type: pr-review,
+            subagent_type: general-purpose,
             model: "opus",
             run_in_background: true,
-            prompt: <pr_url + "publish the review to the PR via the
-                                GitHub Reviews API (event: COMMENT,
-                                see pr-review SKILL.md 'Posting the
-                                review back to GitHub')">
+            prompt: <pr_url + "Run the /pr-review skill.
+                                auto post comments">
         })
     else:
         update Phase 2.NN task to cancelled/skipped (no PR to review)
@@ -438,25 +431,10 @@ the GitHub Reviews API (`POST /repos/.../pulls/N/reviews`). The
 review is one top-level body plus N inline comments anchored at
 `file:line` in the diff hunk.
 
-The agent-raised PRs in a batch run are **opened by the same account
-that's now reviewing** (the agent), so GitHub will 422 any
-`REQUEST_CHANGES` or `APPROVE` event on those PRs  -  the API blocks
-self-approval and self-request-changes. **Always use `event:
-"COMMENT"`** for orchestrator-driven reviews; surface the verdict
-inside the body text:
-
-| Review finding | Body opening |
-|---|---|
-| No issues, CI clean, code looks good | `**[AI review]** **Looks good**  -  <one-line summary>.` |
-| Style / nit / minor items | `**[AI review]** <one-sentence summary>. <numbered list of nits>` |
-| Substantive issues | `**[AI review]** **Request Changes**  -  <top blocker>. <numbered list with [blocker] / [important] tags>` |
-
-The review body must be concise  -  humans read it on a mobile phone.
-Prefer a short numbered list over prose paragraphs; prefer file:line
-citations over verbal pointers. See the pr-review skill's "Posting
-the review back to GitHub" + "Output Format" sections for the JSON
-payload shape, severity-tag conventions, and the
-`gh api repos/.../pulls/<N>/reviews -X POST --input <file>` invocation.
+The agent-raised PRs are opened by the account that reviews them, so GitHub
+rejects `APPROVE` and `REQUEST_CHANGES` with 422. Always use `event:
+"COMMENT"`. The pr-review skill's "Review delivery" and "Output" sections
+define the body, the inline comments, the severity tags, and the payload.
 
 If the user says **"don't post, just summarize for me"**, override the
 default by passing that instruction explicitly to the pr-review

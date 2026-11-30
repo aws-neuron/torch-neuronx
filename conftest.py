@@ -9,13 +9,23 @@ from pathlib import Path
 
 import pytest
 
-# tests/test_infra and tests/testing check the CI tooling and read files under
-# .github/. A runtime image that ships the test tree without .github (the DLC
-# prunes it) cannot run them. Skip them there. Normal CI keeps .github, so this
-# does nothing in CI.
+# tests/test_infra, tests/testing and tests/tools check the CI tooling and read
+# files under .github/. A runtime image that ships the test tree without .github
+# (the DLC prunes it) cannot run them. Skip them there. Normal CI keeps .github,
+# so this does nothing in CI.
 _REPO_ROOT = Path(__file__).resolve().parent
 _HAS_GITHUB = (_REPO_ROOT / ".github").is_dir()
-_CI_TOOLING_DIRS = (("tests", "test_infra"), ("tests", "testing"))
+_CI_TOOLING_DIRS = (("tests", "test_infra"), ("tests", "testing"), ("tests", "tools"))
+
+# Give each xdist worker its own NEFF cache dir when the runner asks for it. A test that
+# calls _clear_compilation_cache() deletes every NEFF in the dir, which wipes the NEFFs
+# that the other workers staged. The C++ backend reads the variable one time for each
+# process, so set it here, at import, before a test imports torch_neuronx.
+if os.environ.get("TORCH_NEURONX_PER_WORKER_NEFF_CACHE") == "1":
+    _neff_cache_dir = os.environ.get("TORCH_NEURONX_NEFF_CACHE_DIR")
+    _xdist_worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if _neff_cache_dir and _xdist_worker:
+        os.environ["TORCH_NEURONX_NEFF_CACHE_DIR"] = os.path.join(_neff_cache_dir, _xdist_worker)
 
 
 @contextlib.contextmanager
@@ -66,7 +76,7 @@ def _module_auto_compile_patch_scope_factory():
 
 
 def pytest_configure(config):
-    """Register the custom pytest markers.
+    """Register custom markers and cache the distributed-test option.
 
     Args:
         config (pytest.Config): Pytest configuration supplied by pytest for this hook.
@@ -93,7 +103,7 @@ def pytest_configure(config):
     if not _HAS_GITHUB:
         print(
             "conftest: .github/ is absent. Skipping the CI-tooling tests in "
-            "tests/test_infra and tests/testing; they read .github/.",
+            "tests/test_infra, tests/testing and tests/tools; they read .github/.",
             file=sys.stderr,
         )
 
@@ -106,8 +116,8 @@ def pytest_ignore_collect(collection_path, config):
         config (pytest.Config): Pytest configuration for this run.
 
     Returns:
-        bool | None: True to skip tests/test_infra and tests/testing when
-        .github/ is absent. None otherwise, so pytest collects as usual.
+        bool | None: True to skip tests/test_infra, tests/testing and tests/tools
+        when .github/ is absent. None otherwise, so pytest collects as usual.
     """
     if _HAS_GITHUB:
         return None
@@ -483,9 +493,6 @@ def pytest_runtest_setup(item):
         item._original_nrt_stream_config = {
             "TORCH_NEURONX_ENABLE_STREAMS": os.environ.get("TORCH_NEURONX_ENABLE_STREAMS"),
             "TORCH_NEURONX_ENABLE_HOST_CC": os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC"),
-            "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE": os.environ.get(
-                "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"
-            ),
             "NEURON_RT_EXEC_TIMEOUT": os.environ.get("NEURON_RT_EXEC_TIMEOUT"),
         }
         os.environ["TORCH_NEURONX_ENABLE_STREAMS"] = (
@@ -493,13 +500,8 @@ def pytest_runtest_setup(item):
         )
         os.environ["TORCH_NEURONX_ENABLE_HOST_CC"] = "1" if host_cc_enabled else "0"
         if host_cc_enabled:
-            # Package initialization applies these when HostCC is on, but it already
-            # ran with the launch flags, so seed what a HostCC process would have.
-            os.environ["NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"] = "true"
+            # Match the timeout default applied at import.
             os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "300")
-        else:
-            # A true value with HostCC off is rejected at import.
-            os.environ.pop("NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE", None)
         test_func._nrt_stream_config_seeded = True
 
     # Check if we have worker input (running under xdist)

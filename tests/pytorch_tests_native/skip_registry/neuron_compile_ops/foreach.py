@@ -36,7 +36,6 @@ SKIP = [
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_div_neuron_int64",
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_erf_neuron_complex64",
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_erf_neuron_float64",
-    "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_erf_neuron_int64",
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_erfc_neuron_complex64",
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_erfc_neuron_float64",
     "test_neuron_compile_ops.py::TestCompileForeachOpInfoNEURON::test_compile_foreach__foreach_exp_neuron_complex64",

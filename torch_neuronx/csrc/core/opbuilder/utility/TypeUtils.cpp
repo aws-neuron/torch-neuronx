@@ -42,6 +42,15 @@ mlir::Type stringToMlirType(mlir::OpBuilder& builder, const std::string& element
   } else if (element_type == "bf16") {
     return builder.getBF16Type();
   }
+  // Float8 types. Used when a non-contiguous fp8 input (e.g. to aten::_scaled_mm) is made
+  // contiguous on device.
+  else if (element_type == "f8e4m3fn") {
+    return mlir::Float8E4M3FNType::get(builder.getContext());
+  } else if (element_type == "f8e5m2") {
+    return mlir::Float8E5M2Type::get(builder.getContext());
+  } else if (element_type == "f8e8m0fnu") {
+    return mlir::Float8E8M0FNUType::get(builder.getContext());
+  }
   // Complex types
   else if (element_type == "complex<f16>") {
     return mlir::ComplexType::get(builder.getF16Type());

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <torch/csrc/distributed/c10d/Work.hpp>
+#include <utility>
 #include <vector>
 
 #include "torch_neuronx/csrc/c10/neuron/NeuronEvent.h"
@@ -71,6 +72,12 @@ class TensorShelf {
  * 4. When the collective completes, the event signals
  * 5. wait()/isCompleted() check/wait for the event signal
  *
+ * Note: the lifecycle above assumes the operation is a stream op, so the event's position
+ * implies its effects are done. A subclass whose operation completes off-stream
+ * (NeuronP2PWork: the transfers are only posted by its submit op) overrides
+ * recordEndEvent to defer the event and isCompleted to read its own completion
+ * signal.
+ *
  * Design mirrors PyTorch's NCCL WorkNCCL implementation.
  * https://github.com/pytorch/pytorch/blob/0e3e52f5907d215230934aaf36cb18c3f717e6f3/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp#L509
  */
@@ -132,16 +139,22 @@ class NeuronWork : public c10d::Work {
   std::vector<at::Tensor> result() override;
 
   /**
-   * Block until the work completes.
+   * Make the current stream wait for this work.
    *
-   * This is the critical method for FSDP - it ensures the collective
-   * operation has completed before the caller proceeds to use the
-   * output tensors.
+   * Without a timeout, the host returns immediately, except for a barrier, where
+   * the host waits for the current stream. With a timeout or blocking_wait, the
+   * host polls until the work completes or the timeout expires. The timeout counts
+   * from work creation. On a timeout or an error, wait() aborts the work and throws.
    *
    * @param timeout Timeout duration (default: no timeout)
    * @return True if work completed successfully
    */
   bool wait(std::chrono::milliseconds timeout = kNoTimeout) override;
+
+  /**
+   * Make the current stream wait for this work. The host does not wait.
+   */
+  void blockCurrentStream() override { synchronize(); }
 
   /**
    * Return a Future that completes when the work finishes.
@@ -167,7 +180,9 @@ class NeuronWork : public c10d::Work {
    *        Future for retrieval via future.value(). If false (sync collective),
    *        Future is completed with an empty list.
    */
-  void recordEndEvent(at::neuron::NeuronStream* stream = nullptr, bool async_op = true);
+  // Virtual so a Work whose completion is asynchronous can create the future here
+  // but defer completing it (NeuronP2PWork).
+  virtual void recordEndEvent(at::neuron::NeuronStream* stream = nullptr, bool async_op = true);
 
   /**
    * Register this work with output tensors for wait_tensor() support.
@@ -290,6 +305,40 @@ class NeuronWork : public c10d::Work {
   // For watchdog access
   friend class NeuronWatchdog;
 
+ protected:
+  // Called from checkTimeout before the end event is force-completed. A Work that
+  // completes off-stream has already returned from wait(), so its exception is never
+  // read. Override this to report the timeout on a path the caller still sees.
+  virtual void onTimeout() {}
+
+  // Create the future for work
+  // device_aware=false builds a plain CPU future (empty device list), so
+  // markCompleted records no stream event. Required for a Work completed off-stream:
+  // markCompleted then runs on the completing thread, whose current stream has no
+  // relation to the consumer's, so the event it would record is meaningless. Stream
+  // ordering comes from the end event instead. Its then() callbacks see the landed data,
+  // but they must order their own device work.
+  void CreateFuture(at::neuron::NeuronStream& stream, bool device_aware = true);
+  // Resolve the future. Records a stream-sync event only if it was created
+  // device-aware; a CPU future (device_aware=false) records nothing.
+  void MarkFutureComplete(at::neuron::NeuronStream& stream, bool async_op);
+  void markFutureWithError();
+  // Copy future_ and outputs_. After completion, detachStashedTensorShelf() can reset them
+  // on the watchdog thread, so a Work that completes its future later must copy them first.
+  std::pair<c10::intrusive_ptr<c10::ivalue::Future>, std::vector<at::Tensor>> SnapshotFuture();
+  // Complete a copied future with `error`, or with `outputs` when error is null. Return
+  // false if the future is null or already complete.
+  bool CompleteFuture(const c10::intrusive_ptr<c10::ivalue::Future>& future,
+                      std::vector<at::Tensor> outputs, std::exception_ptr error,
+                      at::neuron::NeuronStream& stream);
+  // Stash from any thread. Return false if the watchdog already detached the shelf.
+  bool StashIfAttached(const std::vector<at::Tensor>& tensors) {
+    std::lock_guard<std::mutex> lock(shelf_detach_mutex_);
+    if (!stashed_for_allocator_safety_) return false;
+    stashed_for_allocator_safety_->stash(tensors);
+    return true;
+  }
+
  private:
   // Process group info
   std::string pg_uid_;
@@ -323,6 +372,9 @@ class NeuronWork : public c10d::Work {
   // After detach, work's pointer is null and watchdog owns the shelf exclusively.
   std::unique_ptr<TensorShelf> stashed_for_allocator_safety_;
   mutable std::mutex shelf_detach_mutex_;
+  // Set by the one CompleteFuture() call that completes future_. The watchdog and abort()
+  // from wait() can complete it at the same time.
+  std::atomic<bool> future_claimed_{false};
 
   // Note: exception_ and mutex_ are inherited from c10d::Work base class
 
@@ -338,7 +390,6 @@ class NeuronWork : public c10d::Work {
   // Helper methods
   void checkAndSetException();
   std::string logPrefix() const;
-  void markFutureWithError();
 
  public:
   void handleException();

@@ -61,9 +61,17 @@ class NeuronFXPassState:
 class NeuronFXPass(PassBase):
     """Run an FX pass and optionally save its resulting graph artifact.
 
+    A pass that changes the graph must call ``recompile()`` on the graph module before it
+    returns. The post-AOT pipeline does not recompile between passes.
+
     Args:
         state (NeuronFXPassState, optional): Shared pass state. Defaults to ``None``.
     """
+
+    # Whether the pass also runs on each outlined nested_compile_region body. Each pass
+    # of the post-AOT pipeline sets it: True for a pass that changes only single nodes,
+    # False for a pass that changes the graph inputs or outputs.
+    runs_on_region_bodies: bool | None = None
 
     def __init__(self, state: NeuronFXPassState | None = None):
         super().__init__()

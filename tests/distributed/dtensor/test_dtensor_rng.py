@@ -18,6 +18,7 @@ from tests.utils.neuron_test_utils import get_pytest_worker_index, get_rank_core
 common_distributed.TIMEOUT_OVERRIDE["test_dtensor_shard_normal_produces_distinct_values"] = 300
 common_distributed.TIMEOUT_OVERRIDE["test_dtensor_replicate_normal_produces_distinct_values"] = 300
 common_distributed.TIMEOUT_OVERRIDE["test_plain_tensor_normal_produces_distinct_values"] = 300
+common_distributed.TIMEOUT_OVERRIDE["test_dtensor_shards_distinct_at_large_offset"] = 300
 
 
 class DTensorRNGTest(NeuronDistributedBase, MultiProcessTestCase):
@@ -96,3 +97,33 @@ class DTensorRNGTest(NeuronDistributedBase, MultiProcessTestCase):
             torch.allclose(a, b),
             "Consecutive plain tensor normal_() produced identical values",
         )
+
+    @with_comms
+    def test_dtensor_shards_distinct_at_large_offset(self):
+        """Shards must differ, and replicas must match, once the Philox offset passes 2**31."""
+        torch.manual_seed(42)
+        state = torch.neuron.get_rng_state()
+        state[8:] = torch.tensor([2**31 + 4096], dtype=torch.int64).view(torch.uint8)
+        torch.neuron.set_rng_state(state)
+        mesh = torch.distributed.tensor.init_device_mesh(self.device_type, (self.world_size,))
+        device = torch.device(f"{self.device_type}:{self.rank}")
+
+        for init in (nn.init.normal_, nn.init.trunc_normal_, nn.init.uniform_):
+            sharded = DTensor.from_local(torch.empty(4, 5120, device=device), mesh, [Shard(0)])
+            init(sharded)
+            full = sharded.full_tensor().cpu()
+            self.assertFalse(
+                torch.equal(full[:4], full[4:]),
+                f"{init.__name__} gave identical shards at a large Philox offset",
+            )
+            replicated = DTensor.from_local(
+                torch.empty(4, 5120, device=device), mesh, [Replicate()]
+            )
+            init(replicated)
+            local = replicated._local_tensor
+            gathered = [torch.empty_like(local) for _ in range(self.world_size)]
+            torch.distributed.all_gather(gathered, local)
+            self.assertTrue(
+                torch.equal(gathered[0].cpu(), gathered[1].cpu()),
+                f"{init.__name__} replicas differ",
+            )

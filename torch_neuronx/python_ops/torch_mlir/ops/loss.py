@@ -14,7 +14,6 @@ traced function, branching on a shape comparison resolved at trace time.
 import sys
 
 import torch
-from torch._guards import detect_fake_mode
 from torch._refs.nn.functional import TensorLikeType
 
 from torch_neuronx.python_ops.nki_kernels.bound_check import assert_index_in_bounds
@@ -62,6 +61,17 @@ def nll_loss(
     """
     if input.dim() == 1 and target.dim() == 1 and target.size(0) != 1:
         raise ValueError("For 1D input, 1D target must have size 1")
+    if input.dim() == 1:
+        # torch-mlir breaks on a 1-D input with a 0-d target (chlo.broadcast_select
+        # rank mismatch). Run it as a batch of one. The 1-D output is always 0-d, and
+        # total_weight is the target's weight for every reduction (the 2-D 'none'
+        # reduction reports 0). For a batch of one, 'sum' gives both: its loss is the
+        # single 'none' element and its total_weight is the target's weight.
+        batched = (input.unsqueeze(0), target.reshape(1), weight)
+        out, total = torch.ops.aten.nll_loss_forward(
+            *batched, 2 if reduction == 0 else reduction, ignore_index
+        )
+        return out.reshape(()), total
     return torch.ops.aten.nll_loss_forward(input, target, weight, reduction, ignore_index)
 
 
@@ -687,18 +697,24 @@ def _ce_chunked_bwd_inner(
     valid_col = valid_mask.unsqueeze(-1)
 
     # ── Pass 2: per-chunk gradient ──
-    grad_input = torch.empty_like(input)
+    # Functional ops only: the compile decomposition traces this below functionalization.
+    grad_chunks = []
     for start in range(0, n_classes, chunk_size):
         end = min(start + chunk_size, n_classes)
         chunk = input[:, start:end]
 
         sm = (chunk - lse).exp()
 
-        local_idx = (safe_target - start).clamp(0, end - start - 1)
-        oh = torch.zeros_like(sm)
-        oh.scatter_(1, local_idx.unsqueeze(-1), 1.0)
-        in_chunk = ((safe_target >= start) & (safe_target < end)).to(input.dtype).unsqueeze(-1)
-        oh = oh * in_chunk * valid_col
+        if chunk_size == n_classes:
+            # One chunk covers every class and safe_target is already clamped, so
+            # in_chunk is always 1. Dropping it leaves the scatter as the index's only user.
+            oh = torch.zeros_like(sm).scatter(1, safe_target.unsqueeze(-1), 1.0)
+            oh = oh * valid_col
+        else:
+            local_idx = (safe_target - start).clamp(0, end - start - 1)
+            oh = torch.zeros_like(sm).scatter(1, local_idx.unsqueeze(-1), 1.0)
+            in_chunk = ((safe_target >= start) & (safe_target < end)).to(input.dtype).unsqueeze(-1)
+            oh = oh * in_chunk * valid_col
 
         if label_smoothing > 0.0 and weight is not None:
             nll_g = sample_w * (sm - oh)
@@ -713,9 +729,9 @@ def _ce_chunked_bwd_inner(
             if weight is not None:
                 cg = cg * sample_w
 
-        grad_input[:, start:end] = cg * grad_scale
+        grad_chunks.append((cg * grad_scale).to(input.dtype))
 
-    return grad_input
+    return torch.cat(grad_chunks, dim=1)
 
 
 def _unflatten_spatial(grad_input, orig_shape):
@@ -774,6 +790,30 @@ def _cross_entropy_loss_backward_meta(
 _bwd_schema_lib.impl("cross_entropy_loss_backward", _cross_entropy_loss_backward_meta, "Meta")
 
 
+# ── Mode-visible dispatch ────────────────────────────────────────────────
+# The fused kernels are called through the normal dispatcher below autograd, not through
+# _op_dk(PrivateUse1), which skips the Python key. A TorchDispatchMode (make_fx, the
+# test_meta cross-ref, FLOP counters, SAC) then sees one aten.cross_entropy_loss(_backward)
+# per pass, the same whatever modes are active, and the call still lands on the fused
+# PrivateUse1 kernel.
+
+
+def _fused_cross_entropy_loss(input, target, weight, reduction, ignore_index, label_smoothing):
+    with torch._C._AutoDispatchBelowAutograd():
+        return torch.ops.aten.cross_entropy_loss.default(
+            input, target, weight, reduction, ignore_index, label_smoothing
+        )
+
+
+def _fused_cross_entropy_loss_backward(
+    input, grad_output, target, weight, reduction, ignore_index, label_smoothing
+):
+    with torch._C._AutoDispatchBelowAutograd():
+        return torch.ops.aten.cross_entropy_loss_backward.default(
+            input, grad_output, target, weight, reduction, ignore_index, label_smoothing
+        )
+
+
 # ── Autograd glue ────────────────────────────────────────────────────────
 # Autograd is deliberately not registered via register_autograd_formula or
 # make_autograd_impl: that path keeps an extra reference to the full-vocab logits and
@@ -798,9 +838,8 @@ class _CrossEntropyAutograd(torch.autograd.Function):
         ignore_index,
         label_smoothing,
     ):
-        # _op_dk(PrivateUse1) goes straight to the C++ cached kernel, skipping the
-        # autograd key (this Function IS the autograd) and the DTensor key (handled
-        # in cross_entropy_autograd_privateuse1).
+        # The fused PrivateUse1 kernel is the C++ cached kernel; this Function is the
+        # autograd, and DTensor inputs are handled in cross_entropy_autograd_privateuse1.
         """Run the cached cross-entropy kernel and save backward inputs.
 
         Args:
@@ -818,14 +857,8 @@ class _CrossEntropyAutograd(torch.autograd.Function):
         Note:
             Saves only ``input``, ``target``, and ``weight`` to limit memory use.
         """
-        output = torch.ops.aten.cross_entropy_loss.default._op_dk(
-            torch._C.DispatchKey.PrivateUse1,
-            input,
-            target,
-            weight,
-            reduction,
-            ignore_index,
-            label_smoothing,
+        output = _fused_cross_entropy_loss(
+            input, target, weight, reduction, ignore_index, label_smoothing
         )
         ctx.save_for_backward(input, target, weight)
         ctx.reduction = reduction
@@ -847,9 +880,7 @@ class _CrossEntropyAutograd(torch.autograd.Function):
         """
         input, target, weight = ctx.saved_tensors
 
-        # Same C++ cached path as the forward; requires the schema declared above.
-        grad_input = torch.ops.aten.cross_entropy_loss_backward.default._op_dk(
-            torch._C.DispatchKey.PrivateUse1,
+        grad_input = _fused_cross_entropy_loss_backward(
             input,
             grad_output,
             target,
@@ -876,13 +907,10 @@ def cross_entropy_autograd_privateuse1(*args, **kwargs):
     Returns:
         torch.Tensor: Loss with the appropriate autograd behavior.
 
-    Raises:
-        DataDependentOutputException: If fake-tensor tracing requires an eager graph break.
-
     Note:
         DTensor logits decompose to ``log_softmax`` and ``nll_loss`` for sharded loss processing;
             this branch does not forward ``label_smoothing``. Plain tensors use a memory-lean
-            chunked backward, while fake tensors use the upstream decomposition.
+            chunked backward in eager and in compiled graphs.
     """
     import torch._C
     from torch.distributed.tensor import DTensor, Replicate
@@ -945,16 +973,9 @@ def cross_entropy_autograd_privateuse1(*args, **kwargs):
     label_smoothing = args[5] if len(args) > 5 else 0.0
 
     # No validation here: shapes and static arguments are checked on the cache miss
-    # (see _validate_ce_inputs) and target values are checked inside the graph.
-
-    if detect_fake_mode(input) is not None:
-        # Force a graph break during tracing to run the loss in eager mode, not compiled.
-        # When compiled, the backward keeps the entire (seq_len, vocab_size) tensor, which
-        # exceeds device memory for a large enough vocab_size.
-        # TODO: support the loss in compile mode.
-        from torch._subclasses.fake_tensor import DataDependentOutputException
-
-        raise DataDependentOutputException(torch.ops.aten.cross_entropy_loss.default)
+    # (see _validate_ce_inputs), or by the compile decomposition, and target values are
+    # checked inside the graph. Under fake tensors the fused ops reach the compile
+    # decomposition table, which lowers them to _ce_fwd / _ce_bwd.
 
     # Attach the grad_fn only when the logits need one. A differentiable target or
     # weight is accepted and receives no gradient, matching the previous behaviour.
@@ -964,14 +985,9 @@ def cross_entropy_autograd_privateuse1(*args, **kwargs):
         return _CrossEntropyAutograd.apply(
             input, target, weight, reduction, ignore_index, label_smoothing
         )
-    return torch.ops.aten.cross_entropy_loss.default._op_dk(
-        torch._C.DispatchKey.PrivateUse1,
-        input,
-        target,
-        weight,
-        reduction,
-        ignore_index,
-        label_smoothing,
+    # Below autograd, as before: a differentiable target or weight gets no graph.
+    return _fused_cross_entropy_loss(
+        input, target, weight, reduction, ignore_index, label_smoothing
     )
 
 

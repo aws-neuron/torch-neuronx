@@ -25,7 +25,7 @@ module {
   func.func @test_reduce_scatter_sum_default(%arg0: !torch.vtensor<[8,4,2],f32>) -> !torch.vtensor<[4,4,2],f32> {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1, 2, 3, 4, 5, 6, 7]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8,4,2],f32> -> tensor<8x4x2xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]{{\]}}> : tensor<1x8xi64>, scatter_dimension = 0 : i64, use_global_device_ids}> ({
@@ -44,7 +44,7 @@ module {
   func.func @test_reduce_scatter_sum_non_default(%arg0: !torch.vtensor<[8,4,2],f32>) -> !torch.vtensor<[4,4,2],f32> {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "1"
+    %group = torch.constant.str "[[0, 1, 2, 3, 4, 5, 6, 7]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8,4,2],f32> -> tensor<8x4x2xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]{{\]}}> : tensor<1x8xi64>, scatter_dimension = 0 : i64, use_global_device_ids}> ({

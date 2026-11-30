@@ -41,6 +41,7 @@ from torch_neuronx.compiler import (
     fx_to_stablehlo,
     stablehlo_to_neff,
 )
+from torch_neuronx.kernels.cache_utils import CompilationJob
 
 
 class TinyMLP(nn.Module):
@@ -907,3 +908,66 @@ class TestCompileOnlyDeterminism:
                 fx_to_stablehlo(gm, [x], CompileOptions(target=COMPILE_ONLY_TARGET))._mlir_module
             )
         assert d1 == d2, f"compile-only digest not deterministic: {d1} vs {d2}"
+
+
+@requires_compiler
+class TestCompileDebugDumpsNeedPreservation:
+    """A compile writes its debug dumps only with TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1."""
+
+    @pytest.mark.parametrize("preserve", ["0", "1"])
+    def test_a_compile_that_skips_cleanup(self, tmp_path, monkeypatch, preserve):
+        """What a compile leaves on disk when its process ends before cleanup runs."""
+        monkeypatch.setenv("TORCH_NEURONX_DEBUG_DIR", str(tmp_path))
+        monkeypatch.setenv("TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS", preserve)
+        monkeypatch.setattr(CompilationJob, "cleanup", lambda self: None)
+        opts = CompileOptions(target=COMPILE_ONLY_TARGET)
+
+        with compile_only(opts):
+            x = torch.randn(4, 8)
+            gm = _capture_post_aot_forward(TinyMLP(), x)
+            artifact = fx_to_stablehlo(gm, [x], opts)
+
+        assert artifact.stablehlo
+        job_dir = tmp_path / "torch_neuronx"
+        if preserve == "1":
+            names = {p.parent.name for p in job_dir.rglob("*") if p.is_file()}
+            assert {"fx_graphs", "transformed_fx", "raw", "stablehlo"} <= names
+        else:
+            assert not job_dir.exists(), sorted(str(p) for p in job_dir.rglob("*"))
+
+    @pytest.mark.parametrize("preserve", ["0", "1"])
+    def test_a_failed_pass_keeps_its_error(self, tmp_path, monkeypatch, preserve):
+        """A failed Torch-MLIR pass raises its own error; only preservation keeps its repro."""
+        from torch_mlir import compiler_utils
+
+        import torch_neuronx.neuron_dynamo_backend.fx.fx_transform as fx_transform
+
+        monkeypatch.setenv("TORCH_NEURONX_DEBUG_DIR", str(tmp_path))
+        monkeypatch.setenv("TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS", preserve)
+        real = compiler_utils.run_pipeline_with_repro_report
+
+        def failing_pipeline(module, pipeline, description, enable_ir_printing=False):
+            return real(module, "builtin.module(no-such-pass)", description, enable_ir_printing)
+
+        monkeypatch.setattr(fx_transform, "run_pipeline_with_repro_report", failing_pipeline)
+        opts = CompileOptions(target=COMPILE_ONLY_TARGET)
+
+        with compile_only(opts):
+            x = torch.randn(4, 8)
+            gm = _capture_post_aot_forward(TinyMLP(), x)
+            with pytest.raises(Exception) as excinfo:
+                fx_to_stablehlo(gm, [x], opts)
+
+        chain = []
+        err = excinfo.value
+        while err is not None:
+            chain.append(err)
+            err = err.__cause__ or err.__context__
+        assert any(isinstance(e, compiler_utils.TorchMlirCompilerError) for e in chain), chain
+        assert not any(isinstance(e, FileNotFoundError) for e in chain), chain
+        job_dir = tmp_path / "torch_neuronx"
+        if preserve == "1":
+            repros = list(job_dir.rglob("torch_mlir_error/*.mlir"))
+            assert repros and all(p.stat().st_size > 0 for p in repros)
+        else:
+            assert not job_dir.exists(), sorted(str(p) for p in job_dir.rglob("*"))

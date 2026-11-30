@@ -264,6 +264,25 @@ def run_empty_tensor_test(rank, world_size, kwargs):
     dist.all_gather_coalesced(output_lists, input_tensors)
 
 
+def run_zero_dim_test(rank, world_size, kwargs):
+    """Test all_gather_coalesced with a 0-d tensor and a 1-d tensor."""
+    input_tensors = [
+        torch.tensor(float(rank + 1)).to("neuron"),
+        (torch.ones(3) * rank).to("neuron"),
+    ]
+    output_lists = [
+        [torch.zeros(()).to("neuron") for _ in range(world_size)],
+        [torch.zeros(3).to("neuron") for _ in range(world_size)],
+    ]
+
+    dist.all_gather_coalesced(output_lists, input_tensors)
+
+    for i in range(world_size):
+        assert output_lists[0][i].shape == ()
+        assert output_lists[0][i].cpu().item() == i + 1
+        assert torch.equal(output_lists[1][i].cpu(), torch.ones(3) * i)
+
+
 def run_async_operation_test(rank, world_size, kwargs):
     """Test asynchronous all_gather_coalesced operation."""
     # Create input tensors
@@ -578,6 +597,10 @@ class TestAllGatherCoalesced(BaseCollectiveOpTest):
     def test_empty_tensor(self):
         """Test all_gather_coalesced with empty tensors."""
         self.distributed_tester.run_test(run_empty_tensor_test)
+
+    def test_zero_dim_tensor(self):
+        """Test all_gather_coalesced with a 0-d tensor."""
+        self.distributed_tester.run_test(run_zero_dim_test)
 
     def test_async_operation(self):
         """Test asynchronous all_gather_coalesced operation."""

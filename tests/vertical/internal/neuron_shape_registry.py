@@ -14,7 +14,7 @@ import functools
 import json
 import os
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
@@ -126,16 +126,27 @@ class NeuronShapeRegistry:
     def __len__(self) -> int:
         return sum(len(v) for v in self._entries.values())
 
-    def load_json(self, path: str | Path, source: str | None = None) -> int:
-        """Load from model trace JSON. Source defaults to filename."""
+    def load_json(
+        self,
+        path: str | Path,
+        source: str | None = None,
+        annotate: Callable[[str, dict], dict] | None = None,
+    ) -> int:
+        """Load from model trace JSON. Source defaults to filename.
+
+        ``annotate(op_name, arg_shapes)`` corrects each entry before it is registered.
+        """
         if source is None:
             source = Path(path).stem
         n = 0
         with open(path) as f:
             for entry in json.load(f):
+                arg_shapes = entry["arg_shapes"]
+                if annotate is not None:
+                    arg_shapes = annotate(entry["op_name"], arg_shapes)
                 self.register(
                     op_name=entry["op_name"],
-                    arg_shapes=entry["arg_shapes"],
+                    arg_shapes=arg_shapes,
                     source=source,
                     count=entry.get("count", 1),
                     paths=entry.get("capture_paths", ()),
@@ -226,10 +237,14 @@ class NeuronShapeRegistry:
                     continue
                 # Propagate to write-out variants, and also to .default siblings
                 # for parity with the pre-existing .default fallback.
-                if not _is_write_out_schema(tgt_schema) and not tgt_name.endswith(".default"):
+                is_write_out = _is_write_out_schema(tgt_schema)
+                if not is_write_out and not tgt_name.endswith(".default"):
                     continue
                 for entry in src_entries:
                     if not _entry_compatible_with_schema(entry.arg_shapes, tgt_schema):
+                        continue
+                    # An out= call cannot express an output that output_mask turns off.
+                    if is_write_out and not all(entry.arg_shapes.get("output_mask") or ()):
                         continue
                     for source, count in entry.sources.items():
                         self.register(tgt_name, entry.arg_shapes, source, count, entry.paths)
@@ -416,13 +431,20 @@ _load_defaults()
 # This ensures xdist workers also load the shapes.
 _shape_registry_path = os.environ.get("NEURON_SHAPE_REGISTRY")
 if _shape_registry_path and os.path.exists(_shape_registry_path):
-    SHAPE_REGISTRY.load_json(_shape_registry_path, source="model_trace")
+    # A custom file can lack the scatter index range that the generator writes.
+    from .generate_op_shape_registry import _SCATTER_ANNOTATORS, _annotate
 
-# Register the committed cache-key model shapes. Off by default, so a plain run
-# uses only the hand defaults. The GitHub vertical workflow sets
-# NEURON_CACHE_KEY_SHAPES=1 to test the real model shapes. Nothing else enables
-# them. The shapes live in neuron_shape_defaults_generated.py. Regenerate them
-# with tests/vertical/internal/refresh_cache_key_shapes.py.
+    SHAPE_REGISTRY.load_json(
+        _shape_registry_path,
+        source="model_trace",
+        annotate=functools.partial(_annotate, annotators=_SCATTER_ANNOTATORS),
+    )
+
+# Register the committed cache-key model shapes. Off by default, so a plain pytest
+# run uses only the hand defaults. testing/vertical/run_vertical.py sets
+# NEURON_CACHE_KEY_SHAPES=1 if it is not set, to test the real model shapes. The
+# shapes live in neuron_shape_defaults_generated.py. Regenerate them with
+# tests/vertical/internal/refresh_cache_key_shapes.py.
 if os.environ.get("NEURON_CACHE_KEY_SHAPES", "0") != "0":
     from .neuron_shape_defaults_generated import register_cache_key_shapes
 

@@ -181,6 +181,13 @@ class NeuronSegmentPoolTest : public ::testing::Test {
     mock_session_.reset();
   }
 
+  // Replace the pool with one that cannot split a free block above `cap`.
+  void UseSplitCap(size_t cap) {
+    AllocatorConfig config;
+    config.kMaxSplitSizeBytes = cap;
+    pool_ = std::make_unique<NeuronSegmentPool>(0, config);
+  }
+
   std::unique_ptr<MockNRTSession> mock_session_;
   std::unique_ptr<NeuronSegmentPool> pool_;
   uintptr_t next_addr_ = 0x10000;
@@ -504,6 +511,8 @@ TEST_F(NeuronSegmentPoolTest, EmptyCacheFreesUnusedSegments) {
   pool_->Free(b2);
 
   pool_->EmptyCache();
+  EXPECT_EQ(pool_->GetFreeBlockCount(), 0u);
+  EXPECT_EQ(pool_->GetTotalBlockCount(), 0u);
 }
 
 TEST_F(NeuronSegmentPoolTest, EmptyCacheKeepsActiveSegments) {
@@ -511,6 +520,36 @@ TEST_F(NeuronSegmentPoolTest, EmptyCacheKeepsActiveSegments) {
   pool_->EmptyCache();
   EXPECT_TRUE(active->active);
   pool_->Free(active);
+}
+
+TEST_F(NeuronSegmentPoolTest, EmptyCachePreservesReusableBlocksInActiveSegments) {
+  pool_ = std::make_unique<NeuronSegmentPool>(0, AllocatorConfig{});
+  for (size_t size : {size_t{1024}, pool_->config().kPoolBoundary}) {
+    SCOPED_TRACE(size);
+    Block* active = pool_->Allocate(size);
+    ASSERT_NE(active, nullptr);
+    Block* root = active->root;
+    Block* unused = pool_->Allocate(pool_->config().kMediumSegmentSize);
+    ASSERT_NE(unused, nullptr);
+    pool_->Free(unused);
+
+    pool_->EmptyCache();
+    pool_->EmptyCache();
+    EXPECT_EQ(pool_->GetFreeBlockCount(), 1u);
+    EXPECT_EQ(pool_->GetTotalBlockCount(), 2u);
+    EXPECT_EQ(pool_->GetSnapshotSegments().size(), 1u);
+
+    Block* reused = pool_->Allocate(size);
+    ASSERT_NE(reused, nullptr);
+    EXPECT_EQ(reused->root, root);
+    EXPECT_EQ(pool_->GetSnapshotSegments().size(), 1u);
+
+    pool_->Free(reused);
+    pool_->Free(active);
+    pool_->EmptyCache();
+    EXPECT_EQ(pool_->GetFreeBlockCount(), 0u);
+    EXPECT_EQ(pool_->GetTotalBlockCount(), 0u);
+  }
 }
 
 // ============================================================================
@@ -699,4 +738,96 @@ TEST_F(NeuronSegmentPoolTest, SnapshotContextResolver) {
     }
   }
   EXPECT_TRUE(found_context);
+}
+
+TEST_F(NeuronSegmentPoolTest, DefaultConfigHasNoSplitCap) {
+  EXPECT_EQ(pool_->config().kMaxSplitSizeBytes, SIZE_MAX);
+}
+
+TEST_F(NeuronSegmentPoolTest, SplitCapKeepsLargeFreeBlockWhole) {
+  const size_t MB = 1024 * 1024;
+  UseSplitCap(512 * MB);
+  Block* big = pool_->Allocate(1024 * MB);
+  ASSERT_NE(big, nullptr);
+  pool_->Free(big);
+
+  Block* small = pool_->Allocate(64 * MB);
+  ASSERT_NE(small, nullptr);
+  EXPECT_NE(small->root, big->root);
+  EXPECT_EQ(pool_->GetSnapshotSegments().size(), 2u);
+
+  Block* near = pool_->Allocate(1020 * MB);
+  ASSERT_NE(near, nullptr);
+  EXPECT_EQ(near, big);
+  EXPECT_FALSE(near->is_split());
+  pool_->Free(near);
+  pool_->Free(small);
+}
+
+TEST_F(NeuronSegmentPoolTest, BlockAtCapIsSplittable) {
+  const size_t MB = 1024 * 1024;
+  UseSplitCap(512 * MB);
+  Block* at_cap = pool_->Allocate(pool_->config().kMaxSplitSizeBytes);
+  ASSERT_NE(at_cap, nullptr);
+  Block* root = at_cap->root;
+  pool_->Free(at_cap);
+
+  Block* small = pool_->Allocate(64 * MB);
+  ASSERT_NE(small, nullptr);
+  EXPECT_EQ(small->root, root);
+  EXPECT_EQ(pool_->GetSnapshotSegments().size(), 1u);
+  pool_->Free(small);
+}
+
+TEST_F(NeuronSegmentPoolTest, PredictNrtFailureAfterNrtResource) {
+  const size_t MB = 1024 * 1024;
+  EXPECT_FALSE(pool_->PredictNrtFailure(256 * MB));
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_allocate(_, _, 256 * MB, _, _))
+      .WillOnce(Return(NRT_RESOURCE))
+      .RetiresOnSaturation();
+  EXPECT_THROW(pool_->Allocate(256 * MB), torch_neuronx::ExecutionRuntimeException);
+
+  EXPECT_TRUE(pool_->PredictNrtFailure(256 * MB));
+  EXPECT_TRUE(pool_->PredictNrtFailure(512 * MB));
+  EXPECT_FALSE(pool_->PredictNrtFailure(128 * MB));
+  EXPECT_FALSE(pool_->PredictNrtFailure(1024));
+
+  Block* smaller = pool_->Allocate(128 * MB);
+  ASSERT_NE(smaller, nullptr);
+  EXPECT_TRUE(pool_->PredictNrtFailure(256 * MB));
+
+  Block* larger = pool_->Allocate(300 * MB);
+  ASSERT_NE(larger, nullptr);
+  EXPECT_FALSE(pool_->PredictNrtFailure(256 * MB));
+  pool_->Free(larger);
+  pool_->Free(smaller);
+}
+
+TEST_F(NeuronSegmentPoolTest, PredictNrtFailureUsesFreeBlocks) {
+  const size_t MB = 1024 * 1024;
+  UseSplitCap(512 * MB);
+  Block* big = pool_->Allocate(800 * MB);
+  ASSERT_NE(big, nullptr);
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_allocate(_, _, 700 * MB, _, _))
+      .WillOnce(Return(NRT_RESOURCE))
+      .RetiresOnSaturation();
+  EXPECT_THROW(pool_->Allocate(700 * MB), torch_neuronx::ExecutionRuntimeException);
+  pool_->Free(big);
+
+  EXPECT_FALSE(pool_->PredictNrtFailure(790 * MB));
+  EXPECT_TRUE(pool_->PredictNrtFailure(750 * MB));
+  EXPECT_EQ(pool_->GetFreeBlockCount(), 1u);
+}
+
+TEST_F(NeuronSegmentPoolTest, EmptyCacheClearsNrtFailurePrediction) {
+  const size_t MB = 1024 * 1024;
+  pool_->Free(pool_->Allocate(64 * MB));
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_allocate(_, _, 256 * MB, _, _))
+      .WillOnce(Return(NRT_RESOURCE))
+      .RetiresOnSaturation();
+  EXPECT_THROW(pool_->Allocate(256 * MB), torch_neuronx::ExecutionRuntimeException);
+  EXPECT_TRUE(pool_->PredictNrtFailure(256 * MB));
+
+  pool_->EmptyCache();
+  EXPECT_FALSE(pool_->PredictNrtFailure(256 * MB));
 }

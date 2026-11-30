@@ -37,3 +37,13 @@ class TestSelectScatterDecompositionE2E:
             neuron_out = compiled_fn(x.to("neuron"), src.to("neuron"))
 
         torch.testing.assert_close(neuron_out.cpu(), cpu_out, rtol=tol, atol=tol)
+
+    def test_select_scatter_src_dtype_differs(self):
+        """A src with another dtype is cast to the dtype of the input, as in eager."""
+        x = torch.randn(1, 10)
+
+        def fn(t):
+            return torch.select_scatter(t, torch.tensor([7], device=t.device), 1, 0)
+
+        neuron_out = torch.compile(fn, backend="neuron")(x.to("neuron"))
+        torch.testing.assert_close(neuron_out.cpu(), fn(x))

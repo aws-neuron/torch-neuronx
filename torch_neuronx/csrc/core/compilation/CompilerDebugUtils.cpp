@@ -6,6 +6,7 @@
 #include <functional>
 
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/StringUtils.h"
 
 namespace at::neuron::debug {
@@ -17,10 +18,7 @@ constexpr const char* kDumpDirEnvVar = "TORCH_NEURONX_DUMP";
 
 }  // namespace
 
-bool IsDumpEnabled() {
-  const char* val = std::getenv(kDumpHloPbEnvVar);
-  return val && std::string(val) == "1";
-}
+bool IsDumpEnabled() { return utils::GetEnv(kDumpHloPbEnvVar) == "1"; }
 
 void DumpIRDetails(const std::vector<uint8_t>& hlo_bytes, const CompilationConfig& config,
                    const std::string& ir_type, const std::string& cache_key,
@@ -33,8 +31,7 @@ void DumpIRDetails(const std::vector<uint8_t>& hlo_bytes, const CompilationConfi
     return;
   }
 
-  const char* dump_dir_env = std::getenv(kDumpDirEnvVar);
-  std::string dump_dir = dump_dir_env ? dump_dir_env : "/tmp";
+  std::string dump_dir = utils::GetEnv(kDumpDirEnvVar).value_or("/tmp");
   dump_dir += "/tn_op_dumps";
 
   std::string simplified_cache =

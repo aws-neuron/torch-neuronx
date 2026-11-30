@@ -134,6 +134,37 @@ class TestCppDispatchRegistration:
             ("preprocess", torch.int32),
         ]
 
+    def test_broadcast_fn_reaches_register_neuron_op(self, monkeypatch):
+        from torch_neuronx.python_ops.torch_mlir import operation_registry, registry
+
+        calls = []
+        monkeypatch.setattr(_C, "_register_neuron_op", lambda *args, **kwargs: calls.append(kwargs))
+        monkeypatch.setattr(operation_registry, "_PENDING_OPERATIONS", [])
+        monkeypatch.setattr(registry, "_TORCH_MLIR_REGISTRY", dict(registry._TORCH_MLIR_REGISTRY))
+
+        def handler(x, dim, index, *, sparse_grad=False):
+            return None
+
+        @operation_registry.register_aten("aten::gather", broadcast_fn=handler)
+        def _test_gather(x, dim, index, *, sparse_grad=False):
+            return torch.gather(x, dim, index)
+
+        operation_registry.finalize_registrations_cpp()
+        [broadcast_fn] = [kwargs.get("broadcast_fn") for kwargs in calls]
+        # C++ calls the handler also inside a torch.compile region, so Dynamo must skip it.
+        assert broadcast_fn.__wrapped__ is handler
+        assert broadcast_fn._torchdynamo_disable
+
+    def test_broadcast_fn_needs_dispatch_registration(self):
+        from torch_neuronx.python_ops.torch_mlir.operation_registry import register_aten
+
+        with pytest.raises(ValueError, match="broadcast_fn needs dispatch registration"):
+            register_aten(
+                "aten::_test_broadcast_fn_alone",
+                broadcast_fn=lambda *args, **kwargs: None,
+                skip_dispatch_registration=True,
+            )
+
     # register_aten takes no **kwargs sink, so an unknown flag is an import-time
     # TypeError rather than a silent no-op. Swallowed, a dropped or misspelled
     # preprocessing leaves it None: the op takes the plain-kernel path, the factory
@@ -157,6 +188,48 @@ class TestCppDispatchRegistration:
 
         with pytest.raises(ValueError, match="must be a Preprocessing member"):
             register_aten("aten::_test_bad_preprocessing", preprocessing=bad_value)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"static_argnames": ("output_size",), "preprocessing": None},
+            {"static_argnames": ("output_size",), "preprocessing": "SHAPE_ONLY"},
+            {"static_argnames": (), "preprocessing": "VALUE_DEPENDENT"},
+        ],
+        ids=["no-preprocessing", "shape-only", "not-static"],
+    )
+    def test_cache_if_set_argnames_needs_value_dependent_static_arg(self, kwargs):
+        """A cache_if_set name that is not a static arg of a VALUE_DEPENDENT op is rejected."""
+        from torch_neuronx.python_ops.torch_mlir.operation_registry import (
+            Preprocessing,
+            register_aten,
+        )
+
+        mode = kwargs["preprocessing"]
+        kwargs = {**kwargs, "preprocessing": mode and Preprocessing[mode]}
+        with pytest.raises(ValueError, match="cache_if_set_argnames"):
+            register_aten(
+                "aten::_test_cache_if_set", cache_if_set_argnames=("output_size",), **kwargs
+            )
+
+    def test_cache_if_set_argnames_must_name_a_parameter(self):
+        """A misspelled cache_if_set name fails at registration, not as a silent cache miss."""
+        from torch_neuronx.python_ops.torch_mlir.operation_registry import (
+            _PENDING_OPERATIONS,
+            Preprocessing,
+            register_aten,
+        )
+
+        decorator = register_aten(
+            "aten::_test_cache_if_set",
+            static_argnames=("outputsize",),
+            preprocessing=Preprocessing.VALUE_DEPENDENT,
+            cache_if_set_argnames=("outputsize",),
+        )
+        pending = len(_PENDING_OPERATIONS)
+        with pytest.raises(ValueError, match="not parameters"):
+            decorator(lambda repeats, output_size=None: None)
+        assert len(_PENDING_OPERATIONS) == pending
 
 
 # ============================================================================

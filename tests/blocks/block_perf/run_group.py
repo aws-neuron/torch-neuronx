@@ -16,9 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from persistent_goldens import PersistentGoldenError, PersistentMfuGoldens
+from persistent_goldens import MFU_STATISTICS, PersistentGoldenError, PersistentMfuGoldens
 
 MFU_GATE_FAILURE_MARKER = "FAILED: MFU regression:"
+STEP_TIME_GATE_FAILURE_MARKER = "FAILED: step time regression:"
+NANOCHAT_CLONE_ENV = "NANOCHAT_CLONE_DIR"
+NANOCHAT_DEFAULT_CLONE = "/opt/nanochat"
+NANOCHAT_DEFAULT_REF = "origin/optimized_b"
 MFU_RETRY_DELAY_SECONDS = 60
 CACHE_ENV_DIRS = {
     "TORCH_NEURONX_HLO_CACHE_DIR": "hlo",
@@ -33,6 +37,10 @@ MFU_GATE_VALUES_RE = re.compile(r"Perf gate: MFU ([0-9]+(?:\.[0-9]+)?)% >= ([0-9
 MFU_GATE_FAILURE_VALUES_RE = re.compile(
     r"FAILED: MFU regression: ([0-9]+(?:\.[0-9]+)?)% < " r"([0-9]+(?:\.[0-9]+)?)% minimum"
 )
+STEP_TIME_GATE_RE = re.compile(
+    r"(?:Perf gate: step time ([0-9]+(?:\.[0-9]+)?) ms <= |"
+    r"FAILED: step time regression: ([0-9]+(?:\.[0-9]+)?) ms > )([0-9]+(?:\.[0-9]+)?) ms"
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,31 @@ class TestRunResult:
     output: str = ""
     mfu: float | None = None
     gate: float | None = None
+    step_ms: float | None = None
+    max_step_ms: float | None = None
+    returncode: int = 1
+    timed_out: bool = False
+
+    def _gate_failed(self, marker):
+        return (
+            not self.timed_out
+            and self.returncode == 1
+            and not self.passed
+            and marker in self.output
+        )
+
+    @property
+    def mfu_gate_failed(self):
+        return self._gate_failed(MFU_GATE_FAILURE_MARKER)
+
+    @property
+    def step_time_gate_failed(self):
+        return self._gate_failed(STEP_TIME_GATE_FAILURE_MARKER)
+
+    def attempt(self):
+        if self.step_ms is not None or self.max_step_ms is not None:
+            return {"passed": self.passed, "step_ms": self.step_ms, "max_step_ms": self.max_step_ms}
+        return {"passed": self.passed, "mfu": self.mfu, "gate": self.gate}
 
 
 def get_mfu_threshold(test, platform, mfu_key="mfu"):
@@ -50,10 +83,25 @@ def get_mfu_threshold(test, platform, mfu_key="mfu"):
     return float(platform_mfu["threshold"])
 
 
+def get_step_time_threshold(test, platform):
+    platform_gate = test.get("step_time", {}).get(platform)
+    if not platform_gate or "threshold_ms" not in platform_gate:
+        raise ValueError(
+            f"Missing step time threshold for test '{test['id']}' on platform '{platform}'"
+        )
+    return float(platform_gate["threshold_ms"])
+
+
 def validate_mfu_thresholds(tests, platform, mfu_key="mfu"):
     missing = []
     for test in tests:
-        if test.get("skip") or test.get("runner", "torchrun") != "torchrun":
+        runner = test.get("runner", "torchrun")
+        if test.get("skip") or runner not in ("torchrun", "nanochat"):
+            continue
+        if runner == "nanochat":
+            platform_gate = test.get("step_time", {}).get(platform)
+            if not platform_gate or "threshold_ms" not in platform_gate:
+                missing.append(f"{test['id']}/{platform} (step_time)")
             continue
         platform_mfu = test.get(mfu_key, {}).get(platform)
         if not platform_mfu or "threshold" not in platform_mfu:
@@ -72,6 +120,8 @@ def build_command(
     mfu_threshold_multiplier=1.0,
     output_dir=Path("outputs"),
     mfu_key="mfu",
+    nanochat_dir=None,
+    nanochat_sha="unknown",
 ):
     runner = test.get("runner", "torchrun")
 
@@ -95,6 +145,8 @@ def build_command(
             "--save_results",
             "--output_file",
             str(output_dir / f"{test['id']}.json"),
+            "--mfu-statistic",
+            MFU_STATISTICS[mfu_key],
         ]
         if not skip_mfu_threshold:
             effective = get_mfu_threshold(test, platform, mfu_key) * mfu_threshold_multiplier
@@ -145,19 +197,92 @@ def build_command(
             str(output_dir / f"{test['id']}.json"),
         ]
 
+    elif runner == "nanochat":
+        if nanochat_dir is None:
+            raise ValueError(f"Test '{test['id']}' needs a nanochat source directory")
+        cmd = [
+            "torchrun",
+            "--standalone",
+            f"--nproc-per-node={test['nproc']}",
+            "tests/blocks/block_perf/nanochat_pretrain.py",
+            "--nanochat-dir",
+            str(nanochat_dir),
+            "--nanochat-sha",
+            nanochat_sha,
+            "--depth",
+            str(test["depth"]),
+            "--device-batch-size",
+            str(test["device_batch_size"]),
+            "--grad-accum-steps",
+            str(test["grad_accum_steps"]),
+            "--seq-len",
+            str(test["seq_len"]),
+            "--steps",
+            str(test["steps"]),
+            "--measure-from",
+            str(test["measure_from"]),
+            "--output_file",
+            str(output_dir / f"{test['id']}.json"),
+        ]
+        if not skip_mfu_threshold:
+            # A multiplier below 1.0 loosens the gate, so it increases the step time limit.
+            effective = get_step_time_threshold(test, platform) / mfu_threshold_multiplier
+            cmd.extend(["--max-step-ms", f"{effective:.3f}"])
+        return cmd
+
     else:
         return None
 
 
-def _test_run_result(passed: bool, output: str) -> TestRunResult:
+def export_nanochat_source(test, destination):
+    """Export the nanochat ref from the image clone into destination. Return the commit SHA.
+
+    git archive only reads the clone, so a read-only /opt/nanochat works and no network is used.
+    """
+    clone = os.environ.get(NANOCHAT_CLONE_ENV) or test.get("nanochat_clone", NANOCHAT_DEFAULT_CLONE)
+    ref = test.get("nanochat_ref", NANOCHAT_DEFAULT_REF)
+    git = ["git", "-c", "safe.directory=*", "-C", clone]
+    sha = subprocess.run(
+        [*git, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    destination.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.Popen([*git, "archive", sha], stdout=subprocess.PIPE)
+    extract = subprocess.run(["tar", "-x", "-C", str(destination)], stdin=archive.stdout)
+    archive.stdout.close()
+    if archive.wait() or extract.returncode:
+        raise RuntimeError(f"Cannot export {ref} ({sha}) from {clone} to {destination}")
+    print(f"[{test['id']}] nanochat {ref} = {sha} (clone {clone})", flush=True)
+    return sha
+
+
+def _test_run_result(
+    passed: bool, output: str, returncode: int = 1, timed_out: bool = False
+) -> TestRunResult:
+    step_match = STEP_TIME_GATE_RE.search(output)
+    if step_match is not None:
+        return TestRunResult(
+            passed=passed,
+            output=output,
+            step_ms=float(step_match.group(1) or step_match.group(2)),
+            max_step_ms=float(step_match.group(3)),
+            returncode=returncode,
+            timed_out=timed_out,
+        )
     match = MFU_GATE_VALUES_RE.search(output) or MFU_GATE_FAILURE_VALUES_RE.search(output)
     if match is None:
-        return TestRunResult(passed=passed, output=output)
+        return TestRunResult(
+            passed=passed, output=output, returncode=returncode, timed_out=timed_out
+        )
     return TestRunResult(
         passed=passed,
         output=output,
         mfu=float(match.group(1)),
         gate=float(match.group(2)),
+        returncode=returncode,
+        timed_out=timed_out,
     )
 
 
@@ -170,13 +295,35 @@ def run_test(
     output_dir=Path("outputs"),
     mfu_key="mfu",
 ):
+    if test.get("runner") == "nanochat":
+        with tempfile.TemporaryDirectory(prefix="nanochat-src-") as source_root:
+            nanochat_dir = Path(source_root) / "nanochat"
+            try:
+                sha = export_nanochat_source(test, nanochat_dir)
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                print(f"[{test['id']}] ERROR: cannot prepare the nanochat source: {exc}")
+                return TestRunResult(passed=False)
+            cmd = build_command(
+                test,
+                platform,
+                skip_mfu_threshold,
+                mfu_threshold_multiplier,
+                output_dir,
+                mfu_key,
+                nanochat_dir=nanochat_dir,
+                nanochat_sha=sha,
+            )
+            return _run_command(test, cmd, test.get("timeout", timeout), test.get("env", {}))
     cmd = build_command(
         test, platform, skip_mfu_threshold, mfu_threshold_multiplier, output_dir, mfu_key
     )
     if cmd is None:
         print(f"[{test['id']}] ERROR: unknown runner '{test.get('runner')}'")
         return TestRunResult(passed=False)
+    return _run_command(test, cmd, timeout)
 
+
+def _run_command(test, cmd, timeout, extra_env=None):
     print(f"\n{'='*60}")
     print(f"[{test['id']}] Starting")
     print(f"[{test['id']}] {' '.join(cmd)}")
@@ -186,6 +333,7 @@ def run_test(
     output_lines = []
     proc = subprocess.Popen(
         cmd,
+        env={**os.environ, **extra_env} if extra_env else None,
         start_new_session=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -208,7 +356,7 @@ def run_test(
         proc.wait()
         relay_thread.join()
         print(f"\n[{test['id']}] TIMEOUT after {timeout}s")
-        return _test_run_result(False, "".join(output_lines))
+        return _test_run_result(False, "".join(output_lines), proc.returncode, timed_out=True)
 
     relay_thread.join()
     elapsed = time.time() - start
@@ -217,7 +365,15 @@ def run_test(
         print(f"\n[{test['id']}] PASSED ({elapsed:.1f}s)")
     else:
         print(f"\n[{test['id']}] FAILED (exit code {proc.returncode}, {elapsed:.1f}s)")
-    return _test_run_result(passed, "".join(output_lines))
+    return _test_run_result(passed, "".join(output_lines), proc.returncode)
+
+
+def _gate_value(result, runner, limit=False):
+    if runner == "nanochat":
+        value = result.max_step_ms if limit else result.step_ms
+    else:
+        value = result.gate if limit else result.mfu
+    return "unknown" if value is None else f"{value:.2f}"
 
 
 def run_both_modes(argv, output_dir, hostcc_advisory=False):
@@ -234,8 +390,6 @@ def run_both_modes(argv, output_dir, hostcc_advisory=False):
             env = os.environ.copy()
             env["TORCH_NEURONX_ENABLE_STREAMS"] = "1"
             env["TORCH_NEURONX_ENABLE_HOST_CC"] = enabled
-            if enabled == "0":
-                env.pop("NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE", None)
             for variable, directory in CACHE_ENV_DIRS.items():
                 root = env.get(variable) or str(Path(cache_root) / directory)
                 if "://" in root:
@@ -321,6 +475,8 @@ def main():
         parser.error("--hostcc-advisory requires --both-modes")
     if args.refresh_persistent_goldens and args.skip_mfu_threshold:
         parser.error("--refresh-persistent-goldens requires MFU threshold enforcement")
+    if args.refresh_persistent_goldens and args.mfu_threshold_multiplier != 1.0:
+        parser.error("--refresh-persistent-goldens requires --mfu-threshold-multiplier 1.0")
     if args.both_modes:
         sys.exit(run_both_modes(sys.argv[1:], args.output_dir, args.hostcc_advisory))
     hostcc = os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC") == "1"
@@ -347,12 +503,21 @@ def main():
         golden_store.apply()
 
     results = []
+    advisory_failures = set()
+    test_statuses = []
+    first_attempt_results = {}
     for test in tests:
         if test.get("skip"):
             reason = test.get("skip_reason", "")
             suffix = f" — {reason}" if reason else ""
             print(f"\n[{test['id']}] SKIPPED{suffix}")
             continue
+        advisory_reason = test.get("mfu_hostcc_advisory", {}).get(args.platform) if hostcc else None
+        if advisory_reason:
+            print(
+                f"::warning::{test['id']} MFU is advisory: {advisory_reason}. "
+                "Execution errors remain strict. Golden refresh is disabled for this test."
+            )
         result = run_test(
             test,
             args.platform,
@@ -362,22 +527,24 @@ def main():
             args.output_dir,
             mfu_key,
         )
-        should_retry = (
-            test.get("runner", "torchrun") == "torchrun"
-            and not args.skip_mfu_threshold
-            and not result.passed
-            and MFU_GATE_FAILURE_MARKER in result.output
+        first_attempt_results[test["id"]] = result.passed and not advisory_reason
+        attempts = [result.attempt()]
+        runner = test.get("runner", "torchrun")
+        label = {"torchrun": "MFU", "nanochat": "STEP TIME"}.get(runner)
+        gate_failed = (
+            result.step_time_gate_failed if runner == "nanochat" else result.mfu_gate_failed
         )
+        should_retry = label is not None and not args.skip_mfu_threshold and gate_failed
         if should_retry:
-            first_mfu = "unknown" if result.mfu is None else f"{result.mfu:.2f}"
-            gate = "unknown" if result.gate is None else f"{result.gate:.2f}"
+            first_mfu = _gate_value(result, runner)
+            gate = _gate_value(result, runner, limit=True)
             print(
-                f"=== MFU RETRY {test['id']}: attempt 1 gave {first_mfu}, "
+                f"=== {label} RETRY {test['id']}: attempt 1 gave {first_mfu}, "
                 f"gate {gate}, retrying once ==="
             )
             if MFU_RETRY_DELAY_SECONDS > 0:
                 print(
-                    f"=== MFU RETRY {test['id']}: wait {MFU_RETRY_DELAY_SECONDS:.0f}s "
+                    f"=== {label} RETRY {test['id']}: wait {MFU_RETRY_DELAY_SECONDS:.0f}s "
                     "before attempt 2 ==="
                 )
                 time.sleep(MFU_RETRY_DELAY_SECONDS)
@@ -393,24 +560,50 @@ def main():
                 args.output_dir,
                 mfu_key,
             )
-            second_mfu = "unknown" if result.mfu is None else f"{result.mfu:.2f}"
+            second_mfu = _gate_value(result, runner)
             verdict = "passed" if result.passed else "failed"
             print(
-                f"=== MFU RETRY {test['id']}: attempt 2 gave {second_mfu}, "
+                f"=== {label} RETRY {test['id']}: attempt 2 gave {second_mfu}, "
                 f"gate {gate}, {verdict} ==="
             )
+            attempts.append(result.attempt())
+        advisory_failure = bool(advisory_reason) and should_retry and result.mfu_gate_failed
+        if advisory_failure:
+            advisory_failures.add(test["id"])
+            print(f"::warning::{test['id']} failed its MFU gate after retry: {advisory_reason}")
+        test_statuses.append(
+            {
+                "id": test["id"],
+                "passed": result.passed,
+                "advisory_failure": advisory_failure,
+                "advisory_reason": advisory_reason,
+                "attempts": attempts,
+            }
+        )
         results.append((test["id"], result.passed))
 
+    (args.output_dir / "mfu-status.json").write_text(
+        json.dumps(
+            {
+                "platform": args.platform,
+                "mode": "hostcc" if hostcc else "streams",
+                "tests": test_statuses,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     # Summary
     print(f"\n{'='*60}")
     print(f"SUMMARY: {sum(p for _, p in results)}/{len(results)} passed")
     for tid, passed in results:
-        print(f"  [{'PASS' if passed else 'FAIL'}] {tid}")
+        status = "PASS" if passed else "ADVISORY" if tid in advisory_failures else "FAIL"
+        print(f"  [{status}] {tid}")
     print(f"{'='*60}")
 
     if args.refresh_persistent_goldens:
         try:
-            golden_store.refresh(args.output_dir, dict(results))
+            golden_store.refresh(args.output_dir, first_attempt_results)
         except PersistentGoldenError as exc:
             message = f"Persistent golden refresh failed (non-fatal): {exc}"
             print(f"::warning::{message}")
@@ -418,7 +611,7 @@ def main():
             # A missed write only lets the cache TTL lapse; readers then use the
             # checked-in seed, so gating never becomes weaker than that policy.
 
-    if not all(p for _, p in results):
+    if any(not passed and tid not in advisory_failures for tid, passed in results):
         sys.exit(1)
 
 

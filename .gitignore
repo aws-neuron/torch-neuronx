@@ -90,3 +90,7 @@ tests/huggingface/configs/huggingface/CausalLM/locks/
 
 # Agent scratch directory - skills write temporary evidence under agent_space/.
 agent_space/
+
+# Pre-compiled packs (built by python -m torch_neuronx.precompiled.build)
+torch_neuronx/precompiled/packs/
+torch_neuronx/precompiled/packs.stamp

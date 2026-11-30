@@ -79,6 +79,7 @@ class CompilationCache {
   //   - callback(true, "") on success, kernel.HasCachedNeff() == true
   //   - callback(false, error_msg) on failure
   //   - Invoked exactly once, synchronously (cache hit) or from another thread
+  // Keep kernel_execution alive until its callback returns.
   //
   // The backend is selected at construction time:
   //   - NEURON_COMPILE_SERVICE=0 → LocalCompilationBackend
@@ -196,6 +197,19 @@ class CompilationCache {
   // with no compile step, for example through put_neff_cache().
   void RegisterPersistentKeyHint(const std::string& base_key, const std::string& persistent_key);
 
+  // Puts a pre-compiled NEFF in the in-memory cache and records its hint. Thread-safe.
+  //
+  // Call this only when a caller writes a NEFF with no compile step, for example through
+  // put_neff_cache(). The in-memory entry keeps the NEFF available to this process after
+  // another process clears the on-disk cache.
+  void StageNeff(const std::string& base_key, const std::string& persistent_key,
+                 std::vector<uint8_t> neff_bytes);
+
+  // Puts the NEFF of a key with no IR in the in-memory cache, through its key hint.
+  // Returns false when the NEFF is not available without the IR.
+  // Loads no WLO sidecar, so used only for eager kernels. Thread-safe.
+  bool LoadNeffWithoutIr(const CompilationCacheKey& key);
+
  protected:
   // Continue an async request after it finds a pending compilation.
   void ContinuePendingCompilationAsync(
@@ -205,6 +219,24 @@ class CompilationCache {
  private:
   friend class CompilationCacheTestPeer;
 
+  using PendingPromise = std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>>;
+  using PendingCallback =
+      std::function<void(const std::shared_ptr<CacheEntry>&, const std::string&)>;
+
+  // Set before concurrent requests. Clear after all submitters join.
+  std::function<void()> async_owner_enqueue_hook_for_testing_;
+
+  // Hold cache_mutex_ until the owner enters the queue, before any waiter can observe the entry.
+  PendingPromise RegisterPendingCompilationLocked(
+      const std::string& cache_key, uint64_t owner_op_id,
+      const std::function<void(PendingPromise)>& enqueue_owner);
+  void CheckPendingOwnerLocked(const std::string& cache_key, const PendingPromise& promise) const;
+  // A failure with memoize_failure false reports the error but leaves no cache entry,
+  // so a later request for this key can compile again.
+  bool CompletePendingCompilation(const CompilationCacheKey& key, const PendingPromise& promise,
+                                  const std::shared_ptr<CacheEntry>& entry,
+                                  const std::string& error, bool memoize_failure = true);
+
   // Returns the persistent key. A key with no IR reads persistent_key_hints_ first,
   // because it cannot derive a content-addressed name. The caller must hold cache_mutex_.
   std::string ResolvePersistentKeyLocked(const CompilationCacheKey& key) const;
@@ -212,6 +244,14 @@ class CompilationCache {
   // The caller must hold cache_mutex_ in exclusive mode.
   void RecordPersistentKeyHintLocked(const std::string& base_key,
                                      const std::string& persistent_key);
+
+  // Returns the persistent key of a key with no IR from its on-disk hint, or an empty
+  // string. The caller must not hold cache_mutex_, because this reads the disk.
+  std::string ReadPersistentKeyHint(const CompilationCacheKey& key) const;
+
+  // Writes the on-disk hint of a key whose IR gives its persistent key. The caller must
+  // not hold cache_mutex_, because this writes the disk.
+  void WritePersistentKeyHint(const CompilationCacheKey& key, const std::string& persistent_key);
 
   // Main cache storage and synchronization.
   mutable std::shared_mutex cache_mutex_;
@@ -221,9 +261,12 @@ class CompilationCache {
   struct PendingCompilation {
     std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> promise;
     std::shared_future<std::shared_ptr<CacheEntry>> future;
+    std::vector<PendingCallback> callbacks;
+    uint64_t owner_op_id;  // op_id of the op that compiles this key, for waits_on_op_id
 
-    explicit PendingCompilation(std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> p)
-        : promise(std::move(p)), future(promise->get_future().share()) {}
+    explicit PendingCompilation(std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> p,
+                                uint64_t owner = 0)
+        : promise(std::move(p)), future(promise->get_future().share()), owner_op_id(owner) {}
   };
   std::unordered_map<std::string, PendingCompilation> pending_compilations_;
 
@@ -265,6 +308,13 @@ class CompilationCache {
   // NEFF (distinct file extension). Lets a cross-process WLO cache hit recover the weight-layout
   // transforms instead of silently running the relaid NEFF with none. Null when caching disabled.
   std::unique_ptr<PersistentCacheBackend> wrapped_hlo_cache_;
+
+  // On-disk persistent_key_hints_, next to the NEFFs. Each file maps one (compile key,
+  // compiler config) pair to a persistent key, so a new process resolves the NEFF of a key
+  // with no IR. A compile key changes whenever its IR can change: an eager key carries
+  // global_version_hash(), and a torch.compile key is a hash of its IR. Null unless
+  // TORCH_NEURONX_HLO_CACHE=read_hint.
+  std::unique_ptr<PersistentCacheBackend> hint_cache_;
 
   // Compilation backend (local per-rank or shared service)
   std::unique_ptr<CompilationBackend> backend_;
@@ -317,23 +367,23 @@ class CompilationCache {
   bool CheckInMemoryCacheAndPending(const CompilationCacheKey& key,
                                     const CompilableKernelExecution& kernel_execution);
 
-  // Checks both in-memory and persistent cache if enabled, coordinates compilation work across
-  // threads. The persistent_cache_key is computed internally and returned via output parameter for
-  // reuse in subsequent Put operations.
+  // Checks caches and coordinates compilation across threads.
   //
   // Args:
   //   cache_key: Unique identifier for the compilation unit
   //   kernel_execution: Execution context to receive cached NEFF on hit
   //   stream_id: Stream identifier for logging
-  //   persistent_cache_key: Output parameter to receive computed persistent key.
-  //                         Pass nullptr if the key is not needed.
+  //   enqueue_owner: Queues an async owner under cache_mutex_ on a miss.
+  //                  Leave empty for synchronous compilation.
   //
   // Returns:
   //   true if cache hit or pending compilation (caller should not compile)
-  //   false if cache miss (caller should compile)
+  //   false if cache miss (owner queued, or caller should compile synchronously)
   bool CheckCacheAndCoordinateWork(const CompilationCacheKey& key,
                                    const CompilableKernelExecution& kernel_execution,
-                                   uint32_t stream_id);
+                                   uint32_t stream_id,
+                                   const std::function<void(PendingPromise)>& enqueue_owner = {},
+                                   PendingPromise* owner_promise = nullptr);
 
   // Waits for another thread's pending compilation to complete.
   // Blocks until the compilation result is available, then sets NEFF on kernel_execution.
@@ -358,7 +408,7 @@ class CompilationCache {
   //                         If nullptr, will be computed internally.
   std::shared_ptr<CacheEntry> Compile(const CompilationCacheKey& key,
                                       const CompilableKernelExecution& kernel_execution,
-                                      uint32_t stream_id);
+                                      uint32_t stream_id, const PendingPromise& promise);
 
   // Performs actual compilation with file locking for cross-process coordination.
   // Acquires a file lock to prevent duplicate compilations across processes,
@@ -373,7 +423,19 @@ class CompilationCache {
   // Returns:
   //   Shared pointer to the newly created cache entry
   std::shared_ptr<CacheEntry> CompileAndCache(const CompilableKernelExecution& kernel_execution,
-                                              const CompilationCacheKey& key);
+                                              const CompilationCacheKey& key,
+                                              const PendingPromise& promise);
+
+  // Reads the NEFF of persistent_cache_key from disk into the in-memory cache under the
+  // base key. Returns nullptr on a miss. The caller does not hold cache_mutex_. lock_held is
+  // false when the caller does not hold the compile file lock of persistent_cache_key.
+  // fallback_only reads only the read fallback of the persistent cache, not the disk.
+  std::shared_ptr<CacheEntry> LoadPersistentEntry(const CompilableKernelExecution& kernel_execution,
+                                                  const CompilationCacheKey& key,
+                                                  const std::string& persistent_cache_key,
+                                                  const PendingPromise& promise,
+                                                  bool lock_held = true,
+                                                  bool fallback_only = false);
 
   // Handles compilation failure by notifying waiting threads and cleaning up.
   // Sets an exception on the promise so waiting threads receive the error.
@@ -382,9 +444,10 @@ class CompilationCache {
   //   cache_key: Cache key of the failed compilation
   //   promise: Promise to set exception on (notifies waiting threads)
   //   error_message: Description of the compilation failure
+  //   memoize_failure: false keeps the key compilable for a later request
   void HandleCompilationFailure(const CompilationCacheKey& key,
                                 std::shared_ptr<std::promise<std::shared_ptr<CacheEntry>>> promise,
-                                const std::string& error_message);
+                                const std::string& error_message, bool memoize_failure = true);
 
   // Removes a pending compilation entry from the tracking map.
   // Called after successful compilation or failure handling.

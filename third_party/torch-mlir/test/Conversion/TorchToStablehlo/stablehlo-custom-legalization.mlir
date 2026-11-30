@@ -1,20 +1,62 @@
 // RUN: torch-mlir-opt -stablehlo-custom-legalization -split-input-file %s | FileCheck %s
 
-// CHECK-LABEL: func.func @scatter_i1_indices_upcasting(%arg0: tensor<2x4xi64>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi64>) -> tensor<2x4xi64>
-// CHECK: %[[INPUT_CONVERT:.*]] = stablehlo.convert %arg0 : (tensor<2x4xi64>) -> tensor<2x4xf32>
-// CHECK: %[[UPDATE_CONVERT:.*]] = stablehlo.convert %arg2 : (tensor<1x4xi64>) -> tensor<1x4xf32>
-// CHECK: %[[SCATTER:.*]] = "stablehlo.scatter"(%[[INPUT_CONVERT]], %arg1, %[[UPDATE_CONVERT]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}> ({
-// CHECK: ^bb0(%[[ARG3:.*]]: tensor<f32>, %[[ARG4:.*]]: tensor<f32>):
-// CHECK:   stablehlo.return %[[ARG4]] : tensor<f32>
-// CHECK: }) : (tensor<2x4xf32>, tensor<1xi32>, tensor<1x4xf32>) -> tensor<2x4xf32>
-// CHECK: %[[RESULT_CONVERT:.*]] = stablehlo.convert %[[SCATTER]] : (tensor<2x4xf32>) -> tensor<2x4xi64>
-// CHECK: return %[[RESULT_CONVERT]] : tensor<2x4xi64>
-func.func @scatter_i1_indices_upcasting(%arg0: tensor<2x4xi64>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi64>) -> tensor<2x4xi64> {
+// Test: an integer scatter keeps its integer type (no f32 round trip)
+// CHECK-LABEL: func.func @scatter_i64_overwrite_no_conversion(%arg0: tensor<2x4xi64>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi64>) -> tensor<2x4xi64>
+// CHECK-NOT: stablehlo.convert
+// CHECK: %[[SCATTER:.*]] = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}> ({
+// CHECK: ^bb0(%[[ARG3:.*]]: tensor<i64>, %[[ARG4:.*]]: tensor<i64>):
+// CHECK:   stablehlo.return %[[ARG4]] : tensor<i64>
+// CHECK: }) : (tensor<2x4xi64>, tensor<1xi32>, tensor<1x4xi64>) -> tensor<2x4xi64>
+// CHECK-NOT: stablehlo.convert
+// CHECK: return %[[SCATTER]] : tensor<2x4xi64>
+func.func @scatter_i64_overwrite_no_conversion(%arg0: tensor<2x4xi64>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi64>) -> tensor<2x4xi64> {
   %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}> ({
   ^bb0(%arg3: tensor<i64>, %arg4: tensor<i64>):
     stablehlo.return %arg4 : tensor<i64>
   }) : (tensor<2x4xi64>, tensor<1xi32>, tensor<1x4xi64>) -> tensor<2x4xi64>
   return %0 : tensor<2x4xi64>
+}
+
+// -----
+
+// Test: a bool scatter is still upcast to f32
+// CHECK-LABEL: func.func @scatter_i1_add_upcasting(%arg0: tensor<2x4xi1>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi1>) -> tensor<2x4xi1>
+// CHECK: %[[INPUT_CONVERT:.*]] = stablehlo.convert %{{.*}} : (tensor<2x4xi1>) -> tensor<2x4xf32>
+// CHECK: %[[UPDATE_CONVERT:.*]] = stablehlo.convert %{{.*}} : (tensor<1x4xi1>) -> tensor<1x4xf32>
+// CHECK: %[[SCATTER:.*]] = "stablehlo.scatter"(%[[INPUT_CONVERT]], %arg1, %[[UPDATE_CONVERT]])
+// CHECK: ^bb0(%[[ARG3:.*]]: tensor<f32>, %[[ARG4:.*]]: tensor<f32>):
+// CHECK:   stablehlo.add %[[ARG3]], %[[ARG4]] : tensor<f32>
+// CHECK: }) : (tensor<2x4xf32>, tensor<1xi32>, tensor<1x4xf32>) -> tensor<2x4xf32>
+// CHECK: %[[RESULT_CONVERT:.*]] = stablehlo.convert %[[SCATTER]] : (tensor<2x4xf32>) -> tensor<2x4xi1>
+// CHECK: return %[[RESULT_CONVERT]] : tensor<2x4xi1>
+func.func @scatter_i1_add_upcasting(%arg0: tensor<2x4xi1>, %arg1: tensor<1xi32>, %arg2: tensor<1x4xi1>) -> tensor<2x4xi1> {
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}> ({
+  ^bb0(%arg3: tensor<i1>, %arg4: tensor<i1>):
+    %1 = stablehlo.add %arg3, %arg4 : tensor<i1>
+    stablehlo.return %1 : tensor<i1>
+  }) : (tensor<2x4xi1>, tensor<1xi32>, tensor<1x4xi1>) -> tensor<2x4xi1>
+  return %0 : tensor<2x4xi1>
+}
+
+// -----
+
+// Test: an integer scatter that combines values also keeps its integer type
+// CHECK-LABEL: func.func @scatter_i32_add_no_conversion(%arg0: tensor<8x16xi32>, %arg1: tensor<8x2xi64>, %arg2: tensor<8xi32>) -> tensor<8x16xi32>
+// CHECK-NOT: stablehlo.convert
+// CHECK: %[[SCATTER:.*]] = "stablehlo.scatter"(%arg0, %arg1, %arg2)
+// CHECK: ^bb0(%[[ARG3:.*]]: tensor<i32>, %[[ARG4:.*]]: tensor<i32>):
+// CHECK:   %[[SUM:.*]] = stablehlo.add %[[ARG3]], %[[ARG4]] : tensor<i32>
+// CHECK:   stablehlo.return %[[SUM]] : tensor<i32>
+// CHECK: }) : (tensor<8x16xi32>, tensor<8x2xi64>, tensor<8xi32>) -> tensor<8x16xi32>
+// CHECK-NOT: stablehlo.convert
+// CHECK: return %[[SCATTER]] : tensor<8x16xi32>
+func.func @scatter_i32_add_no_conversion(%arg0: tensor<8x16xi32>, %arg1: tensor<8x2xi64>, %arg2: tensor<8xi32>) -> tensor<8x16xi32> {
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 1>, unique_indices = false}> ({
+  ^bb0(%arg3: tensor<i32>, %arg4: tensor<i32>):
+    %1 = stablehlo.add %arg3, %arg4 : tensor<i32>
+    stablehlo.return %1 : tensor<i32>
+  }) : (tensor<8x16xi32>, tensor<8x2xi64>, tensor<8xi32>) -> tensor<8x16xi32>
+  return %0 : tensor<8x16xi32>
 }
 
 // -----

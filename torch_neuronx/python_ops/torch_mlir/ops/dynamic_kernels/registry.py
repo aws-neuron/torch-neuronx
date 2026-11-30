@@ -6,10 +6,15 @@ at minimum tile size and is reused for all valid shapes at runtime.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+
+from torch_neuronx.utils import use_dynamic_nki_kernels
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +56,10 @@ class DynamicNkiEntry:
     # Optional: derive compile_key from op args. When None, one NEFF (key=None).
     compile_key_fn: Callable[..., object] | None = None
 
-    # Optional composite path: run the op as a few EXISTING dynamic kernels instead of a
-    # NEFF of its own — for ops whose operand COUNT is data-dependent, which a NEFF cannot
-    # express (see adapters/concat.py's dim-0 concat). ``run_fn(*args, dest=..., **kwargs)``
+    # Optional composite path: run the op as a few EXISTING dynamic kernels or ATen calls
+    # instead of a NEFF of its own: for ops whose operand COUNT is data-dependent, which a
+    # NEFF cannot express (see adapters/concat.py's dim-0 concat), or whose default lowering
+    # is slow at one shape (adapters/row_split.py). ``run_fn(*args, dest=..., **kwargs)``
     # returning None means "not my shape": dispatch falls through to compile/execute below.
     run_fn: Callable[..., object] | None = None
 
@@ -111,6 +117,27 @@ class DynamicNkiEntry:
 
 
 _registry: dict[str, DynamicNkiEntry] = {}
+_unrestricted = threading.local()
+
+# Dynamic NKI kernels in beta. TORCH_NEURONX_DYNAMIC_NKI_BETA_LIST=0 sends these ops to the
+# default lowering. An op whose kernel is not registered has no effect.
+BETA_LIST = frozenset({"_fused_adamw_"})
+
+
+@contextlib.contextmanager
+def unrestricted_dynamic_kernels():
+    """Let the ops an adapter runs internally use every registered kernel, also under the
+    allowlist, so their NEFFs do not key on the row count or the view offset."""
+    from torch_neuronx import _C
+
+    prev = getattr(_unrestricted, "on", False)
+    _unrestricted.on = True
+    prev_cpp = _C._set_dynamic_nki_unrestricted(True)
+    try:
+        yield
+    finally:
+        _unrestricted.on = prev
+        _C._set_dynamic_nki_unrestricted(prev_cpp)
 
 
 def register_dynamic_nki(op_name: str, entry: DynamicNkiEntry):
@@ -123,6 +150,14 @@ def register_dynamic_nki(op_name: str, entry: DynamicNkiEntry):
     _registry[op_name] = entry
 
 
+@functools.cache
+def _allow_list() -> frozenset[str]:
+    """Return the ops that may get a dynamic NKI kernel while the allowlist is on."""
+    from torch_neuronx import _C
+
+    return frozenset(_C._dynamic_nki_allow_list())
+
+
 def get_dynamic_nki_entry(op_name: str) -> DynamicNkiEntry | None:
     """Return a registered dynamic NKI entry when dynamic dispatch permits it.
 
@@ -131,25 +166,18 @@ def get_dynamic_nki_entry(op_name: str) -> DynamicNkiEntry | None:
 
     Returns:
         DynamicNkiEntry or None: Registered entry, or ``None`` when dynamic NKI
-            kernels are disabled, the optional allowlist excludes the key, or the key
-            is unregistered.
+            kernels are disabled, the optional allowlist excludes the key, the beta
+            list is off and holds the key, or the key is unregistered.
     """
-    if os.environ.get("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS") != "1":
+    if not use_dynamic_nki_kernels():
         return None
-    # Minimal list of dynamic-NKI kernels to (a) avoid recompilation on the pure-TP4
-    # setup and (b) skip the slow serialized static index_put for grouped_mm-based MoE
-    _allow_list = {
-        "scatter_add",
-        "scatter_add_",
-        "_index_put_impl_",
-        "index",
-        "gather",
-    }
+    if op_name in BETA_LIST and os.environ.get("TORCH_NEURONX_DYNAMIC_NKI_BETA_LIST", "1") == "0":
+        return None
     # TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST gates the allowlist:
-    #   "1"          -> restrict to _allow_list dynamic NKI kernels.
-    #   "0" or unset -> skip the allowlist check; use ALL registered dynamic kernels.
-    _use_allow_list = os.environ.get("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "0") == "1"
-    if _use_allow_list and op_name not in _allow_list:
+    #   "1" or unset -> restrict to the allow-listed dynamic NKI kernels.
+    #   "0"          -> skip the allowlist check; use ALL registered dynamic kernels.
+    _use_allow_list = os.environ.get("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "1") != "0"
+    if _use_allow_list and op_name not in _allow_list() and not getattr(_unrestricted, "on", False):
         return None
     return _registry.get(op_name)
 

@@ -432,6 +432,14 @@ std::vector<c10::IValue> CPUFallbackExecutor::ConstructNativeStack(
     }
   }
 
+  // Run the op on CPU. A Neuron device argument sends a factory op, for example aten::zeros,
+  // back to Neuron.
+  for (auto& value : stack) {
+    if (value.isDevice() && !value.toDevice().is_cpu()) {
+      value = c10::Device(c10::kCPU);
+    }
+  }
+
   TORCH_NEURONX_DEBUG("Constructed stack", "size=", stack.size(),
                       "expected=", schema.arguments().size());
   return stack;

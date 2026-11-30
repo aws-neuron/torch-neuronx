@@ -34,6 +34,15 @@ _WORKER_ID = os.environ.get("PYTEST_XDIST_WORKER", "main")
 _COVERAGE_CACHE_DIR = Path(tempfile.gettempdir()) / f"neuron_coverage_cache_{_WORKER_ID}"
 os.environ["TORCH_NEURONX_HLO_CACHE_DIR"] = str(_COVERAGE_CACHE_DIR / "hlo")
 
+# Per-worker neuronx-cc work dir. The compile backend builds
+# <debug_dir>/neuronx-cc/<content-hash> (see CacheUtils.cpp). The hash comes from
+# the graph content, so two workers that compile the same graph share one dir. At
+# -n 64 they race on the write and the cleanup, and one worker reads a module.neff
+# that the other already replaced. Give each worker its own dir to stop the race.
+# This dir is transient scratch, not the persistent NEFF cache, so isolating it
+# does not affect cross-run NEFF reuse.
+os.environ["TORCH_NEURONX_DEBUG_DIR"] = str(_COVERAGE_CACHE_DIR / "neuron_backend")
+
 # NEFF cache dir. When the persistent NEFF cache is active, every worker shares
 # the one dir that neff_cache_ctl hydrates and uploads, the same way the upstream
 # suite does. The storage label injects PERSISTENT_STORAGE_BUCKET, so its presence
@@ -128,6 +137,12 @@ COVERAGE_FIELDS = [
 
 
 def pytest_addoption(parser):
+    # Import the shared default lazily. pytest loads this conftest before it adds
+    # the suite dir to sys.path, so put it there first (same as the write_csv
+    # import below).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from internal.common import DEFAULT_MAX_SHAPES_PER_OP
+
     parser.addoption(
         "--model-shapes-only",
         action="store_true",
@@ -159,13 +174,14 @@ def pytest_addoption(parser):
     )
     parser.addoption(
         "--max-shapes-per-op",
-        default=10,
+        default=DEFAULT_MAX_SHAPES_PER_OP,
         type=int,
         help=(
-            "Cap shape-registry entries per op to the top-N by max tensor "
-            "element count. Model-traced registries can carry 500-1000 "
-            "entries per op; capping here keeps a single op's coverage run "
-            "tractable. Pass 0 (or a negative value) to disable the cap."
+            "Cap shape-registry entries per op to the top-N: model-traced "
+            "shapes before builtin defaults, then largest tensors first. "
+            "Model-traced registries can carry 500-1000 entries per op; "
+            "capping here keeps a single op's coverage run tractable. Pass 0 "
+            "(or a negative value) to disable the cap."
         ),
     )
     parser.addoption(
@@ -229,9 +245,7 @@ def pytest_configure(config):
     traced_model = config.getoption("--traced-model", default=None)
     if traced_model:
         os.environ["NEURON_TRACED_MODEL"] = str(traced_model)
-    os.environ["NEURON_MAX_SHAPES_PER_OP"] = str(
-        config.getoption("--max-shapes-per-op", default=10)
-    )
+    os.environ["NEURON_MAX_SHAPES_PER_OP"] = str(config.getoption("--max-shapes-per-op"))
     if config.getoption("--hilo-infergoldens", default=False):
         os.environ["TORCH_NEURONX_DYNAMO_HILO_INFERGOLDENS"] = "1"
         os.environ.pop("TORCH_NEURONX_DYNAMO_STABLEHLO_EXECUTOR", None)
@@ -369,7 +383,8 @@ def _aggregate_dispatch_metrics(metrics_dir: Path, prefix: str):
     from internal.dispatch_timing import write_csv
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    write_csv(rows, str(Path(f"{prefix}_{ts}.csv")))
+    _CSV_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    write_csv(rows, str(_CSV_OUTPUT_DIR / f"{prefix}_{ts}.csv"))
 
     for fp in metrics_dir.glob("*.json"):
         fp.unlink()

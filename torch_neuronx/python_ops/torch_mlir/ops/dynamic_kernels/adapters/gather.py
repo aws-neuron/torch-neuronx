@@ -1,19 +1,25 @@
 """Row-gather dynamic NKI adapters: ``x[idx]`` (aten::index) and ``x.gather(0, idx)``.
 
-Both compute out[i, :] = self[idx[i], :] — n (gathered rows) dynamic; T (source
-rows) + H + dtype baked into the NEFF. Index padded to the baked T (zero-fill =>
-in-bounds gather of row 0, sliced off). aten::gather qualifies only when its index
-is constant along the free dim, which is how the backward of a row scatter_add_
-arrives.
+Both compute out[i, :] = self[idx[i], :] with n (gathered rows) dynamic. For n >= 128,
+``gather_rows_kernel`` bakes H, dtype, the index width and a batch size m that depends on n (at
+most five values), and reads an int64 index in place. A smaller n uses the pad-to-T kernel.
+aten::gather qualifies only when its index is constant along the free dim, which is how the
+backward of a row scatter_add_ arrives.
 """
+
+from collections import OrderedDict
 
 import torch
 
+from torch_neuronx.utils import get_logical_neuron_cores
+
 from ..adapter_utils import (
+    _ROW_GATHER_CHUNKS,
     _SUPPORTED_DTYPES,
     _TILE_M,
     _ceil_to_tile,
     _compile_or_load_neff,
+    _dest_buffer,
     _num_tiles_tensor,
     _pad_rows_to,
 )
@@ -57,15 +63,101 @@ def _gather_row_index(self, dim, index, sparse_grad=False, **_):
     return index[:, 0]
 
 
-def _row_gather_compile_key(self, *_args, **_kwargs):
-    """compile_key = (T, H, dtype) of the source. T is baked only under the
-    current pad-to-T scheme — it must leave the key if we adopt register-count
-    APs (then T becomes runtime-dynamic like n)."""
+# A DMA descriptor holds at most 64 KiB in its innermost dim: one gathered row, or m stored rows.
+_DESC_BYTES = 64 * 1024
+_MAX_BATCH = 16
+_WINDOWS_CACHE_MAX_SIZE = 512
+_WINDOWS_CACHE: OrderedDict = OrderedDict()
+
+
+def _rows_path(self, idx) -> bool:
+    """``gather_rows_kernel`` needs a window of 128 rows or more, a contiguous index, and rows
+    that fit one descriptor."""
+    return (
+        idx.numel() >= _TILE_M
+        and idx.is_contiguous()
+        and self.shape[1] * self.element_size() <= _DESC_BYTES
+    )
+
+
+def _window_length(n):
+    """Rows in each program window: n split across the programs, or all of n when one share
+    would have fewer than 128 rows."""
+    programs = int(get_logical_neuron_cores())
+    return -(-n // programs) if n >= _TILE_M * programs else n
+
+
+def _windows(n, m, device):
+    """Int32 ``[programs, 4]`` of (trips, first row, rows per trip, last-trip shift). The windows
+    have one length, because unequal trip counts across programs can hang the device."""
+    key = (int(n), int(m), device.type, device.index if device.index is not None else -1)
+    ctrl = _WINDOWS_CACHE.get(key)
+    if ctrl is None:
+        length = _window_length(n)
+        trip_rows = min(_ROW_GATHER_CHUNKS * _TILE_M * m, length)
+        trips = -(-length // trip_rows)
+        shift = trips * trip_rows - length
+        rows = []
+        for p in range(int(get_logical_neuron_cores())):
+            start = min(p * length, n - length)
+            rows.append([trips, start, trip_rows, shift])
+        ctrl = torch.tensor(rows, dtype=torch.int32, device=device)
+        _WINDOWS_CACHE[key] = ctrl
+        if len(_WINDOWS_CACHE) > _WINDOWS_CACHE_MAX_SIZE:
+            _WINDOWS_CACHE.popitem(last=False)
+    else:
+        _WINDOWS_CACHE.move_to_end(key)
+    return ctrl
+
+
+def _batch(self, n):
+    """The largest power-of-two m whose m rows fit one descriptor, while the window holds
+    _ROW_GATHER_CHUNKS chunks of 128 * m rows. Each m is a separate NEFF."""
+    row_bytes = self.shape[1] * self.element_size()
+    length = _window_length(n)
+    m = 1
+    while (
+        m * 2 <= _MAX_BATCH
+        and m * 2 * row_bytes <= _DESC_BYTES
+        and _ROW_GATHER_CHUNKS * _TILE_M * m * 2 <= length
+    ):
+        m *= 2
+    return m
+
+
+def _index_operand(idx_1d):
+    """The int32 ``[n, w]`` index operand. An int64 index is its ``[lo, hi]`` view, with no cast."""
+    if idx_1d.dtype == torch.int64:
+        from torch_neuronx import _C
+
+        return _C._packed_int64_physical_view(idx_1d)
+    return idx_1d.reshape(-1, 1)
+
+
+def _row_gather_compile_key(self, idx):
+    """compile_key = ("rows", H, dtype, w, m) for ``gather_rows_kernel``, else (T, H, dtype)
+    for the pad-to-T kernel."""
+    if _rows_path(self, idx):
+        width = 2 if idx.dtype == torch.int64 else 1
+        return ("rows", int(self.shape[1]), self.dtype, width, _batch(self, idx.numel()))
     return (int(self.shape[0]), int(self.shape[1]), self.dtype)
 
 
 def _compile_row_gather(compile_key) -> tuple[bytes, str]:
     from torch_neuronx.python_ops.torch_mlir.kernel import TorchMlirKernel
+
+    if compile_key[0] == "rows":
+        from ..wrappers import dynamic_gather_rows_nki
+
+        _, H, dtype, width, m = compile_key  # noqa: N806
+        name = f"dynamic_nki_gather_rows_w{width}_m{m}"
+        programs = int(get_logical_neuron_cores())
+        source = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
+        idx = torch.zeros(_TILE_M * m, width, dtype=torch.int32, device="meta")
+        ctrl = torch.zeros(programs, 4, dtype=torch.int32, device="meta")
+        out = torch.empty(_TILE_M * m, H, dtype=dtype, device="meta")
+        kernel = TorchMlirKernel(torch_fn=dynamic_gather_rows_nki, op_name=name)
+        return _compile_or_load_neff(kernel, name, (source, idx, ctrl), out)
 
     from ..wrappers import dynamic_gather_nki
 
@@ -77,6 +169,14 @@ def _compile_row_gather(compile_key) -> tuple[bytes, str]:
 
     kernel = TorchMlirKernel(torch_fn=dynamic_gather_nki, op_name="dynamic_nki_gather")
     return _compile_or_load_neff(kernel, "dynamic_nki_gather", (source, idx, nm), out)
+
+
+def _gather_rows_io(self, idx_1d, dest=None) -> tuple[tuple, tuple, int]:
+    """Inputs and the ``[n, H]`` output buffer of ``gather_rows_kernel``."""
+    n = idx_1d.numel()
+    H = self.shape[1]  # noqa: N806
+    inputs = (self.contiguous(), _index_operand(idx_1d), _windows(n, _batch(self, n), self.device))
+    return inputs, (_dest_buffer(dest, n, H, self.dtype, self.device),), n
 
 
 def _row_gather_io(self, idx_1d) -> tuple[tuple, tuple, int]:
@@ -96,7 +196,7 @@ def _row_gather_io(self, idx_1d) -> tuple[tuple, tuple, int]:
     return inputs, outputs, n
 
 
-def _row_gather_entry(row_index_of) -> DynamicNkiEntry:
+def _row_gather_entry(row_index_of, rows_above_source=True) -> DynamicNkiEntry:
     """Entry for one row-gather op. ``row_index_of(*args, **kwargs)`` returns that
     op's 1-D row index, or None when its arguments aren't a row gather.
 
@@ -125,6 +225,8 @@ def _row_gather_entry(row_index_of) -> DynamicNkiEntry:
         idx = row_index_of(self, *args, **kwargs)
         if idx is None or idx.device != self.device:
             return False
+        if _rows_path(self, idx) and (rows_above_source or idx.numel() <= self.shape[0]):
+            return True
         # n rows gathered as ceil(n/128) whole 128-tiles; index padded to T, so the
         # padded count ceil(n/128)*128 must still fit within T source rows.
         n = idx.numel()
@@ -142,7 +244,10 @@ def _row_gather_entry(row_index_of) -> DynamicNkiEntry:
         Returns:
             tuple: Kernel inputs, output buffers, and gathered row count.
         """
-        return _row_gather_io(self, row_index_of(self, *args, **kwargs))
+        idx = row_index_of(self, *args, **kwargs)
+        if _rows_path(self, idx):
+            return _gather_rows_io(self, idx, dest)
+        return _row_gather_io(self, idx)
 
     def reshape_output(outputs, original_args):
         """Slice the kernel output to the gathered row count.
@@ -156,16 +261,22 @@ def _row_gather_entry(row_index_of) -> DynamicNkiEntry:
         """
         return outputs[0][: row_index_of(*original_args).numel()]
 
+    def compile_key(self, *args, **kwargs):
+        """Compile key of the kernel that serves these arguments."""
+        return _row_gather_compile_key(self, row_index_of(self, *args, **kwargs))
+
     return DynamicNkiEntry(
         compile_fn=_compile_row_gather,
         can_handle=can_handle,
         prepare_io=prepare_io,
         reshape_output=reshape_output,
-        compile_key_fn=_row_gather_compile_key,
+        compile_key_fn=compile_key,
     )
 
 
 def register():
     """Register index and gather row-gather adapters."""
-    register_dynamic_nki("index", _row_gather_entry(_index_row_index))
+    # x[idx] with n > T (the MoE token gather) declines. The default lowering gathers HBM to
+    # HBM, and this kernel stages the rows in SBUF, which was about 8% slower at MoE shapes.
+    register_dynamic_nki("index", _row_gather_entry(_index_row_index, rows_above_source=False))
     register_dynamic_nki("gather", _row_gather_entry(_gather_row_index))

@@ -14,7 +14,9 @@
 #include <mutex>
 
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/compilation/service/NccWorker.h"
 #include "torch_neuronx/csrc/core/compilation/service/ServiceProtocol.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 
 namespace at::neuron {
 
@@ -46,6 +48,8 @@ void NeuronCompilationService::Start(const std::string& socket_path, size_t num_
   num_workers = ResolveWorkerCount(num_workers);
 
   compilation_config_ = CompilationConfig::FromEnvironment();
+  // The worker runs every compile of this service with the environment of this call.
+  compilation_config_.ncc_worker = NccWorker::Create(utils::CurrentEnvironment());
 
   unlink(socket_path.c_str());
 
@@ -97,12 +101,14 @@ void NeuronCompilationService::Stop() {
   for (auto& w : workers_) {
     if (w.joinable()) w.join();
   }
+  compilation_config_.ncc_worker.reset();
 
   unlink(socket_path_.c_str());
   unlink((socket_path_ + ".startup_lock").c_str());
 }
 
 void NeuronCompilationService::AcceptorLoop() {
+  utils::MarkEnvironmentWorkerThread();
   while (running_.load()) {
     int client_fd = accept(listen_fd_, nullptr, nullptr);
     if (client_fd < 0) {
@@ -114,6 +120,7 @@ void NeuronCompilationService::AcceptorLoop() {
 }
 
 void NeuronCompilationService::HandleClient(int client_fd) {
+  utils::MarkEnvironmentWorkerThread();
   ServiceMsgType type;
   std::vector<uint8_t> payload;
   if (!RecvMessage(client_fd, &type, &payload) || type != ServiceMsgType::kCompileRequest) {
@@ -134,6 +141,7 @@ void NeuronCompilationService::HandleClient(int client_fd) {
   std::future<CompileResult> result_future = job->result.get_future();
 
   size_t queue_depth_after = 0;
+  job->enqueued = std::chrono::steady_clock::now();
   {
     std::lock_guard lock(queue_mutex_);
     job_queue_.push(job);
@@ -150,6 +158,8 @@ void NeuronCompilationService::HandleClient(int client_fd) {
   resp.success = !result.neff_path.empty();
   resp.neff_cache_path = result.neff_path;
   resp.error_message = result.error_message;
+  resp.queue_wait_ns = result.queue_wait_ns;
+  resp.compile_ns = result.compile_ns;
   auto resp_payload = resp.Serialize();
   if (!SendMessage(client_fd, ServiceMsgType::kCompileResponse, resp_payload)) {
     TORCH_NEURONX_ERROR(
@@ -161,6 +171,7 @@ void NeuronCompilationService::HandleClient(int client_fd) {
 }
 
 void NeuronCompilationService::WorkerLoop() {
+  utils::MarkEnvironmentWorkerThread();
   while (true) {
     std::shared_ptr<CompileJob> job;
     {
@@ -170,6 +181,10 @@ void NeuronCompilationService::WorkerLoop() {
       job = job_queue_.front();
       job_queue_.pop();
     }
+    const auto started = std::chrono::steady_clock::now();
+    const int64_t queue_wait_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(started - job->enqueued).count();
+    int64_t compile_ns = -1;
 
     std::string neff_path;
     std::string error_msg;
@@ -184,11 +199,8 @@ void NeuronCompilationService::WorkerLoop() {
         // Build config from per-request values
         CompilationConfig request_config = compilation_config_;
         request_config.optimization_level = job->optimization_level;
-        // Append per-request args to base config (preserves int64 flags from FromEnvironment)
-        if (!job->additional_args.empty()) {
-          if (!request_config.additional_args.empty()) request_config.additional_args += " ";
-          request_config.additional_args += job->additional_args;
-        }
+        // Per-request args already include NEURON_CC_FLAGS, so they replace the service default.
+        if (!job->additional_args.empty()) request_config.additional_args = job->additional_args;
         failed_compile_key = job->cache_key;
 
         if (!failed_compile_key.empty()) {
@@ -202,8 +214,12 @@ void NeuronCompilationService::WorkerLoop() {
         }
 
         if (error_msg.empty()) {
+          const auto compile_start = std::chrono::steady_clock::now();
           auto neff_bytes = NeuronCompiler::CompileHloToNeff(
               hlo_bytes, request_config, job->ir_type, job->op_name, job->cache_key);
+          compile_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - compile_start)
+                           .count();
 
           if (!neff_bytes.empty()) {
             neff_path = job->hlo_file_path + ".neff";
@@ -237,7 +253,7 @@ void NeuronCompilationService::WorkerLoop() {
       }
     }
 
-    job->result.set_value({neff_path, error_msg});
+    job->result.set_value({neff_path, error_msg, queue_wait_ns, compile_ns});
   }
 }
 

@@ -116,3 +116,19 @@ class TestViewDtypeE2E:
         assert neuron_out.shape == torch.Size(expected_shape)
         # Bit-exact comparison: reinterpret back to original dtype
         torch.testing.assert_close(neuron_out.cpu().view(src_dtype), cpu_out.view(src_dtype))
+
+
+def test_view_dtype_bitcast_with_isfinite():
+    """The emulated MX cast reads the exponent of a value that also feeds is_finite."""
+    x = torch.rand(4, 64) + 0.01
+
+    def fn(a):
+        d = a / 448.0
+        return torch.where(
+            torch.isfinite(d), torch.bitwise_right_shift(d.view(torch.int32), 23), 255
+        )
+
+    with torch.no_grad():
+        cpu_out = fn(x)
+        neuron_out = torch.compile(fn, backend="neuron", fullgraph=True)(x.to("neuron"))
+    torch.testing.assert_close(neuron_out.cpu(), cpu_out)

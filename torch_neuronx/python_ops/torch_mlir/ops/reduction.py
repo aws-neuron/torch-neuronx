@@ -511,6 +511,56 @@ def torch_any(x, dim=None, keepdim=False, out=None):
     return _bool_reduction(torch.any, x, dim, keepdim)
 
 
+_CUMSUM_INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+
+
+def _pad_dim(x, dim, before, after):
+    # neuronx-cc gives wrong sums for a cat-based scan in some compiled graphs.
+    return torch.nn.functional.pad(x, [0, 0] * (x.ndim - 1 - dim) + [before, after])
+
+
+def _hillis_steele_cumsum(x, dim):
+    n = x.size(dim)
+    offset = 1
+    while offset < n:
+        x = x + _pad_dim(x.narrow(dim, 0, n - offset), dim, offset, 0)
+        offset *= 2
+    return x
+
+
+def _int_cumsum(x, dim):
+    """Compute an inclusive prefix sum with integer adds.
+
+    Scan each block of 128 elements with a Hillis-Steele scan. Then add the exclusive prefix
+    sum of the block totals, which this function computes recursively.
+    """
+    n = x.size(dim)
+    dim = dim % x.ndim
+    if n % 128:
+        x = _pad_dim(x, dim, 0, -n % 128)
+    if n <= 128:
+        return _hillis_steele_cumsum(x, dim).narrow(dim, 0, n)
+    x = _hillis_steele_cumsum(x.unflatten(dim, (x.size(dim) // 128, 128)), dim + 1)
+    totals = x.narrow(dim + 1, 127, 1)
+    x = x + (_int_cumsum(totals, dim) - totals)
+    return x.flatten(dim, dim + 1).narrow(dim, 0, n)
+
+
+def _int_cumsum_to(x, dim, dtype):
+    """Integer cumsum with the result in ``dtype``.
+
+    8- and 16-bit results compute in int32 and wrap as ATen does. A bit mask does the wrap,
+    because a compiled convert to a narrow integer saturates.
+    """
+    if dtype == torch.int64:
+        return _int_cumsum(x.to(torch.int64), dim)
+    out = _int_cumsum(x.to(torch.int32), dim)
+    if dtype != torch.int32:
+        info = torch.iinfo(dtype)
+        out = torch.bitwise_and(out - info.min, info.max - info.min) + info.min
+    return out.to(dtype)
+
+
 @register_aten(
     ["aten::cumsum", "aten::cumsum.out"], static_argnums=(1,), static_argnames=("dtype",)
 )
@@ -528,7 +578,9 @@ def torch_cumsum(x, dim, dtype=None, out=None):
         torch.Tensor: Cumulative sums, promoted to int64 for integer and bool inputs by default.
 
     Note:
-        int8 and uint8 inputs are computed as int32 before result promotion.
+        int8 and uint8 inputs are computed as int32 before result promotion. An integer
+        result uses a scan of integer adds. The triangular matmul of ``torch.cumsum``
+        gives wrong integer sums on Neuron.
     """
     target_dtype = _infer_int64_promotion(dtype, x)
     # Neuron doesn't support int8/uint8; cast to int32 for computation
@@ -536,6 +588,8 @@ def torch_cumsum(x, dim, dtype=None, out=None):
         x = x.to(torch.int32)
     if x.ndim == 0:
         return x.clone().to(target_dtype) if target_dtype else x.clone()
+    if target_dtype in _CUMSUM_INT_DTYPES:
+        return _int_cumsum_to(x, dim, target_dtype)
     return _reduce_with_promotion(torch.cumsum, target_dtype, dtype, x, dim)
 
 

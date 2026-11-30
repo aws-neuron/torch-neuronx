@@ -163,3 +163,48 @@ def test_stablehlo_executors(backend, factory, input_shapes, dtype):
     finally:
         _clear_backend_env()
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "bf16"])
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+def test_stablehlo_executor_gelu_custom_calls(monkeypatch, approximate, dtype):
+    from torch_neuronx.neuron_dynamo_backend import backend as neuron_backend
+
+    modules = []
+    orig_init = neuron_backend.StableHLOInterpreterExecutor.__init__
+
+    def recording_init(self, stablehlo_mlir, io_spec, cast_spec):
+        modules.append(str(stablehlo_mlir))
+        orig_init(self, stablehlo_mlir, io_spec, cast_spec)
+
+    monkeypatch.setattr(neuron_backend.StableHLOInterpreterExecutor, "__init__", recording_init)
+
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    _set_backend_env("stablehlo_executor")
+    try:
+        x = torch.linspace(-6.0, 6.0, 96).reshape(8, 12).to(dtype)
+        grad = torch.randn(8, 12).to(dtype)
+
+        x_ref = x.float().clone().requires_grad_()
+        y_ref = torch.nn.functional.gelu(x_ref, approximate=approximate)
+        y_ref.backward(grad.float())
+
+        x_dev = x.clone().requires_grad_()
+        fn = torch.compile(
+            lambda t: torch.nn.functional.gelu(t, approximate=approximate), backend="neuron"
+        )
+        y = fn(x_dev)
+        y.backward(grad)
+    finally:
+        _clear_backend_env()
+        torch._dynamo.reset()
+
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(y.float(), y_ref.detach(), rtol=tol, atol=tol)
+    torch.testing.assert_close(x_dev.grad.float(), x_ref.grad, rtol=tol, atol=tol)
+
+    text = "\n".join(modules)
+    forward_target = "@AwsNeuronGelu(" if approximate == "none" else "@AwsNeuronGeluApprxTanh("
+    assert forward_target in text
+    assert ("@AwsNeuronGeluBackward(" in text) == (approximate == "none")

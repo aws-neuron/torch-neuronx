@@ -43,7 +43,7 @@ def make_comparison_kernel(cmp_op):
             input_tensor (nl.NkiTensor): Input traced as ``[128, hidden]`` and run for any
                 ``M >= 128``.
             threshold (nl.NkiTensor): ``[128, 1]`` fp32 replication of the runtime scalar.
-            ctrl (nl.NkiTensor): Full-tile count and ``M - 128`` tail-row controls.
+            ctrl (nl.NkiTensor): Row controls from ``_ctrl_tensor``.
             cmp_op (object, optional): Default-bound NKI scalar comparison operation. Defaults to
                 the factory's ``cmp_op``.
 
@@ -97,7 +97,7 @@ def make_binary_mask_kernel(cmp_op):
         Args:
             input_a (nl.NkiTensor): First input traced as ``[128, hidden]``.
             input_b (nl.NkiTensor): Same-shape, same-dtype second input.
-            ctrl (nl.NkiTensor): Full-tile count and ``M - 128`` tail-row controls.
+            ctrl (nl.NkiTensor): Row controls from ``_ctrl_tensor``.
             cmp_op (object, optional): Default-bound NKI tensor operation. Defaults to the
                 factory's ``cmp_op``.
 

@@ -20,4 +20,6 @@ bool MatMulToMatMulStrategy::IsFusibleBoundaryOperation(const std::string& op_na
   return fusible_ops.count(op_name) > 0;
 }
 
+bool NoFusibleBoundaryStrategy::IsFusibleBoundaryOperation(const std::string&) { return false; }
+
 }  // namespace torch_neuronx

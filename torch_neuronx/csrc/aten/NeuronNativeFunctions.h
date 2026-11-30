@@ -133,6 +133,7 @@ at::Tensor _copy_from_and_resize_neuron(const at::Tensor& self, const at::Tensor
 
 // argsort.stable
 at::Tensor argsort_stable_neuron(const at::Tensor& self, bool stable, int64_t dim, bool descending);
+at::Tensor small_range_argsort_cpu(const at::Tensor& x, int64_t dim, bool descending);
 
 // Complex/real view operations
 at::Tensor view_as_real_neuron(const at::Tensor& self);

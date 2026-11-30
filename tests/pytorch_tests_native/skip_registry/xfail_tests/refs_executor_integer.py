@@ -1,9 +1,4 @@
 REFS_EXECUTOR_INTEGER = [
-    "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_addcmul_executor_aten_neuron_int16",
-    "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_addcmul_executor_aten_neuron_int32",
-    "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_addcmul_executor_aten_neuron_int64",
-    "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_addcmul_executor_aten_neuron_int8",
-    "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_addcmul_executor_aten_neuron_uint8",
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_tril_indices_executor_aten_neuron_int32",
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_tril_indices_executor_aten_neuron_int64",
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_triu_indices_executor_aten_neuron_int32",
@@ -16,6 +11,4 @@ REFS_EXECUTOR_INTEGER = [
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_nll_loss_executor_aten_neuron_float16",
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_nll_loss_executor_aten_neuron_float32",
     "test_ops.py::TestCommonNEURON::test_python_ref_executor__refs_nn_functional_triplet_margin_loss_executor_aten_neuron_uint8",
-    "test_ops.py::TestCommonNEURON::test_compare_cpu_gather_neuron_float32",
-    "test_ops.py::TestCommonNEURON::test_compare_cpu_nn_functional_nll_loss_neuron_float32",
 ]

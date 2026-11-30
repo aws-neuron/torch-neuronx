@@ -88,6 +88,8 @@ class TestZerosRegistration:
             torch.int16,
             torch.int32,
             torch.int64,
+            torch.uint16,
+            torch.uint64,
             torch.bool,
             None,
         ],
@@ -158,8 +160,10 @@ class TestZerosRegistration:
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(TorchMlirKernel, "_get_or_compile_hlo", capture)
+        monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "0")
 
-        torch.zeros((128, 128), dtype=torch.bfloat16, device="neuron")
+        # A shape that no other test uses, so a cached dispatch cannot skip the lowering.
+        torch.zeros((131, 137), dtype=torch.bfloat16, device="neuron")
 
         assert captured, "_get_or_compile_hlo was not invoked"
         for key in captured[0].hlo_cache:

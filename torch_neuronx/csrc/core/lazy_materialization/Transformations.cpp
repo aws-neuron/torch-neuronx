@@ -1048,6 +1048,19 @@ std::optional<TransformationCreationResult> TryCreateGenericScatterEpilogue(
 
 }  // anonymous namespace
 
+bool IsOffsetAnchoredTranspose(const at::Tensor& tensor) {
+  if (tensor.numel() == 0 || tensor.is_contiguous()) return false;
+  if (!detectTransposePattern(tensor).has_value()) return false;
+  int64_t storage_elements =
+      static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size());
+  int64_t end = tensor.storage_offset() + tensor.numel();
+  if (end > storage_elements || (tensor.storage_offset() == 0 && end == storage_elements)) {
+    return false;
+  }
+  constexpr int64_t kMaxBytes = 4LL * 1024 * 1024 * 1024;
+  return tensor.numel() * static_cast<int64_t>(tensor.element_size()) < kMaxBytes;
+}
+
 // ============================================================================
 // INTERNAL UTILITIES IMPLEMENTATION
 // ============================================================================
@@ -1328,6 +1341,15 @@ std::optional<StrideDecompositionResult> DecomposeStrides(const at::Tensor& tens
 // CREATORS IMPLEMENTATION
 // ============================================================================
 
+namespace {
+
+// neuronx-cc is slow for a rank-4 concat and a rank-4 slice with 256-512 byte rows. A last-axis
+// slice input of a cat with such rows runs as a rank-3 slice. torch_cat uses the same row limits.
+constexpr int64_t kSmallRowMinBytes = 256;
+constexpr int64_t kSmallRowMaxBytes = 512;
+
+}  // namespace
+
 namespace Creators {
 
 std::optional<TransformationCreationResult> TryCreateTranspose(const at::Tensor& input,
@@ -1345,22 +1367,14 @@ std::optional<TransformationCreationResult> TryCreateTranspose(const at::Tensor&
     return std::nullopt;  // Not a transpose pattern
   }
 
-  // Step 2: Reject tensors with non-zero storage offset.
-  // TryCreateTranspose only generates a TRANSPOSE prologue — it does NOT emit a SLICE
-  // to account for the storage offset. This is fine when each input keeps its own
-  // storage_offset in the TensorContext (NRT applies the offset before reading data).
-  // However, input deduplication (ApplyInputDedup) sets storage_offset=0 for deduped
-  // inputs, assuming the prologue MLIR handles the offset via SLICE operations.
-  // If we allow non-zero offsets here, deduped ops like x+x read from offset 0 instead
-  // of the correct offset, producing wrong results.
-  // Deferring to TryCreateCompound (priority 50) is safe — it decomposes the offset
-  // into a SLICE operation on a base tensor at offset 0.
+  // Step 2: An offset view defers to TryCreateCompound unless aten::contiguous anchors it.
 
-  // TODO(mengchiy): Remove TryCreateTranspose and let TryCreateCompound handle all cases.
+  // TODO: Remove TryCreateTranspose and let TryCreateCompound handle all cases.
   // Then fix the base tensor shape inconsistency in compound by always computing the base
   // shape as the full storage extent from offset 0, ensuring all views of the same storage
   // get the same base shape.
-  if (input.storage_offset() != 0) {
+  const bool anchored = op_name == "aten::contiguous" && IsOffsetAnchoredTranspose(input);
+  if (input.storage_offset() != 0 && !anchored) {
     TORCH_NEURONX_DEBUG("TryCreateTranspose: non-zero storage offset, deferring to compound",
                         "op=", op_name, "input_index=", input_index,
                         "storage_offset=", input.storage_offset());
@@ -1370,19 +1384,13 @@ std::optional<TransformationCreationResult> TryCreateTranspose(const at::Tensor&
   TORCH_NEURONX_DEBUG("Detected supported transpose pattern", "op=", op_name,
                       "input_index=", input_index, "perm_size=", transpose_perm.value().size());
 
-  // Step 3: Defense-in-depth — reject tensors whose physical shape doesn't cover
-  // the full storage. The primary fix for FSDP shared-storage conflicts is in
-  // ProcessInputTransformations (NeuronBindings.cpp), which detects when two inputs
-  // share the same data_ptr() but have different base shapes and falls back to
-  // contiguous_internal. This check is an additional safety layer that prevents
-  // TryCreateTranspose from creating a small base tensor for partial-storage views,
-  // deferring to TryCreateCompound which creates a more appropriate base shape.
+  // Step 3: A partial-storage view defers to TryCreateCompound unless it is anchored.
   {
     int64_t numel = 1;
     for (auto s : input.sizes()) numel *= s;
     int64_t storage_elements =
         static_cast<int64_t>(input.storage().nbytes() / input.element_size());
-    if (numel != storage_elements) {
+    if (numel != storage_elements && !anchored) {
       TORCH_NEURONX_DEBUG(
           "TryCreateTranspose: base tensor doesn't cover full storage, "
           "deferring to compound/contiguous_internal",
@@ -1488,11 +1496,23 @@ std::optional<TransformationCreationResult> TryCreateSlice(const at::Tensor& inp
 
   // Step 3: OUTPUT SHAPE: Logical sliced view
   std::vector<int64_t> output_shape(input.sizes().begin(), input.sizes().end());
+  const std::vector<int64_t> logical_shape = output_shape;
+  size_t slice_axis = slice_info->slice_axis;
+  const int64_t row_bytes = output_shape.size() == 4 && slice_axis == 3
+                                ? output_shape[2] * output_shape[3] * input.element_size()
+                                : 0;
+  const bool coalesce = (op_name == "aten::cat" || op_name == "aten::cat.out") &&
+                        row_bytes >= kSmallRowMinBytes && row_bytes <= kSmallRowMaxBytes;
+  if (coalesce) {
+    input_shape = {input_shape[0] * input_shape[1], input_shape[2], input_shape[3]};
+    output_shape = {output_shape[0] * output_shape[1], output_shape[2], output_shape[3]};
+    slice_axis = output_shape.size() - 1;
+  }
 
   // Step 4: PARAMS: Slice indices for all dimensions
   std::vector<int64_t> slice_params;
   for (size_t dim = 0; dim < input_shape.size(); ++dim) {
-    if (dim == slice_info->slice_axis) {
+    if (dim == slice_axis) {
       slice_params.push_back(slice_info->start_offset);
       slice_params.push_back(slice_info->start_offset + output_shape[dim]);
     } else {
@@ -1509,10 +1529,14 @@ std::optional<TransformationCreationResult> TryCreateSlice(const at::Tensor& inp
   std::iota(identity_perm.begin(), identity_perm.end(), 0);
 
   // Step 7: Create SLICE transformation
-  TensorTransformation transform(TransformationType::SLICE, input_shape, output_shape, element_type,
-                                 slice_params,    // params: slice indices
-                                 identity_perm,   // current_perm: identity (slices don't permute)
-                                 identity_perm);  // target_perm: stays identity
+  std::vector<TensorTransformation> transforms;
+  transforms.emplace_back(TransformationType::SLICE, input_shape, output_shape, element_type,
+                          slice_params,    // params: slice indices
+                          identity_perm,   // current_perm: identity (slices don't permute)
+                          identity_perm);  // target_perm: stays identity
+  if (coalesce) {
+    transforms.emplace_back(TransformationType::RESHAPE, output_shape, logical_shape, element_type);
+  }
 
   // Step 8: Create a base view using as_strided with FULL shape
   std::vector<int64_t> base_strides(input_shape.size());
@@ -1533,7 +1557,7 @@ std::optional<TransformationCreationResult> TryCreateSlice(const at::Tensor& inp
                       "base_shape=", base_tensor.sizes(), "slice_view_shape=", input.sizes());
 
   return TransformationCreationResult{.is_supported = true,
-                                      .transformations = {transform},
+                                      .transformations = transforms,
                                       .processed_input = base_tensor,
                                       .pattern_name = "SLICE"};
 }
@@ -1682,8 +1706,8 @@ std::optional<TransformationCreationResult> TryCreateBroadcast(const at::Tensor&
 //       back to contiguous_internal.
 //    b. validateDepCompatibility (OpConcatUtils.cpp): defense-in-depth — returns
 //       false for common input type mismatches during operation concatenation.
-//    c. TryCreateTranspose Step 3: defense-in-depth — rejects partial-storage
-//       views, deferring to TryCreateCompound.
+//    c. TryCreateTranspose Step 3: defense-in-depth — defers partial-storage
+//       views to TryCreateCompound, except an anchored aten::contiguous view.
 //
 // SUPPORTED PATTERNS (all standard view operations):
 //   transpose, slice, expand, select, squeeze, unsqueeze, permute,

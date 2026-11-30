@@ -190,19 +190,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "Specific to torch 2.13's LocalTensor simulation path. A 4-process"
-            " repro without LocalTensor gives bit-identical dropout masks"
-            " across ranks, confirming OffsetBasedRNGTracker sync works. Under"
-            " LocalTensor, 1 of 4 simulated ranks diverges at 1-2 of 16"
-            " elements because its per-rank dispatch fan-out doesn't keep"
-            " neuron RNG state consistent across the per-rank tensor dict."
-        ),
-        tests=[
-            "test_random_ops.py::DistTensorRandomOpTest::test_deterministic_dropout_1d",
-        ],
-    ),
-    SkipGroup(
-        reason=(
             "When PYTORCH_TESTING_PREFER_MULTIPROCESS=1 (set by neuron conftest),"
             " DistElementwiseOpsTest uses the multiprocess variant of DTensorOpTestBase."
             " In a recent nightly refactor, assertEqualOnRank was moved from"

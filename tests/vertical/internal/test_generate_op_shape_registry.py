@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .generate_op_shape_registry import (
+    _annotate,
+    _annotate_scatter,
     _parse_tensor_token,
     _parse_token,
     _tokenize_signature,
@@ -354,3 +356,43 @@ class TestNonKwargOnlyFromKwargs:
         )
         args = _build_arg_shapes("aten::add.Tensor", parsed)
         assert args["other"] == [8, 8]
+
+
+class TestAnnotateScatter:
+    """_annotate_scatter sets the index range to [0, self.size(dim))."""
+
+    @staticmethod
+    def _entry(dim, index=None):
+        return {
+            "self": {"dtype": "float32", "shape": [2, 3, 5]},
+            "dim": dim,
+            "index": index or {"dtype": "int64", "shape": [2, 3, 1]},
+            "src": {"dtype": "float32", "shape": [2, 3, 1]},
+        }
+
+    def test_positive_dim(self):
+        index = _annotate_scatter(self._entry(1))["index"]
+        assert (index["low"], index["high"]) == (0, 3)
+
+    def test_negative_dim_counts_from_the_end(self):
+        index = _annotate_scatter(self._entry(-1))["index"]
+        assert (index["low"], index["high"]) == (0, 5)
+
+    def test_out_of_range_dim_is_unchanged(self):
+        for dim in (3, -4):
+            entry = self._entry(dim)
+            assert _annotate_scatter(entry) == entry
+
+    def test_existing_low_is_kept(self):
+        entry = self._entry(2, {"dtype": "int64", "shape": [2, 3, 1], "low": 1})
+        index = _annotate_scatter(entry)["index"]
+        assert (index["low"], index["high"]) == (1, 5)
+
+    def test_existing_range_is_unchanged(self):
+        entry = self._entry(2, {"dtype": "int64", "shape": [2, 3, 1], "low": 0, "high": 2})
+        assert _annotate_scatter(entry) == entry
+
+    def test_registered_for_scatter_overloads(self):
+        for op in ("aten::scatter.src", "aten::scatter_add_", "aten::scatter_reduce.two_out"):
+            assert _annotate(op, self._entry(0))["index"]["high"] == 2
+        assert "high" not in _annotate("aten::gather", self._entry(0))["index"]

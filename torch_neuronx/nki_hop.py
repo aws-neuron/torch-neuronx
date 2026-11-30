@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import inspect
 import logging
 import os
@@ -162,7 +163,7 @@ class NKIRegistry:
     """
 
     id_to_kernel: ClassVar[dict[int, TorchNativeKernel]] = {}
-    kernel_to_id: ClassVar[dict[TorchNativeKernel, int]] = {}
+    kernel_to_id: ClassVar[dict[tuple[TorchNativeKernel, bool], int]] = {}
     kernel_arg_names: ClassVar[dict[int, list[str]]] = {}
     kernel_default_args: ClassVar[dict[int, dict[str, Any]]] = {}
     """
@@ -200,12 +201,15 @@ class NKIRegistry:
         if kernel_default_args is None:
             kernel_default_args = {}
 
-        if kernel in self.kernel_to_id:
-            return self.kernel_to_id[kernel]
+        # The flag is part of the identity: the lowering and the eager dispatch
+        # cache are keyed by kernel index, so each flag value needs its own index.
+        key = (kernel, alias_outputs_in_place)
+        if key in self.kernel_to_id:
+            return self.kernel_to_id[key]
 
         idx = len(self.id_to_kernel)
         self.id_to_kernel[idx] = kernel
-        self.kernel_to_id[kernel] = idx
+        self.kernel_to_id[key] = idx
         self.kernel_arg_names[idx] = kernel_arg_names
         self.kernel_default_args[idx] = kernel_default_args
         self.alias_in_place[idx] = alias_outputs_in_place
@@ -948,7 +952,7 @@ class NKIHOPCaller:
             and all(
                 a.device.type == "neuron"
                 and not isinstance(a, FakeTensor)
-                and type(a).__name__ == "Tensor"
+                and type(a) in (torch.Tensor, torch.nn.Parameter)
                 for a in real_tensors
             )
         )
@@ -1039,11 +1043,18 @@ class NKIHOPCaller:
         )
 
 
+# Set by nki_op(alias_outputs_in_place=...) while the op body runs, so kernels that the
+# NKI frontend wraps automatically get the value of the op.
+_alias_outputs_in_place: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nki_alias_outputs_in_place", default=False
+)
+
+
 # This will execute the kernel registration during tracing
 # and fold it to the constant kernel idx.
 @torch._dynamo.assume_constant_result
 def register_kernel_to_torch(
-    nki_func, k_fields, arg_names, kernel_default_args, alias_outputs_in_place=False, **kwargs
+    nki_func, k_fields, arg_names, kernel_default_args, alias_outputs_in_place=None, **kwargs
 ):
     """Construct and register a platform-specific Torch native NKI kernel.
 
@@ -1053,12 +1064,15 @@ def register_kernel_to_torch(
         arg_names (list[str]): Kernel argument names in call order.
         kernel_default_args (dict[str, Any]): Default values keyed by argument name.
         alias_outputs_in_place (bool, optional): Deduplicate returned mutated inputs so the NEFF
-            writes them in place. Defaults to ``False``.
+            writes them in place. Defaults to ``None``, which uses the value of the ``nki_op``
+            that encloses the registration (``False`` outside an ``nki_op``).
         **kwargs (Any): Additional ``TorchNativeKernel`` options.
 
     Returns:
         int: Existing or newly assigned kernel identifier.
     """
+    if alias_outputs_in_place is None:
+        alias_outputs_in_place = _alias_outputs_in_place.get()
     kernel = TorchNativeKernel(nki_func, **k_fields, target=get_platform_target(), **kwargs)
     return kernel_registry.add_kernel(
         kernel, arg_names, kernel_default_args, alias_outputs_in_place=alias_outputs_in_place
@@ -1066,7 +1080,10 @@ def register_kernel_to_torch(
 
 
 def wrap_nki(
-    nki_kernel, has_side_effect: bool = False, alias_outputs_in_place: bool = False, **kwargs
+    nki_kernel,
+    has_side_effect: bool = False,
+    alias_outputs_in_place: bool | None = None,
+    **kwargs,
 ) -> Any:
     """Wrap an ``nki.jit`` kernel in a traceable callable.
 
@@ -1079,7 +1096,10 @@ def wrap_nki(
         has_side_effect (bool, optional): Preserve calls whose effect is the call itself under
             dead-code elimination. Defaults to ``False``.
         alias_outputs_in_place (bool, optional): Deduplicate returned mutated inputs so the NEFF
-            writes them in place. Defaults to ``False``.
+            writes them in place. A returned mutated input is then the input tensor itself, not
+            a copy. Applies to eager calls through the NKI eager dispatch only; it has no effect
+            under ``torch.compile``. Defaults to ``None``, which uses the value of the
+            ``nki_op`` that encloses this ``wrap_nki`` call (``False`` outside an ``nki_op``).
         **kwargs (Any): Additional kernel registration options.
 
     Returns:
@@ -1117,6 +1137,7 @@ def nki_op(
     fn: Callable | None = None,
     mutates_args: str | Iterable[str] = {},
     fake_fn: Callable | None = None,
+    alias_outputs_in_place: bool = False,
 ) -> Callable:
     """Create a PyTorch custom operator backed by an NKI implementation.
 
@@ -1127,6 +1148,10 @@ def nki_op(
             or ``"unknown"``. Defaults to ``{}``.
         fake_fn (Callable, optional): Fake-tensor implementation; ``fn`` is used when omitted.
             Defaults to ``None``.
+        alias_outputs_in_place (bool, optional): Apply ``alias_outputs_in_place`` to the NKI
+            kernels that ``fn`` calls directly as ``nki.jit`` kernels or wraps with ``wrap_nki``.
+            A ``wrap_nki`` callable made outside ``fn`` keeps its own value. An inner
+            ``wrap_nki`` call that sets the flag overrides it. Defaults to ``False``.
 
     Returns:
         Callable: Decorator when ``fn`` is ``None``; otherwise the registered custom operator.
@@ -1138,6 +1163,15 @@ def nki_op(
 
     Note:
         Pass ``fake_fn`` when ``fn`` cannot run on fake or meta tensors.
+
+    Note:
+        Set ``alias_outputs_in_place`` only when ``fn`` does not return a tensor that a kernel
+        mutates. With the flag, that tensor is the input itself, and PyTorch rejects a custom
+        operator output that aliases an input.
+
+    Note:
+        ``alias_outputs_in_place`` applies to eager calls through the NKI eager dispatch only.
+        It has no effect under ``torch.compile``, which writes mutated outputs in place.
     """
 
     def dec(fn: Callable):
@@ -1150,6 +1184,13 @@ def nki_op(
         Returns:
             Callable: Registered PyTorch custom operator.
         """
+
+        def run_fn(*args, **kwargs):
+            token = _alias_outputs_in_place.set(alias_outputs_in_place)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _alias_outputs_in_place.reset(token)
 
         def backend_fn(*args, **kwargs):
             # Int64 mode policy gate. NKI's kernel language doesn't yet
@@ -1238,12 +1279,12 @@ def nki_op(
                     if mode == Int64Mode.NATIVE:
                         _warn_once_nki_int64_demotion(name)
                     cast_args, cast_kwargs, restore = _cast_int64_args_to_int32(args, kwargs)
-                    return restore(fn(*cast_args, **cast_kwargs))
+                    return restore(run_fn(*cast_args, **cast_kwargs))
 
                 # native + NATIVE NKI, or native_strict + NATIVE NKI:
                 # pass-through. NKI runs int64 natively.
 
-            return fn(*args, **kwargs)
+            return run_fn(*args, **kwargs)
 
         result = custom_op(
             name,

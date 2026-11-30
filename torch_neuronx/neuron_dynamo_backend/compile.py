@@ -94,24 +94,76 @@ def _content_key(mlir_bytes: bytes) -> str:
     return hashlib.sha256(mlir_bytes).hexdigest() + ":" + global_version_hash()
 
 
+def _compiler_args_text(compiler_args) -> str:
+    """Return the torch.compile option ``compiler_args`` as the text that compile_graph takes.
+
+    The text has the syntax of ``NEURON_CC_FLAGS``: compile_graph splits it at spaces, and single
+    quotes keep a value with spaces as one argument. neuronx-cc parses and checks the flags.
+
+    Args:
+        compiler_args (str | Sequence[str] | None): neuronx-cc flags for one graph. A string has
+            the syntax of ``NEURON_CC_FLAGS`` and is passed as it is. Each item of a sequence is
+            one argument: an item with a space is put in single quotes.
+
+    Returns:
+        str: The flags as one string, or ``""`` if there are none.
+
+    Raises:
+        ValueError: An item of a sequence is empty or holds a single quote, which the split
+            cannot keep as one argument.
+    """
+    if not compiler_args:
+        return ""
+    if isinstance(compiler_args, str):
+        return compiler_args.strip()
+    parts = []
+    for arg in compiler_args:
+        if not arg or "'" in arg:
+            raise ValueError(
+                f"compiler_args item {arg!r}: an item must be non-empty and hold no single quote"
+            )
+        parts.append(f"'{arg}'" if " " in arg else arg)
+    return " ".join(parts)
+
+
+def _graph_key(mlir_bytes: bytes, compiler_args: str, *, wlo: bool = False) -> str:
+    """Return the in-memory NEFF key: the content key, a tag of the graph flags, and "|wlo"."""
+    key = _content_key(mlir_bytes)
+    if compiler_args:
+        key += "|cc=" + hashlib.sha256(compiler_args.encode()).hexdigest()[:16]
+    return key + "|wlo" if wlo else key
+
+
+def _compile_graph(
+    key: str, mlir_bytes: bytes, has_collectives: bool, compiler_args: str, **kwargs
+):
+    if compiler_args:
+        kwargs["compiler_args"] = compiler_args
+    return torch_neuronx._C.compile_graph(key, mlir_bytes, has_collectives, **kwargs)
+
+
 def _submit_mlir_bytes(
     mlir_bytes: bytes,
     *,
     has_collectives: bool,
     use_tensorizer: bool = False,
+    compiler_args: str = "",
 ) -> str:
     """Submit serialized MLIR and track its NEFF cache key."""
-    exec_handle = torch_neuronx._C.compile_graph(
-        _content_key(mlir_bytes),
+    exec_handle = _compile_graph(
+        _graph_key(mlir_bytes, compiler_args),
         mlir_bytes,
         has_collectives,
+        compiler_args,
         use_tensorizer=use_tensorizer,
     )
     _add_compiled_cache_key(ArtifactType.NEURON_NEFF, exec_handle)
     return exec_handle
 
 
-def _submit_mlir_bytes_wlo(mlir_bytes: bytes, *, has_collectives: bool) -> str:
+def _submit_mlir_bytes_wlo(
+    mlir_bytes: bytes, *, has_collectives: bool, compiler_args: str = ""
+) -> str:
     """Submit serialized MLIR via the async WLO path and return its execution handle.
 
     The base key carries a "|wlo" suffix: the C++ CompilationCacheKey infers wlo_enabled from it
@@ -125,10 +177,11 @@ def _submit_mlir_bytes_wlo(mlir_bytes: bytes, *, has_collectives: bool) -> str:
     the torch.compile pipeline. The "|wlo" suffix on the returned handle is the marker that path
     keys off.
     """
-    exec_handle = torch_neuronx._C.compile_graph(
-        _content_key(mlir_bytes) + "|wlo",
+    exec_handle = _compile_graph(
+        _graph_key(mlir_bytes, compiler_args, wlo=True),
         mlir_bytes,
         has_collectives,
+        compiler_args,
         wlo=True,
     )
     _add_compiled_cache_key(ArtifactType.NEURON_NEFF, exec_handle)
@@ -162,6 +215,8 @@ class CompileGraph:
             Defaults to ``False``.
         use_tensorizer (bool, optional): Whether to lower through the tensorizer path.
             Defaults to ``False``.
+        compiler_args (str, optional): neuronx-cc flags for this graph, as from
+            ``_compiler_args_text``. Their tag is part of the NEFF key. Defaults to ``""``.
 
     Note:
         ``segment_id`` and ``graph_name`` do not participate in compilation or cache keying.
@@ -176,6 +231,7 @@ class CompileGraph:
         graph_name: str,
         has_collectives: bool = False,
         use_tensorizer: bool = False,
+        compiler_args: str = "",
     ):
         """Initialize compilation context.
 
@@ -189,6 +245,7 @@ class CompileGraph:
             has_collectives (bool): Whether graph contains collective operations.
             use_tensorizer (bool): Whether to use the tensorizer compilation path.
             graph_name (str): Deterministic graph name for cache key.
+            compiler_args (str): neuronx-cc flags for this graph.
         """
         self.mlir = mlir
         self.model_name = model_name
@@ -196,6 +253,7 @@ class CompileGraph:
         self.has_collectives = has_collectives
         self.use_tensorizer = use_tensorizer
         self.graph_name = graph_name
+        self.compiler_args = compiler_args
 
     def serialize(self) -> bytes:
         """Return the exact bytes that ``compile()`` submits to the compiler.
@@ -251,12 +309,15 @@ class CompileGraph:
                 mlir_bytes,
                 has_collectives=self.has_collectives,
                 use_tensorizer=self.use_tensorizer,
+                compiler_args=self.compiler_args,
             )
 
         # WLO: submit async and return the handle. The wrapped_neff.hlo sidecar (and the weight
         # transforms parsed from it) is fetched lazily at executor-build time, not here — see
         # _submit_mlir_bytes_wlo. The "|wlo" handle carries the marker the executor keys off.
-        exec_handle = _submit_mlir_bytes_wlo(mlir_bytes, has_collectives=self.has_collectives)
+        exec_handle = _submit_mlir_bytes_wlo(
+            mlir_bytes, has_collectives=self.has_collectives, compiler_args=self.compiler_args
+        )
         logger.debug(
             f"WLO: async submit complete, sidecar deferred; execution_cache_key={exec_handle}"
         )

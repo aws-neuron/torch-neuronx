@@ -1,11 +1,105 @@
 """Comparison operations."""
 
 import torch
+from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
 
-from ..operation_registry import register_aten
+from ..operation_registry import logical_arg, register_aten
 from ..validation import check_broadcast_shapes, make_non_boolean_out_validator
 from .constants import INT_DTYPES
 from .unary import _validate_float_promoting_out
+
+_DEFAULT_PROMOTION = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+
+# The integer dtypes that the dispatcher widens to int32 before it lowers an op.
+_NARROW_INT_DTYPES = (torch.uint8, torch.int8, torch.int16)
+
+
+def _wrap_into(value, dtype):
+    """Convert an integer ``value`` to ``dtype`` as a cast does: modulo 2**bits.
+
+    Args:
+        value (int | torch.Tensor): An integer, or an integer tensor of any dtype.
+        dtype (torch.dtype): A narrow integer dtype (``int8``, ``uint8`` or ``int16``).
+
+    Returns:
+        int | torch.Tensor: ``value`` in the range of ``dtype``. A tensor keeps its dtype.
+    """
+    info = torch.iinfo(dtype)
+    mask = (1 << info.bits) - 1
+    if info.min == 0:
+        return value & mask
+    return ((value - info.min) & mask) + info.min
+
+
+def _fits(dtype, result_dtype):
+    """Return whether every value of ``dtype`` is a value of the integer ``result_dtype``."""
+    if dtype == torch.bool:
+        return True
+    if dtype.is_floating_point or dtype.is_complex:
+        return False
+    info, result = torch.iinfo(dtype), torch.iinfo(result_dtype)
+    return result.min <= info.min and info.max <= result.max
+
+
+def _clamp_in_int32(x, *bounds):
+    """Return the operands of a clamp whose result dtype is a narrow integer, or ``None``.
+
+    ATen converts each operand to the result dtype before it compares, so
+    ``clamp_min(uint8 x, -1)`` is 255 everywhere. The dispatcher widens a uint8 ``x`` to
+    int32 and passes a Python bound as a 0-d int32 tensor, so a plain comparison gives ``x``.
+    The bound is a runtime input, so the conversion is in the graph, and the comparison runs
+    in int32. The result dtype comes from the caller's arguments (``logical_arg``). c10
+    converts a Python bound only when ``|bound| <= 2**bits - 1`` and raises for a larger one;
+    such a bound stays unconverted, as on the plain int32 comparison.
+
+    Args:
+        x (torch.Tensor): The input.
+        *bounds (int | float | bool | torch.Tensor | None): The bounds, in their positions
+            after ``x``.
+
+    Returns:
+        tuple | None: ``(x, bounds, out_dtype)``: ``x`` and the bounds as int32 tensors (a
+            bound that is ``None`` stays ``None``), and the result dtype of the traced
+            arguments. ``None`` when the caller's result dtype is not ``int8``, ``uint8`` or
+            ``int16``.
+    """
+    operands = (x, *bounds)
+    caller = [logical_arg(i, value) for i, value in enumerate(operands)]
+    present = [value for value in caller if value is not None]
+    result_dtype = elementwise_dtypes(*present, type_promotion_kind=_DEFAULT_PROMOTION)[1]
+    if result_dtype not in _NARROW_INT_DTYPES:
+        return None
+    traced = [value for value in operands if value is not None]
+    out_dtype = elementwise_dtypes(*traced, type_promotion_kind=_DEFAULT_PROMOTION)[1]
+    converted = []
+    for value, caller_value in zip(operands, caller, strict=False):
+        if value is None:
+            converted.append(None)
+            continue
+        python_bound = not isinstance(caller_value, torch.Tensor)
+        if python_bound:
+            # ATen rejects a Python integer outside a signed result dtype, so only an
+            # unsigned result dtype converts a Python integer.
+            exact = isinstance(caller_value, bool) or result_dtype.is_signed
+        else:
+            exact = _fits(caller_value.dtype, result_dtype)
+        limit = (1 << torch.iinfo(result_dtype).bits) - 1
+        if not isinstance(value, torch.Tensor):
+            if not exact and abs(value) <= limit:
+                value = _wrap_into(value, result_dtype)
+            converted.append(torch.tensor(value).to(device=x.device, dtype=torch.int32))
+            continue
+        value = value.to(torch.int32)
+        if exact:
+            converted.append(value)
+        elif python_bound:
+            # The bound is a runtime input, so the range check is in the graph too.
+            converted.append(
+                torch.where(value.abs() <= limit, _wrap_into(value, result_dtype), value)
+            )
+        else:
+            converted.append(_wrap_into(value, result_dtype))
+    return converted[0], converted[1:], out_dtype
 
 
 def _validate_broadcast_and_out(x, other=None, *args, out=None, **kwargs):
@@ -140,6 +234,15 @@ def torch_clamp(x, min=None, max=None, out=None):
     if min is None and max is None:
         raise RuntimeError("torch.clamp: At least one of 'min' or 'max' must not be None")
 
+    narrow = _clamp_in_int32(x, min, max)
+    if narrow is not None:
+        x, (min, max), out_dtype = narrow
+        if min is not None:
+            x = torch.maximum(x, min)
+        if max is not None:
+            x = torch.minimum(x, max)
+        return x.to(out_dtype)
+
     # Handle tensor bounds with torch.maximum/minimum to avoid StableHLO
     # broadcast_dimensions errors on rank mismatch.
     # Promote to common dtype to match PyTorch's dtype promotion rules.
@@ -184,6 +287,10 @@ def torch_clamp_max(x, max, out=None):
         With integer ``x``, floating tensor ``max``, and integer ``out``, registration
         currently copy-casts the floating result into ``out``.
     """
+    narrow = _clamp_in_int32(x, max)
+    if narrow is not None:
+        x, (max,), out_dtype = narrow
+        return torch.minimum(x, max).to(out_dtype)
     if isinstance(max, torch.Tensor):
         # Use torch.minimum instead of torch.clamp_max: it handles broadcasting
         # natively, avoiding StableHLO broadcast_dimensions errors on rank mismatch
@@ -215,6 +322,10 @@ def torch_clamp_min(x, min, out=None):
         torch.Tensor: Lower-bounded tensor, promoted with a tensor bound; aliases ``out`` when
             provided.
     """
+    narrow = _clamp_in_int32(x, min)
+    if narrow is not None:
+        x, (min,), out_dtype = narrow
+        return torch.maximum(x, min).to(out_dtype)
     if isinstance(min, torch.Tensor):
         # Use torch.maximum instead of torch.clamp_min: it handles broadcasting
         # natively, avoiding StableHLO broadcast_dimensions errors on rank mismatch

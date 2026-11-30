@@ -3,6 +3,9 @@ load("@rules_uv//uv:pip.bzl", "pip_compile")
 load("@rules_proto//proto:defs.bzl", "proto_library")
 load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 
+# NccWorkerTest runs the real worker.
+exports_files(["torch_neuronx/compilation_service/ncc_worker.py"])
+
 # Common compiler options for all targets in this package
 # -Werror is scoped to this package only, not applied to external dependencies
 PACKAGE_COPTS = ["-Werror", "-Wno-interference-size", "-Wno-deprecated-declarations", "-DFMT_HEADER_ONLY"]
@@ -14,12 +17,32 @@ pip_compile(
 )
 
 cc_library(
+    name = "platform_utils",
+    srcs = [
+        "torch_neuronx/csrc/core/utils/Environment.cpp",
+        "torch_neuronx/csrc/core/utils/PlatformUtils.cpp",
+    ],
+    hdrs = [
+        "torch_neuronx/csrc/core/utils/Environment.h",
+        "torch_neuronx/csrc/core/utils/PlatformUtils.h",
+    ],
+    copts = PACKAGE_COPTS,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@nrt//:nrt",
+        "@torch//:headers",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
     name = "device",
     srcs = ["torch_neuronx/csrc/core/NeuronDevice.cpp"],
     hdrs = ["torch_neuronx/csrc/core/NeuronDevice.h"],
     copts = PACKAGE_COPTS + ["-fvisibility=default"],
     visibility = ["//visibility:public"],
     deps = [
+        ":platform_utils",
         "@nrt//:nrt",
         "@torch//:headers",
     ],
@@ -42,10 +65,11 @@ cc_library(
         "torch_neuronx/csrc/core/cache/FileLock.cpp",
         "torch_neuronx/csrc/core/cache/CompilationCacheKey.cpp",
         "torch_neuronx/csrc/core/cache/PersistentCacheBackend.cpp",
+        "torch_neuronx/csrc/core/compilation/service/NccWorker.cpp",
+        "torch_neuronx/csrc/core/precompiled/PrecompiledLibrary.cpp",
         "torch_neuronx/csrc/core/compilation/NeuronCompiler.cpp",
         "torch_neuronx/csrc/core/compilation/experimental/TensorizerCompiler.cpp",
         "torch_neuronx/csrc/core/KernelExecution.cpp",
-        "torch_neuronx/csrc/core/utils/PlatformUtils.cpp",
         "torch_neuronx/csrc/core/utils/ProcessExecutor.cpp",
         "torch_neuronx/csrc/core/utils/TempDirectory.cpp",
         "torch_neuronx/csrc/core/utils/StringUtils.cpp",
@@ -69,6 +93,7 @@ cc_library(
         "torch_neuronx/csrc/core/cache/FileLock.h",
         "torch_neuronx/csrc/core/cache/CompilationCacheKey.h",
         "torch_neuronx/csrc/core/cache/PersistentCacheBackend.h",
+        "torch_neuronx/csrc/core/precompiled/PrecompiledLibrary.h",
         "torch_neuronx/csrc/core/OperationContext.h",
         "torch_neuronx/csrc/core/ProfilerMappingCollector.h",
         "torch_neuronx/csrc/core/KernelExecution.h",
@@ -77,10 +102,10 @@ cc_library(
         "torch_neuronx/csrc/core/dispatch/DispatchUtils.h",
         "torch_neuronx/csrc/core/dispatch/Int64Policy.h",
         "torch_neuronx/csrc/core/NeuronLogging.h",
+        "torch_neuronx/csrc/core/compilation/service/NccWorker.h",
         "torch_neuronx/csrc/core/compilation/NeuronCompiler.h",
         "torch_neuronx/csrc/core/compilation/experimental/TensorizerCompiler.h",
         "torch_neuronx/csrc/core/utils/ProcessExecutor.h",
-        "torch_neuronx/csrc/core/utils/PlatformUtils.h",
         "torch_neuronx/csrc/core/utils/StringUtils.h",
         "torch_neuronx/csrc/core/runtime/NRTHandler.h",
         "torch_neuronx/csrc/core/runtime/NRTUtils.h",
@@ -110,11 +135,13 @@ cc_library(
         ":concatenation",
         ":non_temporal_memcpy",
         ":dtype_cast_vec",
+        ":platform_utils",
         "@xxhash",
         "@nrt//:nrt",
         "@torch//:headers",
         "@torch//:runtime_headers",
         "@rules_python//python/cc:current_py_cc_headers",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:Support",
@@ -142,8 +169,12 @@ cc_library(
         "torch_neuronx/csrc/core/utils/CPUFallbackExecutor.cpp",
         "torch_neuronx/csrc/core/utils/OpErrorHandler.cpp",
         "torch_neuronx/csrc/core/OperationExecutionEngine.cpp",
+        "torch_neuronx/csrc/core/OperationExecutionEngineSequencePublisher.cpp",
+        "torch_neuronx/csrc/core/OperationExecutionEngineStallDetector.cpp",
         "torch_neuronx/csrc/core/utils/HostChain.cpp",
         "torch_neuronx/csrc/core/NeuronOpTracking.cpp",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.cpp",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationGroupTracking.cpp",
         "torch_neuronx/csrc/core/utils/CopyUtils.cpp",
         "torch_neuronx/csrc/core/utils/PackedInt64Utils.cpp",
         "torch_neuronx/csrc/core/utils/NonTemporalMemcpy.cpp",
@@ -157,6 +188,7 @@ cc_library(
         "torch_neuronx/csrc/profiler/TorchStubs.cpp",
         "torch_neuronx/csrc/profiler/NConfigParser.cpp",
         "torch_neuronx/csrc/profiler/ProfilerEventBuffer.cpp",
+        "torch_neuronx/csrc/profiler/OpTimelineDump.cpp",
         "torch_neuronx/csrc/profiler/CorrelationTracker.cpp",
         "torch_neuronx/csrc/profiler/LazyInitStub.cpp",
     ],
@@ -182,6 +214,9 @@ cc_library(
         "torch_neuronx/csrc/core/utils/HostChain.h",
         "torch_neuronx/csrc/core/OperationExecutionEngine.h",
         "torch_neuronx/csrc/core/NeuronOpTracking.h",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationGroupTracking.h",
+        "torch_neuronx/csrc/core/metrics/BoundedBuffer.h",
         "torch_neuronx/csrc/core/utils/CopyUtils.h",
         "torch_neuronx/csrc/core/utils/PackedInt64Utils.h",
         "torch_neuronx/csrc/core/utils/NonTemporalMemcpy.h",
@@ -200,6 +235,7 @@ cc_library(
         "torch_neuronx/csrc/profiler/LogWrapper.h",
         "torch_neuronx/csrc/profiler/NConfigParser.h",
         "torch_neuronx/csrc/profiler/ProfilerEventBuffer.h",
+        "torch_neuronx/csrc/profiler/OpTimelineDump.h",
         "torch_neuronx/csrc/profiler/CorrelationTracker.h",
         "torch_neuronx/csrc/core/metrics/NeuronMemorySnapshot.h",
     ],
@@ -252,6 +288,7 @@ cc_library(
         "torch_neuronx/csrc/profiler/Session.cpp",
         "torch_neuronx/csrc/profiler/NConfigParser.cpp",
         "torch_neuronx/csrc/profiler/ProfilerEventBuffer.cpp",
+        "torch_neuronx/csrc/profiler/OpTimelineDump.cpp",
         "torch_neuronx/csrc/profiler/CorrelationTracker.cpp",
         "torch_neuronx/csrc/profiler/LazyInitStub.cpp",
     ],
@@ -261,9 +298,11 @@ cc_library(
         "torch_neuronx/csrc/profiler/Session.h",
         "torch_neuronx/csrc/profiler/NConfigParser.h",
         "torch_neuronx/csrc/profiler/ProfilerEventBuffer.h",
+        "torch_neuronx/csrc/profiler/OpTimelineDump.h",
         "torch_neuronx/csrc/profiler/CorrelationTracker.h",
         "torch_neuronx/csrc/profiler/LogWrapper.h",
         "torch_neuronx/csrc/core/NeuronLogging.h",
+        "torch_neuronx/csrc/core/streams/StreamConfig.h",
     ],
     copts = PACKAGE_COPTS + ["-I.", "-fvisibility=default"],
     visibility = ["//visibility:public"],
@@ -285,6 +324,7 @@ test_suite(
         "//tests/csrc:SessionTest",
         "//tests/csrc:ProfilerTest",
         "//tests/csrc:ProfilerEventBufferTest",
+        "//tests/csrc:OpTimelineDumpTest",
         "//tests/csrc:CorrelationTrackerTest",
         "//tests/csrc:ContinuousExporterTest",
     ],
@@ -371,6 +411,7 @@ cc_library(
     srcs = [
         "torch_neuronx/csrc/core/concatenation/OpConcatUtils.cpp",
         "torch_neuronx/csrc/core/concatenation/ConcatenationCore.cpp",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationValidation.cpp",
         "torch_neuronx/csrc/core/concatenation/ConcatenationEngine.cpp",
         "torch_neuronx/csrc/core/concatenation/IrConcatStrategy.cpp",
         "torch_neuronx/csrc/core/concatenation/IrNodeManager.cpp",
@@ -380,7 +421,11 @@ cc_library(
     hdrs = [
         "torch_neuronx/csrc/core/concatenation/FunctionPruneUtils.h",
         "torch_neuronx/csrc/core/concatenation/ConcatenationCore.h",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationValidation.h",
         "torch_neuronx/csrc/core/concatenation/ConcatenationEngine.h",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h",
+        "torch_neuronx/csrc/core/concatenation/ConcatenationGroupTracking.h",
+        "torch_neuronx/csrc/core/metrics/BoundedBuffer.h",
         "torch_neuronx/csrc/core/concatenation/IrConcatStrategy.h",
         "torch_neuronx/csrc/core/concatenation/IrNodeManager.h",
         "torch_neuronx/csrc/core/concatenation/OpConcatUtils.h",
@@ -496,7 +541,11 @@ cc_library(
     name = "non_temporal_memcpy",
     srcs = ["torch_neuronx/csrc/core/utils/NonTemporalMemcpy.cpp"],
     hdrs = ["torch_neuronx/csrc/core/utils/NonTemporalMemcpy.h"],
-    copts = ["-mavx2", "-mavx512f"],
+    # The sources gate the x86 paths with __x86_64__. Other ISAs reject these flags.
+    copts = select({
+        "@platforms//cpu:x86_64": ["-mavx2", "-mavx512f"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 
@@ -504,16 +553,19 @@ cc_library(
     name = "dtype_cast_vec_avx512",
     srcs = ["torch_neuronx/csrc/core/utils/DtypeCastVecAvx512.cpp"],
     hdrs = ["torch_neuronx/csrc/core/utils/DtypeCastVecAvx512.h"],
-    copts = [
-        "-mavx2",
-        "-mavx512f",
-        "-mavx512bw",
-        "-mavx512vl",
-        "-mavx512dq",
-        "-mf16c",
-        "-DCPU_CAPABILITY_AVX512",
-        "-DCPU_CAPABILITY=AVX512",
-    ],
+    copts = select({
+        "@platforms//cpu:x86_64": [
+            "-mavx2",
+            "-mavx512f",
+            "-mavx512bw",
+            "-mavx512vl",
+            "-mavx512dq",
+            "-mf16c",
+            "-DCPU_CAPABILITY_AVX512",
+            "-DCPU_CAPABILITY=AVX512",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "@torch//:headers",
     ],
@@ -576,6 +628,7 @@ cc_library(
         "torch_neuronx/csrc/core/NeuronBindings.cpp",
         "torch_neuronx/csrc/core/NeuronBarrier.cpp",
         "torch_neuronx/csrc/core/cache/CacheKeyGenerator.cpp",
+        "torch_neuronx/csrc/core/dispatch/DispatchCacheRecord.cpp",
         "torch_neuronx/csrc/core/dispatch/DispatchUtils.cpp",
         "torch_neuronx/csrc/core/dispatch/DtypeUtils.cpp",
         "torch_neuronx/csrc/core/dispatch/CpuFallback.cpp",
@@ -593,6 +646,7 @@ cc_library(
         "torch_neuronx/csrc/core/NeuronBarrier.h",
         "torch_neuronx/csrc/core/NeuronOpsApi.h",
         "torch_neuronx/csrc/core/cache/CacheKeyGenerator.h",
+        "torch_neuronx/csrc/core/dispatch/DispatchCacheRecord.h",
         "torch_neuronx/csrc/core/dispatch/DispatchUtils.h",
         "torch_neuronx/csrc/core/dispatch/DtypeUtils.h",
         "torch_neuronx/csrc/core/dispatch/CpuFallback.h",
@@ -650,9 +704,11 @@ cc_binary(
         "-fPIC",
         "-fwrapv",
     ],
+    additional_linker_inputs = ["torch_neuronx/csrc/_C.lds"],
     linkopts = [
         "-Wl,--no-as-needed",
         "-Wl,-soname,_C.so",
+        "-Wl,--version-script=$(location torch_neuronx/csrc/_C.lds)",
         "-lstdc++fs",
     ],
     linkshared = 1,
@@ -703,6 +759,14 @@ cc_library(
 sh_test(
     name = "no_device_libs_test",
     srcs = ["tests/no_device_libs.sh"],
+    args = ["$(location :_C.so)"],
+    data = [":_C.so"],
+)
+
+# Verify _C.so exports no protobuf or abseil symbol (see torch_neuronx/csrc/_C.lds).
+sh_test(
+    name = "exported_symbols_test",
+    srcs = ["tests/exported_symbols.sh"],
     args = ["$(location :_C.so)"],
     data = [":_C.so"],
 )

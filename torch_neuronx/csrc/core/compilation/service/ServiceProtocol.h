@@ -35,9 +35,18 @@ struct CompileResponse {
   bool success;
   std::string neff_cache_path;  // path to compiled NEFF temp file
   std::string error_message;    // compiler error message on failure
+  // Appended after the strings, so a reader of the older layout ignores them. -1 means not sent.
+  int64_t queue_wait_ns = -1;  // job enqueue to worker start
+  int64_t compile_ns = -1;     // compiler call in the worker
 
   std::vector<uint8_t> Serialize() const;
   static CompileResponse Deserialize(const uint8_t* data, size_t len);
+};
+
+// Compile timing that CompilationServiceClient::CompileSync returns. -1 means not available.
+struct ServiceCompileTiming {
+  int64_t queue_wait_ns = -1;
+  int64_t compile_ns = -1;
 };
 
 // Blocking send/recv helpers for Unix domain sockets.

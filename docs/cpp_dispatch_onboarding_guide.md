@@ -158,7 +158,8 @@ Add `preprocessing=` to your `@register_aten` decorator:
 - **`Preprocessing.SHAPE_ONLY`** — preprocessing only reshapes/validates based on shapes.
   Does NOT read tensor values. C++ caches the lowering and replays it.
 - **`Preprocessing.VALUE_DEPENDENT`** — preprocessing reads tensor values (`.item()`,
-  `torch.nonzero()`, etc.). C++ never caches the entry, so the op re-lowers per call.
+  `torch.nonzero()`, etc.). C++ does not cache the entry, so the op re-lowers per call.
+  `cache_if_set_argnames` is the exception (see below).
 
 **When in doubt, use `Preprocessing.VALUE_DEPENDENT`** — it's the safe default. A wrong
 `Preprocessing.SHAPE_ONLY` classification can cause silent correctness bugs (stale cache).
@@ -180,12 +181,18 @@ Both calls build the same key, so the second replays the first's NEFF and return
 No error, just the wrong shape.
 
 `VALUE_DEPENDENT` gives up that entry. Every call re-enters Python, re-runs the
-preprocessing factory, and re-lowers. Execution stays in C++.
+preprocessing factory, and re-lowers. Execution stays in C++. The one exception is a call
+that `cache_if_set_argnames` makes cacheable (see below).
 
 **It does not disable caching.** The HLO/NEFF cache inside `kernel.lower` still applies, keyed
 on the *preprocessed* args, where the resolved value is a static arg. In a training loop where
 `num_classes` is always the vocab size, that cache hits and nothing recompiles. Only a changed
 resolved value costs a compile. The per-call cost is the Python round-trip, not a compile.
+
+`cache_if_set_argnames=("name",)` caches a call when each named static arg is not `None`.
+The key then holds the value, so a hit is safe. A `None` call still re-lowers. Use it when an
+explicit argument replaces the value that the factory reads (`repeat_interleave.Tensor` with
+`output_size`). Each name must also be in `static_argnames`.
 
 Set `preprocessing=Preprocessing.VALUE_DEPENDENT` when the factory resolves a value into the
 graph. Use `Preprocessing.SHAPE_ONLY` in every other case.
@@ -292,7 +299,8 @@ Supported postprocess patterns:
 C++ `DispatchImpl` calls it on cache miss. Cache hits are pure C++, zero Python.
 
 **`Preprocessing.VALUE_DEPENDENT`** → `_make_preprocessing_lower` as above, but the
-dispatch entry is never cached: every call re-lowers in Python and executes in C++.
+dispatch entry is not cached: every call re-lowers in Python and executes in C++. A call
+with each `cache_if_set_argnames` arg set is cached as for shape-only.
 
 ### Step 5: Testing Checklist
 

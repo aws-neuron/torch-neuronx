@@ -205,6 +205,91 @@ class BuildTimer:
                 print(f"[TIMING] {self.operation_name} failed after {duration:.2f} seconds")
 
 
+def build_precompiled():
+    """Pre-compile the NEFFs of ``torch_neuronx/precompiled/manifest.py`` into the package.
+
+    Runs after the extension build when ``TORCH_NEURONX_BUILD_PRECOMPILED=1``. A wheel gets the
+    packs only from a ``build_ext`` step before ``bdist_wheel``, because ``build_py`` copies the
+    package data before ``build_ext`` runs. A failure only gives a warning, and the package has
+    no pack for the failed targets.
+    """
+    if os.environ.get("TORCH_NEURONX_BUILD_PRECOMPILED") != "1":
+        return
+    import hashlib
+    import shutil
+    from importlib.metadata import PackageNotFoundError, version
+
+    precompiled_dir = ROOT_DIR / PACKAGE_NAME / "precompiled"
+    stamp_file = precompiled_dir / "packs.stamp"
+    extension = ROOT_DIR / PACKAGE_NAME / "_C.so"
+    torch_mlir = ROOT_DIR / "third_party" / "torch-mlir" / "python"
+
+    def fail(reason):
+        stamp_file.unlink(missing_ok=True)
+        shutil.rmtree(precompiled_dir / "packs", ignore_errors=True)
+        print(
+            f"WARNING: The pre-compiled pack build failed: {reason} "
+            "The package has no pre-compiled NEFFs.",
+            file=sys.stderr,
+        )
+
+    if not extension.exists():
+        fail(f"{extension} is missing.")
+        return
+    # The packs depend on the extension, the lowering sources and the versions of the packages
+    # that lower and compile. _build_config.py changes between the build_ext and the
+    # bdist_wheel step of a release build, and it does not change a NEFF.
+    digest = hashlib.sha256()
+    for name in ("torch", "neuronx-cc", "nki"):
+        try:
+            digest.update(f"{name}={version(name)}".encode())
+        except PackageNotFoundError:
+            digest.update(f"{name}=none".encode())
+    sources = sorted(
+        p
+        for tree in (ROOT_DIR / PACKAGE_NAME, torch_mlir)
+        for p in tree.rglob("*.py")
+        if p.name != "_build_config.py"
+    )
+    for path in [extension, *sources]:
+        digest.update(str(path).encode())
+        digest.update(path.read_bytes())
+    stamp = digest.hexdigest()
+    previous = stamp_file.read_text() if stamp_file.exists() else None
+    if previous == stamp and (precompiled_dir / "packs").is_dir():
+        print("The pre-compiled packs match the build inputs. Skipping the build.")
+        return
+    # The pack records the version of the neuronx-cc package, and a process uses the pack only
+    # when its own version is the same.
+    try:
+        version("neuronx-cc")
+    except PackageNotFoundError:
+        fail("the neuronx-cc package is not installed.")
+        return
+    # Each call runs the neuronx-cc executable. Without it, each call fails.
+    if shutil.which("neuronx-cc") is None:
+        fail("neuronx-cc is not on PATH.")
+        return
+    paths = [str(ROOT_DIR), str(torch_mlir)]
+    if os.environ.get("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths))
+    with BuildTimer("Pre-compiled Pack Build"):
+        result = subprocess.run(
+            [sys.executable, "-m", f"{PACKAGE_NAME}.precompiled.build"], cwd=ROOT_DIR, env=env
+        )
+    if result.returncode not in (0, 2):
+        fail("look at the output above.")
+        return
+    stamp_file.write_text(stamp)
+    if result.returncode == 2:
+        # The tool wrote the packs of the other variants. A skipped call is only a warning.
+        print(
+            "WARNING: A pre-compiled pack variant compiled no NEFF. Look at the output above.",
+            file=sys.stderr,
+        )
+
+
 class BuildPyCommand(build_ext):
     """Generate Python modules from bundled protocol buffer definitions."""
 
@@ -329,6 +414,7 @@ if is_building:
                             ) from e
                         # Run custom extension
                         build_ext.run(self)
+                    build_precompiled()
 
                 def _fix_rpath(self, so_path):
                     """Rewrite RPATH for the installed wheel layout.
@@ -714,7 +800,14 @@ setup(
     ),
     package_dir={"torch_mlir": "third_party/torch-mlir/python/torch_mlir"},
     package_data={
-        PACKAGE_NAME: ["*.dll", "*.dylib", "*.so", "protos/**/*.py", "**/*.jinja"],
+        PACKAGE_NAME: [
+            "*.dll",
+            "*.dylib",
+            "*.so",
+            "protos/**/*.py",
+            "**/*.jinja",
+            "precompiled/packs/**/*",
+        ],
         "torch_mlir": ["*.so", "_mlir_libs/*.so"],
     },
     ext_modules=ext_modules,

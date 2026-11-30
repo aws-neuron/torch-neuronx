@@ -27,6 +27,19 @@ repos:
       - id: pretty-format-json
         args: [--autofix]
 
+  # actionlint-py installs the upstream actionlint release with pip.
+  # The lint runner has Python, but no Go or Docker.
+  - repo: https://github.com/Mateusz-Grzelinski/actionlint-py
+    rev: v1.7.12.25
+    hooks:
+      - id: actionlint
+        files: ^\.github(-public)?/workflows/
+        # actionlint runs shellcheck from PATH. Pin it to get the same result on each host.
+        # No step uses "shell: python", so pyflakes is off.
+        additional_dependencies: [shellcheck-py==0.11.0.1]
+        # Neuron CI reads job settings from the neuron.* runner labels.
+        args: [-pyflakes=, '-ignore=label "neuron[^"]*" is unknown']
+
   - repo: local
     hooks:
       - id: torch-mlir-python-bindings
@@ -35,3 +48,9 @@ repos:
         language: system
         pass_filenames: false
         files: ^third_party/torch-mlir/(include/torch-mlir/Dialect/Torch/IR/.*\.td|python/torch_mlir/dialects/(TorchBinding\.td|_torch_ops_gen\.py))$
+      - id: lowering-environment
+        name: kLoweringEnvironment classifies each variable of the lowering code
+        entry: tools/check-lowering-environment
+        language: system
+        pass_filenames: false
+        files: ^(tools/check-lowering-environment|torch_neuronx/((python_ops|kernels|neuron_dynamo_backend|distributed|csrc/core/dispatch|csrc/core/lazy_materialization|csrc/distributed)/.*|__init__\.py|utils\.py|int64_policy\.py|nki_hop\.py|csrc/core/KernelExecution\.cpp|csrc/core/NeuronOpsApi\.h|csrc/core/utils/PackedInt64Utils\.cpp))$

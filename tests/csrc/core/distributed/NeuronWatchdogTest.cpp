@@ -1,3 +1,4 @@
+#include <ATen/ATen.h>
 #include <Python.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -387,6 +388,92 @@ TEST_F(NeuronWatchdogTest, DetectsCompletedWork) {
 
   watchdog.stop();
   // Should complete without hanging
+}
+
+// A tensor that records the thread and the current Neuron stream of its free.
+struct FreeRecord {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool freed = false;
+  std::thread::id thread_id;
+  c10::StreamId stream_id = -1;
+
+  at::Tensor makeTensor() {
+    static float data[4] = {};
+    return at::from_blob(
+        data, {4},
+        [this](void*) {
+          std::lock_guard<std::mutex> lock(mutex);
+          thread_id = std::this_thread::get_id();
+          stream_id = getCurrentNeuronStream(0).id();
+          freed = true;
+          cv.notify_all();
+        },
+        at::TensorOptions().dtype(at::kFloat));
+  }
+
+  bool waitFreed(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout, [this] { return freed; });
+  }
+};
+
+// A work that the device does not complete, so that the watchdog times it out.
+class IncompleteWork : public NeuronWork {
+ public:
+  IncompleteWork(at::Device device, uint64_t seq_num)
+      : NeuronWork("test_pg_uid", "test_pg_desc", device, 0, "timeout_test", seq_num, {}, false,
+                   /*timeout_ms=*/1) {}
+  bool isCompleted() override { return false; }
+};
+
+TEST_F(NeuronWatchdogTest, CompletedWorkReleasesShelfOnWatchdogThread) {
+  FreeRecord record;  // Must outlive the watchdog.
+  NeuronWatchdog watchdog;
+  watchdog.start();
+
+  auto work_stream = NeuronStream::createStream(0);
+  at::Device device(c10::DeviceType::PrivateUse1, 0);
+  auto work = c10::make_intrusive<NeuronWork>("test_pg_uid", "test_pg_desc", device, 0, "test_op",
+                                              seq_num_++, std::vector<at::Tensor>{}, false, 300000,
+                                              &work_stream, false);
+  {
+    auto tensor = record.makeTensor();
+    work->stash({tensor});
+  }
+  work->setException(std::make_exception_ptr(std::runtime_error("test")));
+  watchdog.enqueueWork(work);
+
+  // No other collective and no cleanup call follow. The watchdog releases the shelf.
+  ASSERT_TRUE(record.waitFreed(2000ms));
+  EXPECT_NE(record.thread_id, std::this_thread::get_id());
+  EXPECT_EQ(record.stream_id, work_stream.id());
+
+  watchdog.stop();
+}
+
+TEST_F(NeuronWatchdogTest, TimedOutWorkKeepsShelfUntilCleanup) {
+  FreeRecord record;  // Must outlive the watchdog.
+  NeuronWatchdog watchdog;
+  watchdog.start();
+
+  // The device can still use the tensors of a timed-out work.
+  at::Device device(c10::DeviceType::PrivateUse1, 0);
+  auto work = c10::make_intrusive<IncompleteWork>(device, seq_num_++);
+  {
+    auto tensor = record.makeTensor();
+    work->stash({tensor});
+  }
+  watchdog.enqueueWork(work);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_FALSE(record.waitFreed(0ms));
+
+  watchdog.cleanupCompletedShelves();
+  EXPECT_TRUE(record.waitFreed(0ms));
+  EXPECT_EQ(record.thread_id, std::this_thread::get_id());
+
+  watchdog.stop();
 }
 
 // =============================================================================

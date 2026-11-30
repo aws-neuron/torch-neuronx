@@ -11,11 +11,13 @@
 #include "torch_neuronx/csrc/core/KernelExecution.h"
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/NeuronOpTracking.h"
 #include "torch_neuronx/csrc/core/NeuronStorageImpl.h"
 #include "torch_neuronx/csrc/core/OperationExecutionEngine.h"
 #include "torch_neuronx/csrc/core/ProfilerMappingCollector.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationMetrics.h"
 #include "torch_neuronx/csrc/core/lazy_materialization/LazyTransformationManager.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/runtime/NRTHandler.h"
@@ -25,16 +27,21 @@
 #include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
 #include "torch_neuronx/csrc/ops/InternalOps.h"
+#include "torch_neuronx/csrc/profiler/OpTimelineDump.h"
 #include "torch_neuronx/csrc/profiler/ProfilerEventBuffer.h"
 
 extern "C" {
 #include <nrt/nrt.h>
 }
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iomanip>
 #include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 // Stream configuration constants
 namespace StreamConfig {
@@ -57,6 +64,43 @@ namespace {
 }  // anonymous namespace
 
 namespace at::neuron {
+
+void CompleteOperationEventWithError(OperationContext* op, const std::exception_ptr& error) {
+  const auto kernel_type = op->GetKernelType();
+  if (kernel_type == KernelTypeEnum::kEvent) {
+    const auto& event_kernel = op->GetKernel<KernelTypeEnum::kEvent>();
+    if (event_kernel.GetEventAction() == EventDirectKernelExecution::EventAction::kSignal) {
+      event_kernel.GetEvent().complete_event_with_error(error);
+    }
+  } else if (kernel_type == KernelTypeEnum::kAlloc) {
+    op->GetKernel<KernelTypeEnum::kAlloc>().GetEvent().complete_event_with_error(error);
+  }
+}
+
+void CompleteRejectedOperation(OperationContext* op, const std::exception_ptr& error) {
+  if (op->TryFinalize()) {
+    CompleteOperationEventWithError(op, error);
+    op->promise.set_value(
+        OperationContextResult::CreateError(torch_neuronx::ExceptionMessage(error)));
+  }
+}
+
+namespace {
+std::string UnscheduledDeviceMessage(const std::string& op_name, c10::DeviceIndex device,
+                                     const std::vector<c10::DeviceIndex>& devices) {
+  if (devices.empty()) {
+    return c10::str("Neuron operation ", op_name, " cannot run: this process has no Neuron ",
+                    "device. Without a device, only compile-only work runs ",
+                    "(torch_neuronx.compiler.compile_only).");
+  }
+  const auto [low, high] = std::minmax_element(devices.begin(), devices.end());
+  const std::string uses = *low == *high ? c10::str("Neuron device ", static_cast<int>(*low))
+                                         : c10::str("Neuron devices ", static_cast<int>(*low),
+                                                    " to ", static_cast<int>(*high));
+  return c10::str("Neuron operation ", op_name, " cannot run on device ", static_cast<int>(device),
+                  ": this process uses ", uses, " only.");
+}
+}  // namespace
 
 // Definition of ProfilerMappingCollector's static atomic unique event id
 std::atomic<uint64_t> ProfilerMappingCollector::next_event_id_{1};
@@ -111,13 +155,46 @@ std::shared_future<OperationContextResult> StreamImpl::SubmitOperationContext(
   operation->stream = this;
   std::string operation_name = operation->GetOpName();
   operation->MarkSubmitted();
+  operation->op_id = NextOperationId();
+  if (operation->RequiresCompilation()) {
+    // The compile cache sees only the kernel, so the kernel carries the op id too.
+    operation->GetCompilableKernel().GetTimeline().op_id.store(operation->op_id,
+                                                               std::memory_order_relaxed);
+  }
 
   OperationContext* op_ptr = operation.get();
   auto future = op_ptr->result_future;
+  auto& engine = NeuronResourceManager::Instance().GetOperationExecutionEngine();
+
+  // Reject without entering any queue: fulfill the promise with the error
+  // and complete the kSignal/kAlloc event so a consumer cannot wait forever.
+  auto reject_operation = [op_ptr, future](const std::exception_ptr& failure) {
+    CompleteRejectedOperation(op_ptr, failure);
+    return future;
+  };
+
+  if (auto failure = GetFailure()) {
+    return reject_operation(failure);
+  }
+
+  // No worker runs this device: fail now, as CUDA does, instead of queueing forever.
+  if (op_ptr->RequiresExecution() && !engine.SchedulesDevice(device_index)) {
+    // A tensor deleter must not throw, and no device memory was ever bound here.
+    if (op_ptr->GetKernelType() == KernelTypeEnum::kDealloc) {
+      if (op_ptr->TryFinalize()) {
+        op_ptr->kernel_execution->CompleteWithoutExecution();
+        op_ptr->promise.set_value(OperationContextResult::CreateSuccess());
+      }
+      return future;
+    }
+    auto failure = std::make_exception_ptr(torch_neuronx::UnscheduledDeviceError(
+        UnscheduledDeviceMessage(operation_name, device_index, engine.GetScheduledDevices())));
+    reject_operation(failure);
+    std::rethrow_exception(failure);
+  }
 
   PrepareOperation(op_ptr);
 
-  auto& engine = NeuronResourceManager::Instance().GetOperationExecutionEngine();
   std::shared_ptr<OperationContext> shared = std::move(operation);
   // engine.SubmitOperation routes internally: dispatch_queue_ when concat is
   // on (ConcatenationWorker reorders + transfers to runtime_queue_ at flush),
@@ -130,8 +207,40 @@ std::shared_future<OperationContextResult> StreamImpl::SubmitOperationContext(
 }
 
 bool StreamImpl::Query() const {
+  if (auto failure = GetFailure()) {
+    std::rethrow_exception(failure);
+  }
+
   auto& engine = NeuronResourceManager::Instance().GetOperationExecutionEngine();
   return engine.IsStreamDrained(this);
+}
+
+std::exception_ptr StreamImpl::GetFailure() const {
+  if (!IsFailed()) {
+    return nullptr;
+  }
+  return failure_;
+}
+
+// Fail only this stream. Callers fail other streams through event waits, work
+// behind the same stalled resource, and compute that a pending collective call defers.
+bool StreamImpl::Fail(std::exception_ptr error) {
+  TORCH_CHECK(error, "The stream error is empty. Pass an exception.");
+
+  // First error wins and is sticky; a failed stream is never reused.
+  {
+    std::lock_guard<std::mutex> lock(failure_mutex_);
+    if (failed_.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    failure_ = error;
+    failed_.store(true, std::memory_order_release);
+  }
+
+  // Wake Synchronize() waiters. They rethrow the stored failure.
+  std::lock_guard<std::mutex> lock(completion_mutex_);
+  completion_cv_.notify_all();
+  return true;
 }
 
 void StreamImpl::Drain() {
@@ -154,7 +263,10 @@ void StreamImpl::Synchronize() {
 
   Drain();
 
-  // After synchronization completes, check for and propagate any pending exceptions
+  if (auto failure = GetFailure()) {
+    std::rethrow_exception(failure);
+  }
+
   error_handler_->CheckAndThrowPendingException(stream_id, /* clear exception */ true);
 
   // Rethrow stashed exception from runtime thread
@@ -202,11 +314,17 @@ void StreamImpl::RemoveActiveOperation(const OperationContext* operation) {
 }
 
 bool StreamImpl::IsStreamDrainedWithLockHeld() const {
+  // Drained means "no more state changes to wait for", not "ran to success".
+  // A failed stream is terminal. Synchronize() rethrows the stored error.
+  if (IsFailed()) {
+    return true;
+  }
   // True iff no op is scheduled or pending-signal. Deferred kAllocs are
   // parked, not draining, so a stream holding only Deferred kAllocs counts
   // as drained (otherwise the drain hook could never fire).
   for (const auto& op_ptr : runtime_queue_) {
-    if (op_ptr->nrt_async_state_.is_scheduled || op_ptr->nrt_async_state_.is_pending_signal) {
+    if (op_ptr->nrt_async_state_.is_scheduled || op_ptr->nrt_async_state_.is_pending_signal ||
+        op_ptr->sequence_publish_pending_.load(std::memory_order_acquire)) {
       return false;
     }
     if (op_ptr->HasConcatenatedOperation() && !op_ptr->IsConcatenatedOperation() &&
@@ -292,8 +410,13 @@ void StreamImpl::CompleteOperation(OperationContext* operation) {
   // Set execution end time
   operation->execute_end = std::chrono::steady_clock::now();
 
-  // Record operation snapshot for profiler if active
-  if (auto* buffer = at::neuron::getActiveProfilerBuffer()) {
+  // Record one op snapshot for each active consumer: profiler, timeline dump, compile stats.
+  auto* buffer = at::neuron::getActiveProfilerBuffer();
+  auto* dump = at::neuron::OpTimelineDump::Get();
+  auto* stats = at::neuron::CompileStats::Get();
+  if (buffer != nullptr || dump != nullptr || stats != nullptr) {
+    // The compile stats do not use the module hierarchy and the persistent key.
+    const bool full = buffer != nullptr || dump != nullptr;
     at::neuron::ProfiledOperation snapshot;
     snapshot.op_name = operation->GetOpName();
     snapshot.submit_start_ns = at::neuron::toNs(operation->submit_start);
@@ -312,14 +435,45 @@ void StreamImpl::CompleteOperation(OperationContext* operation) {
     snapshot.dispatch_slot = operation->dispatch_slot;
     snapshot.pytorch_sequence_nr = operation->pytorch_sequence_nr;
     snapshot.host_worker_idx = operation->host_worker_idx;
-    snapshot.hierarchy_string = operation->hierarchy_string;
+    if (full) snapshot.hierarchy_string = operation->hierarchy_string;
+    snapshot.compile_enqueue_ns = at::neuron::toNs(operation->compile_enqueue);
+    snapshot.compile_dequeue_ns = at::neuron::toNs(operation->compile_dequeue);
+    snapshot.compile_start_ns = at::neuron::toNs(operation->compile_start);
+    snapshot.compile_end_ns = at::neuron::toNs(operation->compile_end);
+    snapshot.ready_time_ns = at::neuron::toNs(operation->ready_time);
+    snapshot.schedule_return_ns = at::neuron::toNs(operation->schedule_return);
+    snapshot.op_id = operation->op_id;
+    snapshot.compile_only = operation->EndsAtCompilation();
     if (operation->RequiresCompilation()) {
       auto& compilable_kernel = operation->GetCompilableKernel();
       snapshot.neff_cache_key = compilable_kernel.GetCompileKey();
-      snapshot.persistent_cache_key = ResolvePersistentCacheKey(
-          compilable_kernel, NeuronResourceManager::Instance().GetCompilationCache());
+      if (full) {
+        snapshot.persistent_cache_key = ResolvePersistentCacheKey(
+            compilable_kernel, NeuronResourceManager::Instance().GetCompilationCache());
+      }
+      snapshot.torch_compile =
+          compilable_kernel.GetCompilationCacheKey().GetSource() == CacheKeySource::TORCH_COMPILE;
+      const auto& timeline = compilable_kernel.GetTimeline();
+      snapshot.pool_start_ns = timeline.pool_start_ns.load(std::memory_order_relaxed);
+      snapshot.lock_start_ns = timeline.lock_start_ns.load(std::memory_order_relaxed);
+      snapshot.lock_acquired_ns = timeline.lock_acquired_ns.load(std::memory_order_relaxed);
+      snapshot.backend_start_ns = timeline.backend_start_ns.load(std::memory_order_relaxed);
+      snapshot.backend_end_ns = timeline.backend_end_ns.load(std::memory_order_relaxed);
+      snapshot.load_start_ns = timeline.load_start_ns.load(std::memory_order_relaxed);
+      snapshot.load_end_ns = timeline.load_end_ns.load(std::memory_order_relaxed);
+      snapshot.pool_end_ns = timeline.pool_end_ns.load(std::memory_order_relaxed);
+      snapshot.service_queue_ns = timeline.service_queue_ns.load(std::memory_order_relaxed);
+      snapshot.compiler_ns = timeline.compiler_ns.load(std::memory_order_relaxed);
+      snapshot.worker_tid = timeline.worker_tid.load(std::memory_order_relaxed);
+      snapshot.waits_on_op_id = timeline.waits_on_op_id.load(std::memory_order_relaxed);
+      auto outcome = timeline.outcome.load(std::memory_order_relaxed);
+      if (outcome != CompileOutcome::kUnset) {
+        snapshot.compile_outcome = CompileOutcomeName(outcome);
+      }
     }
-    buffer->record(std::move(snapshot));
+    if (stats != nullptr) stats->Add(snapshot);
+    if (dump != nullptr) dump->Record(buffer != nullptr ? snapshot : std::move(snapshot));
+    if (buffer != nullptr) buffer->record(std::move(snapshot));
   }
 
   TORCH_NEURONX_DEBUG("Operation completed successfully", "stream_id=", stream_id,
@@ -329,7 +483,9 @@ void StreamImpl::CompleteOperation(OperationContext* operation) {
 
   RecordProfilerMapping(operation);
 
-  operation->promise.set_value(OperationContextResult::CreateSuccess());
+  if (operation->TryFinalize()) {
+    operation->promise.set_value(OperationContextResult::CreateSuccess());
+  }
 
   RemoveActiveOperation(operation);
 }
@@ -367,7 +523,11 @@ void StreamImpl::HandleErrorWithCleanup(OperationContext* operation, const Excep
     // Error path (no recovery) - decrement queue depth since CompleteOperation won't be called
     auto& engine = NeuronResourceManager::Instance().GetOperationExecutionEngine();
     engine.DecrementExecutionQueueDepth(operation);
-    operation->promise.set_value(status);
+    if (operation->TryFinalize()) {
+      auto error = std::make_exception_ptr(e);
+      CompleteOperationEventWithError(operation, error);
+      operation->promise.set_value(status);
+    }
     RemoveActiveOperation(operation);
   }
 }
@@ -388,8 +548,11 @@ void StreamImpl::HandleErrorWithExceptionPtr(OperationContext* operation, std::e
   error_stream->StashException(eptr);
   auto& engine = NeuronResourceManager::Instance().GetOperationExecutionEngine();
   engine.DecrementExecutionQueueDepth(operation);
-  operation->promise.set_value(
-      OperationContextResult::CreateError("Operation failed on runtime thread"));
+  if (operation->TryFinalize()) {
+    CompleteOperationEventWithError(operation, eptr);
+    operation->promise.set_value(
+        OperationContextResult::CreateError("Operation failed on runtime thread"));
+  }
   RemoveActiveOperation(operation);
 }
 
@@ -462,8 +625,13 @@ OperationContext* StreamImpl::GetNextOperationToSchedule() {
   // and subsequent ops wait for the retry to resolve.
   auto& op = *next_to_schedule_;
   // Wait bypasses can skip event completion, but must still wait for preparation.
+  // A failed stream also waits, because the compile thread can free a not-ready operation.
   if (!op->IsExecutionReady()) {
     return nullptr;
+  }
+  // Retire failed work in FIFO order. An async owner keeps unsafe work alive.
+  if (IsFailed()) {
+    return op.get();
   }
   if (!op->IsSchedulable()) {
     // Queue-ordered waits can run ahead while completion remains pending.
@@ -567,8 +735,12 @@ bool StreamImpl::IsRunAheadMemorySafe(c10::DeviceIndex device_index) {
   // cannot see. A query failure falls through to FIFO (park).
   uint64_t bytes_limit = 0, bytes_used = 0;
   if (c10_neuron::get_vnc_memory_stats(device_index, &bytes_limit, &bytes_used)) {
+    // The scaled limit is the fair-share run-ahead ceiling. Clamp the free
+    // estimate: unscaled bytes_used can exceed it (uint64 underflow).
     cached_capacity.store(static_cast<int64_t>(bytes_limit), std::memory_order_relaxed);
-    if (static_cast<int64_t>(bytes_limit - bytes_used) > margin) {
+    const int64_t free_hbm =
+        bytes_limit > bytes_used ? static_cast<int64_t>(bytes_limit - bytes_used) : 0;
+    if (free_hbm > margin) {
       return true;
     }
   }
@@ -594,10 +766,10 @@ bool StreamImpl::FrontOpInFlightWithLockHeld() const {
   }
 
   auto& front_op = runtime_queue_.front();
-  // Front op is in flight if directly scheduled, pending (events/barriers/
-  // allocs/deallocs), or running on the host pool (incl. RDMA P2P batches).
+  // These states keep the front operation in flight after submission.
   if (front_op->nrt_async_state_.is_scheduled || front_op->nrt_async_state_.is_pending_signal ||
-      front_op->nrt_async_state_.is_host_inflight.load(std::memory_order_acquire)) {
+      front_op->nrt_async_state_.is_host_inflight.load(std::memory_order_acquire) ||
+      front_op->sequence_publish_pending_.load(std::memory_order_acquire)) {
     return true;
   }
   if (front_op->HasConcatenatedOperation() && !front_op->IsConcatenatedOperation()) {
@@ -685,8 +857,12 @@ ScheduleResult StreamImpl::ScheduleDeviceOperation(OperationContext* op,
   op->neuron_stream_os_tid = getOsTid();
   nrt::SequenceId sequence_id = 0;
   bool scheduled = op->kernel_execution->Schedule(&op->nrt_status_, &sequence_id, stream_id);
+  op->schedule_return = std::chrono::steady_clock::now();
 
   if (scheduled) {
+    if (op->IsConcatenatedOperation()) {
+      torch_neuronx::recordConcatenationEvent(op, torch_neuronx::ConcatGroupEvent::Submitted);
+    }
     op->MarkScheduled(sequence_id);
     last_scheduled_info_.kind = LastKind::kDeviceXU;
     last_scheduled_info_.xu = current_xu;
@@ -695,6 +871,9 @@ ScheduleResult StreamImpl::ScheduleDeviceOperation(OperationContext* op,
     last_scheduled_info_.valid = true;
   } else {
     // No NRT work — mark as immediately complete
+    if (op->IsConcatenatedOperation()) {
+      torch_neuronx::recordConcatenationEvent(op, torch_neuronx::ConcatGroupEvent::Skipped);
+    }
     op->nrt_status_ = NRT_SUCCESS;
     op->MarkScheduled(sequence_id);
   }

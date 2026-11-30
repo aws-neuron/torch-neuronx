@@ -17,7 +17,8 @@ class CompilableKernelExecution;
 // Forward declarations
 namespace at::neuron {
 class StreamImpl;
-}
+class ModelHandleCache;
+}  // namespace at::neuron
 
 namespace at::neuron {
 
@@ -86,6 +87,10 @@ class NRTHandler {
    */
   static std::shared_ptr<nrt::ModelHandle> GetOrLoadModel(
       const CompilableKernelExecution& compilable_kernel, const ExecutionConfig& config);
+
+  static std::shared_ptr<nrt::ModelHandle> GetOrLoadModel(
+      const CompilableKernelExecution& compilable_kernel, const ExecutionConfig& config,
+      ModelHandleCache& cache);
 
   /**
    * Allocate a slice of an existing NRT tensor, throwing on failure.

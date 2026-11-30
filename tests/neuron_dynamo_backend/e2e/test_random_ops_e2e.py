@@ -213,3 +213,32 @@ class TestFactoryRoutesThroughSharedFill:
         assert not torch.isnan(out).any()
         assert abs(out.mean().item()) < 0.1
         assert 0.8 < out.std().item() < 1.2
+
+
+class TestMultinomialCompile:
+    """``multinomial`` decomposes into the seeded uniform fill."""
+
+    def test_with_replacement_matches_probs(self):
+        torch.manual_seed(0)
+        probs = torch.tensor([[0.1, 0.0, 0.6, 0.3], [0.0, 0.0, 1.0, 0.0]], device="neuron")
+        out = _fullgraph(lambda p: torch.multinomial(p, N, replacement=True))(probs).cpu()
+        assert out.shape == (2, N)
+        assert out.dtype == torch.int64
+        freq = torch.stack([torch.bincount(row, minlength=4) for row in out]).float() / N
+        torch.testing.assert_close(freq, probs.cpu(), atol=0.02, rtol=0)
+
+    def test_without_replacement_distinct(self):
+        torch.manual_seed(0)
+        weights = torch.tensor([[1.0, 2.0, 3.0, 4.0, 0.0]] * 8, device="neuron")
+        out = _fullgraph(lambda w: torch.multinomial(w, 3))(weights).cpu()
+        assert out.shape == (8, 3)
+        assert (out < 4).all()
+        for row in out:
+            assert len(set(row.tolist())) == 3
+
+    def test_single_sample_1d(self):
+        torch.manual_seed(0)
+        out = _fullgraph(lambda p: torch.multinomial(p, 1))(
+            torch.tensor([0.0, 1.0, 0.0], device="neuron")
+        ).cpu()
+        assert out.tolist() == [1]

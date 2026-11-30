@@ -55,8 +55,10 @@ def get_free_port():
 
 
 @contextmanager
-def distributed_context(master_addr, master_port, rank: int, world_size: int, process_index):
-    """Context manager for distributed setup"""
+def distributed_context(
+    master_addr, master_port, rank: int, world_size: int, process_index, timeout=None
+):
+    """Context manager for distributed setup."""
     core = get_rank_core(rank)
     try:
         os.environ["MASTER_ADDR"] = master_addr
@@ -70,7 +72,9 @@ def distributed_context(master_addr, master_port, rank: int, world_size: int, pr
 
         import torch_neuronx
 
-        dist.init_process_group(backend="neuron")
+        dist.init_process_group(
+            backend="neuron", **({} if timeout is None else {"timeout": timeout})
+        )
         yield
     finally:
         del os.environ["MASTER_ADDR"]
@@ -112,10 +116,12 @@ class DistributedTester:
         world_size: int,
         backend: str = "neuron",
         process_index: int = 0,
+        timeout=None,
     ):
         self.world_size = world_size
         self.backend = backend
         self.process_index = process_index
+        self.timeout = timeout
 
     def run_test(self, test_fn: Callable, **func_args):
         """Run test across multiple processes"""
@@ -139,7 +145,7 @@ class DistributedTester:
             if errors:
                 errors.sort(key=lambda e: e[0])  # Sort by rank
                 rank, error, tb = errors[0]  # Get lowest rank error
-                msg = f"\n=== Error From Rank {rank} ===\n" f" Error: {error}\n Traceback: {tb}"
+                msg = f"\n=== Error From Rank {rank} ===\n Error: {error}\n Traceback: {tb}"
 
                 # Re-raise the exception in main process so pytest capture it
                 # Raise from None to remove unnecessary traceback from main process
@@ -153,7 +159,12 @@ class DistributedTester:
         """Worker function that runs on each process"""
         try:
             with distributed_context(
-                master_addr, master_port, rank, self.world_size, self.process_index
+                master_addr,
+                master_port,
+                rank,
+                self.world_size,
+                self.process_index,
+                timeout=self.timeout,
             ):
                 test_fn(rank, self.world_size, func_args)
                 torch.neuron.synchronize()

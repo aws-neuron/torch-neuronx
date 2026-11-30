@@ -83,7 +83,7 @@ std::optional<std::vector<uint8_t>> PersistentCacheBackend::Get(const std::strin
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     TORCH_NEURONX_DEBUG("Cache miss", "key=", key, "path=", path.string());
-    return std::nullopt;
+    return GetFallback(key);
   }
 
   // Get file size

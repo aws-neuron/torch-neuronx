@@ -13,7 +13,7 @@ from ..adapter_utils import (
     _TILE_M,
     _ceil_to_tile,
     _compile_or_load_neff,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_rows_to,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
@@ -32,7 +32,7 @@ def _can_handle_mm(mat1, mat2, out=None) -> bool:
         return False
     M, K = mat1.shape  # noqa: N806
     K2, N = mat2.shape  # noqa: N806
-    if K != K2 or M == 0:  # any M > 0 — prepare_io pads rows up to a 128-multiple
+    if K != K2 or M == 0:  # any M > 0; prepare_io retains a sub-tile compatibility path
         return False
     if K <= 0 or N <= 0:  # K any positive size (ragged final k-tile handled in-kernel)
         return False
@@ -72,22 +72,23 @@ def _compile_mm(compile_key) -> tuple[bytes, str]:
 
 
 def _prepare_mm_io(mat1, mat2, dest=None, **_) -> tuple[tuple, tuple, int]:
-    """Pad lhs rows to a 128-multiple (M_ceil); zero rows give zero output rows,
-    sliced off in reshape_output. K, N baked."""
+    """Prepare exact lhs rows when M >= 128; retain padding below one tile."""
     M, _K = mat1.shape  # noqa: N806
     N = mat2.shape[1]  # noqa: N806
     M_ceil = _ceil_to_tile(M)  # noqa: N806
     device = mat1.device
-    lhs = _pad_rows_to(mat1.contiguous(), M_ceil)
+    exact_rows = M >= _TILE_M
+    lhs = mat1.contiguous() if exact_rows else _pad_rows_to(mat1.contiguous(), M_ceil)
     rhs = mat2.contiguous()
-    nm = _num_tiles_tensor(M_ceil // _TILE_M, device)
+    nm = _num_rows_tensor(M, device) if exact_rows else _num_rows_tensor(M_ceil, device)
     inputs = (lhs, rhs, nm)
-    outputs = (torch.empty((M_ceil, N), dtype=mat1.dtype, device=device),)
+    output_rows = M if exact_rows else M_ceil
+    outputs = (torch.empty((output_rows, N), dtype=mat1.dtype, device=device),)
     return inputs, outputs, M
 
 
 def _reshape_mm_output(outputs, original_args):
-    """mm output is [M_ceil, N]; slice off padded rows -> [M, N]."""
+    """Restore [M, N], slicing only when the sub-tile path padded M."""
     M = original_args[0].shape[0]  # noqa: N806
     N = original_args[1].shape[1]  # noqa: N806
     return outputs[0][:M].reshape(M, N)

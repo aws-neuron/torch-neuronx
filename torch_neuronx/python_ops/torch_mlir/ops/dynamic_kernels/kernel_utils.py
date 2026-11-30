@@ -104,73 +104,13 @@ def trip_stages(unroll, log2_unroll):
     return stages
 
 
-def loop_control(ctrl):
-    """Load runtime row-loop controls and initialize the row cursor.
-
-    Args:
-        ctrl (nl.NkiTensor): ``[2, 1]`` int32 tensor containing the full-tile count and tail row.
-
-    Returns:
-        tuple: SBUF tensors for the full-tile count, tail row, and zeroed row cursor.
-
-    Note:
-        Keeping these values runtime-driven prevents the row count from being baked into the NEFF.
-    """
-    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_full_sbuf, src=ctrl[0])
-
-    tail_row = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=tail_row, src=ctrl[1])
-
-    m_tile_start = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.memset(m_tile_start, 0.0)
-    return num_full_sbuf, tail_row, m_tile_start
-
-
-def row_cursors(m_tile_start, unroll):
-    """Allocate one runtime row cursor for each unrolled slot.
-
-    Args:
-        m_tile_start (nl.NkiTensor): Cursor for the first row-tile slot.
-        unroll (int): Number of cursors to return.
-
-    Returns:
-        list: The original cursor followed by allocated cursors for later slots.
-
-    Note:
-        Later slots require runtime scalars because a traced compile-time ``offset`` cannot
-        leave its extent.
-    """
-    cursors = [m_tile_start]
-    for k in range(1, unroll):
-        cursors.append(nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"row_start_{k}"))
-    return cursors
-
-
-def stage_count_reg(num_full_sbuf, shift, mask, tag):
-    """Load a shifted and masked stage trip count into a register.
-
-    Args:
-        num_full_sbuf (nl.NkiTensor): Runtime count of full row tiles.
-        shift (int): Right-shift applied before loading the count.
-        mask (int): Bit mask applied after shifting.
-        tag (object): Identifier used to name intermediate tensors.
-
-    Returns:
-        nisa.VirtualRegister: Register containing the stage trip count.
-    """
-    count_sbuf = num_full_sbuf
-    if shift > 0:
-        shifted = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"n_shr{tag}")
-        nisa.tensor_scalar(dst=shifted, data=count_sbuf, op0=nl.right_shift, operand0=shift)
-        count_sbuf = shifted
-    if mask > 0:
-        masked = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf, name=f"n_msk{tag}")
-        nisa.tensor_scalar(dst=masked, data=count_sbuf, op0=nl.bitwise_and, operand0=mask)
-        count_sbuf = masked
-    count_reg = nisa.register_alloc()
-    nisa.register_load(count_reg, count_sbuf)
-    return count_reg
+def _row_controls(ctrl, narrow):
+    """Full-tile count and tail row from ``_ctrl_tensor``. ``narrow`` is for an unroll of 4+."""
+    ctrl_sbuf = nl.ndarray((1, 3), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=ctrl_sbuf, src=ctrl[0:1, 0:3])
+    num_full = nisa.scalar_load(ctrl_sbuf.ap([[3, 1], [1, 1]], 1 if narrow else 0))
+    tail_row = nisa.scalar_load(ctrl_sbuf.ap([[3, 1], [1, 1]], 2))
+    return num_full, tail_row
 
 
 def _load_tile(src, row, hidden, h_start, h_width):
@@ -199,53 +139,27 @@ def _load_column(src, row):
     return tile
 
 
-def emit_trip(
-    width,
-    row_start,
-    inputs,
-    result,
-    out_dtype,
-    hidden,
-    h_starts,
-    h_widths,
-    compute,
-    aux=None,
-    column=None,
+def _load_and_compute(
+    width, row, inputs, out_dtype, hidden, h_starts, h_widths, compute, aux, column
 ):
-    """Emit loads, computation, and stores for consecutive row tiles.
+    """Compute the ``width`` tiles from ``row`` on. All loads go out before the compute.
 
-    Args:
-        width (int): Number of 128-row slots in the trip.
-        row_start (Sequence): Runtime row cursor for each slot.
-        inputs (Sequence): Full-width source tensors.
-        result (nl.NkiTensor): Destination tensor in shared HBM modified in place.
-        out_dtype (object): NKI dtype for destination tiles.
-        hidden (int): Full hidden width and row stride.
-        h_starts (Sequence): Hidden-segment start offsets.
-        h_widths (Sequence): Hidden-segment widths.
-        compute (Callable): Module-level function that fills one destination tile.
-        aux (object, optional): Auxiliary value passed to ``compute``. Defaults to ``None``.
-        column (nl.NkiTensor, optional): Column operand broadcast over the free dimension.
-            Defaults to ``None``.
-
-    Note:
-        All slots load before any compute or store so buffers remain independently
-        pipelineable. Plain loops avoid NKI parser rejection of comprehensions and starred
-        unpacking.
+    Plain loops: the NKI parser rejects comprehensions and starred unpacking.
     """
     in_tiles = []
     for slot in range(width):
+        slot_row = row
+        if slot > 0:
+            slot_row = row + slot * _TILE_M
         col = None
         if column is not None:
-            col = _load_column(column, row_start[slot])
+            col = _load_column(column, slot_row)
         seg_tiles = []
         for seg in range(len(h_starts)):
             tiles = []
             for src_idx in range(len(inputs)):
                 tiles.append(
-                    _load_tile(
-                        inputs[src_idx], row_start[slot], hidden, h_starts[seg], h_widths[seg]
-                    )
+                    _load_tile(inputs[src_idx], slot_row, hidden, h_starts[seg], h_widths[seg])
                 )
             if col is not None:
                 tiles.append(col)
@@ -260,14 +174,20 @@ def emit_trip(
             compute(dst, in_tiles[slot][seg], aux, h_widths[seg])
             seg_tiles.append(dst)
         out_tiles.append(seg_tiles)
+    return out_tiles
 
+
+def _store(width, row, out_tiles, result, hidden, h_starts, h_widths):
     for slot in range(width):
+        slot_row = row
+        if slot > 0:
+            slot_row = row + slot * _TILE_M
         for seg in range(len(h_starts)):
             nisa.dma_copy(
                 dst=result.ap(
                     pattern=[[hidden, _TILE_M], [1, h_widths[seg]]],
                     offset=h_starts[seg],
-                    scalar_offset=row_start[slot],
+                    scalar_offset=slot_row,
                     indirect_dim=0,
                 ),
                 src=out_tiles[slot][seg],
@@ -305,64 +225,62 @@ def run_dynamic_m_loop(
             Defaults to ``None``.
 
     Note:
-        The unconditional tail starts at ``M - 128``; exact multiples idempotently rewrite
-        the last tile. Every access stays within ``[0, M)``, so no padding is required and
-        ``out=`` can back ``result``.
+        The unconditional tail starts at ``M - 128`` and can overlap the full tiles (see
+        ``_ctrl_tensor``). Every access stays within ``[0, M)``, so no padding is required and
+        ``out=`` can back ``result``. The tail loads before the loops to overlap the first trip.
     """
     unroll, log2_unroll = unroll_factor(h_widths, live_bytes_per_element)
-    num_full_sbuf, tail_row, m_tile_start = loop_control(ctrl)
-    row_start = row_cursors(m_tile_start, unroll)
+    num_full, tail_row = _row_controls(ctrl, unroll >= 4)
+    tail = _load_and_compute(
+        1, tail_row, inputs, out_dtype, hidden, h_starts, h_widths, compute, aux, column
+    )
 
     stages = trip_stages(unroll, log2_unroll)
-    for tag in range(len(stages)):
-        width = stages[tag][0]
-        count_reg = stage_count_reg(num_full_sbuf, stages[tag][1], stages[tag][2], tag)
+    first_row = 0
+    for stage in range(len(stages)):
+        width = stages[stage][0]
+        shift = stages[stage][1]
+        mask = stages[stage][2]
+        # (num_full >> shift) & mask trips; a zero mask keeps all the high bits.
+        trips = num_full
+        if shift > 0:
+            trips = trips // (1 << shift)
+        if mask > 0:
+            trips = trips % (mask + 1)
+        trip_rows = width * _TILE_M
 
-        # width default-bound, not captured: later stages rebind it.
-        def body(_i, width=width):
-            """Emit one staged trip and advance the shared row cursor.
-
-            Args:
-                _i (int): Loop iteration index supplied by ``nl.fori_loop``; unused.
-                width (int, optional): Number of row-tile slots emitted by this stage.
-                    Defaults to the current stage width.
-            """
-            for slot in range(1, width):
-                nisa.tensor_scalar(
-                    dst=row_start[slot],
-                    data=m_tile_start,
-                    op0=nl.add,
-                    operand0=slot * _TILE_M,
-                )
-            emit_trip(
-                width,
-                row_start,
-                inputs,
-                result,
-                out_dtype,
-                hidden,
-                h_starts,
-                h_widths,
-                compute,
-                aux,
-                column,
+        # Default-bound: later stages rebind these names.
+        def body(i, width=width, first_row=first_row, trip_rows=trip_rows):
+            row = i * trip_rows + first_row
+            tiles = _load_and_compute(
+                width, row, inputs, out_dtype, hidden, h_starts, h_widths, compute, aux, column
             )
-            nisa.tensor_scalar(
-                dst=m_tile_start, data=m_tile_start, op0=nl.add, operand0=width * _TILE_M
-            )
+            _store(width, row, tiles, result, hidden, h_starts, h_widths)
 
-        nl.fori_loop(0, count_reg, body)
+        nl.fori_loop(0, trips, body)
+        first_row = trips * trip_rows + first_row
 
-    emit_trip(
-        1,
-        [tail_row],
-        inputs,
-        result,
-        out_dtype,
-        hidden,
-        h_starts,
-        h_widths,
-        compute,
-        aux,
-        column,
-    )
+    _store(1, tail_row, tail, result, hidden, h_starts, h_widths)
+
+
+def run_dynamic_m_sweep(
+    ctrl, enable, inputs, result, out_dtype, hidden, h_starts, h_widths, compute
+):
+    """Compute every row again, one tile per trip, if the runtime ``enable`` is 1."""
+    num_full, tail_row = _row_controls(ctrl, False)
+
+    def body(i):
+        row = i * _TILE_M
+        tiles = _load_and_compute(
+            1, row, inputs, out_dtype, hidden, h_starts, h_widths, compute, None, None
+        )
+        _store(1, row, tiles, result, hidden, h_starts, h_widths)
+
+    def tail_body(_i):
+        tiles = _load_and_compute(
+            1, tail_row, inputs, out_dtype, hidden, h_starts, h_widths, compute, None, None
+        )
+        _store(1, tail_row, tiles, result, hidden, h_starts, h_widths)
+
+    nl.fori_loop(0, num_full * enable, body)
+    nl.fori_loop(0, enable, tail_body)

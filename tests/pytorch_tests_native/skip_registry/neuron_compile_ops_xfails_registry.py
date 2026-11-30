@@ -1,6 +1,16 @@
 from tests.pytorch_tests_native.neuron_test_registry import SkipGroup
 
 XFAIL_GROUPS: list[SkipGroup] = [
+    SkipGroup(
+        reason=(
+            "[test inputs] Optimized NKL RNG exposes input-sensitive numerical"
+            " comparisons. TODO: stabilize test inputs and review reference precision, then"
+            " remove these xfails."
+        ),
+        tests=[
+            "test_neuron_compile_ops.py::TestCompileUnaryUfuncInfoNEURON::test_reference_numerics_normal_reciprocal_neuron_bfloat16",
+        ],
+    ),
     # TODO: Update this test to compare only the metadata for an empty result.
     SkipGroup(
         reason=("empty returns uninitialized data. The CPU and Neuron values are not comparable."),
@@ -17,6 +27,19 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_vsplit_neuron_int64",
         ],
     ),
+    # TODO: Remove this XFAIL once a 0-d mean with dim lowers under torch.compile.
+    SkipGroup(
+        reason=(
+            "mean with dim=0 on a 0-d tensor (OpInfo sample 1) fails to lower under "
+            "torch.compile: torch-mlir cannot legalize 'torch.aten.size.int' on the 0-d input. "
+            "float32 fails the same way; its mean entries are in the neuron_compile_ops skips."
+        ),
+        tests=[
+            "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_mean_neuron_bfloat16",
+            "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_mean_neuron_bfloat16",
+            "test_neuron_compile_ops.py::TestCompileReductionOpInfoNEURON::test_compile_reduction_mean_neuron_bfloat16",
+        ],
+    ),
     # TODO: Remove this XFAIL once the histogramdd graph has a Neuron lowering.
     SkipGroup(
         reason=(
@@ -30,23 +53,12 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "test_neuron_compile_ops.py::TestCompileOpInfoNEURON::test_compile_matches_eager_histogramdd_neuron_float64",
         ],
     ),
-    # TODO: Remove this XFAIL after the compiler error is fixed.
-    SkipGroup(
-        reason=(
-            "Compiler error: cat backward sample 2 fails with NCC_INLA001 during BIR verification."
-        ),
-        tests=[
-            "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_cat_neuron_bfloat16",
-            "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_cat_neuron_float32",
-            "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_cat_neuron_float64",
-        ],
-    ),
     SkipGroup(
         reason=(
             "[accuracy: on-device RNG input divergence] torch.compile path: the on-device RNG"
             " draws different (still-valid) make_tensor inputs than the CPU RNG, so inputs land"
             " on precision-marginal cases -- bf16/fp16 rounding of div/topk/trapezoid/trapz/"
-            "layer_norm/nll_loss/poisson_nll, and fp32 floor_divide/remainder near division"
+            "nll_loss/poisson_nll, and fp32 floor_divide/remainder near division"
             " poles. A precision floor surfaced by the RNG change, not an op bug. strict=False."
         ),
         tests=[
@@ -56,7 +68,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "test_neuron_compile_ops.py::TestCompileBinaryUfuncInfoNEURON::test_reference_numerics_normal_floor_divide_neuron_float32",
             "test_neuron_compile_ops.py::TestCompileBinaryUfuncInfoNEURON::test_reference_numerics_normal_remainder_neuron_float32",
             "test_neuron_compile_ops.py::TestCompileBinaryUfuncInfoNEURON::test_reference_numerics_normal_true_divide_neuron_bfloat16",
-            "test_neuron_compile_ops.py::TestCompileNNFunctionalOpInfoNEURON::test_compile_nn_functional_nn_functional_layer_norm_neuron_bfloat16",
             "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_div_no_rounding_mode_neuron_bfloat16",
             "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_mode_neuron_bfloat16",
             "test_neuron_compile_ops.py::TestCompileOpInfoGradNEURON::test_compile_fn_grad_topk_neuron_bfloat16",

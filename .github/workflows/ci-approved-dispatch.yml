@@ -7,8 +7,7 @@ name: CI approved dispatch
 # GitHub resolves pull_request_target against the default branch. It ignores the
 # pull request base branch. On any other branch this file is inert. There is no
 # run and no error. labeler.yml shows the result: it returns 404 "not found on
-# the default branch" and has never run. The owner who makes the next contribute
-# branch default must copy this file to it.
+# the default branch" and has never run. The default branch is main.
 #
 # WARNING: this workflow must never check out or run pull request code.
 # pull_request_target gives the job a write-scoped token while the pull request
@@ -24,9 +23,8 @@ name: CI approved dispatch
 on:
   pull_request_target:
     types: [labeled, synchronize]
-    # Only the latest contribute branch accepts pull requests, and it is also
-    # the default branch.
-    branches: ['contribute-*']
+    # Only main accepts pull requests, and it is also the default branch.
+    branches: [main]
 
 permissions: {}
 
@@ -104,7 +102,7 @@ jobs:
             // Start the run on the pull request base branch. check-approval
             // rejects a run on a different branch, and that branch holds the
             // pull.yml that must test the change. Read the value instead of
-            // hardcoding it, so contribute version changes need no edit.
+            // hardcoding it, so a change to the branch filter needs no edit here.
             const ref = pr.base.ref;
             core.info(`Dispatch pull.yml on ${ref} for PR #${prNumber} (${labelled})`);
             await github.rest.actions.createWorkflowDispatch({

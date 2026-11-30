@@ -284,6 +284,98 @@ class TestAddmm:
             # Compare results
             torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_addmm_low_precision_rounds_once(self, dtype):
+        """Low-precision addmm rounds once, as CPU does. Only the sum order can differ."""
+        torch.manual_seed(0)
+        input, mat1, mat2 = (torch.randn(s).to(dtype) for s in [(64, 64), (64, 128), (128, 64)])
+        expected = torch.addmm(input, mat1, mat2, beta=-4.775, alpha=2.0315)
+        result = torch.addmm(
+            input.to("neuron"), mat1.to("neuron"), mat2.to("neuron"), beta=-4.775, alpha=2.0315
+        ).cpu()
+
+        mismatched = (result != expected).float().mean().item()
+        assert mismatched < 0.01, f"{mismatched:.1%} of the elements differ from CPU"
+        torch.testing.assert_close(result, expected)
+
+    def test_addmm_low_precision_beta_zero_ignores_input(self):
+        """With beta=0, a NaN in input does not reach the result, as on CPU."""
+        input = torch.full((4, 4), float("nan"), dtype=torch.bfloat16)
+        mat1, mat2 = torch.randn(4, 8).bfloat16(), torch.randn(8, 4).bfloat16()
+        expected = torch.addmm(input, mat1, mat2, beta=0, alpha=2.0)
+        result = torch.addmm(
+            input.to("neuron"), mat1.to("neuron"), mat2.to("neuron"), beta=0, alpha=2.0
+        )
+
+        assert not result.isnan().any()
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_addmm_dtype_float32_self_low_precision_mats(self):
+        """A float32 self with bfloat16 mats and out_dtype=float32 is valid.
+
+        torchtitan's Linear backward accumulates a bfloat16 weight gradient into a float32
+        gradient this way.
+        """
+        grad = torch.randn(4, 6)
+        mat1 = torch.randn(4, 8).to(torch.bfloat16)
+        mat2 = torch.randn(8, 6).to(torch.bfloat16)
+        expected = grad + mat1.float() @ mat2.float()
+
+        result = torch.addmm(
+            grad.to("neuron"), mat1.to("neuron"), mat2.to("neuron"), out_dtype=torch.float32
+        )
+        out = grad.to("neuron")
+        torch.addmm(out, mat1.to("neuron"), mat2.to("neuron"), out_dtype=torch.float32, out=out)
+
+        assert result.dtype == torch.float32
+        torch.testing.assert_close(result.cpu(), expected)
+        torch.testing.assert_close(out.cpu(), expected)
+
+    @assert_raises(RuntimeError, match="mat1 and mat2 must have the same dtype")
+    def test_addmm_dtype_mats_mismatch_error(self):
+        """The .dtype overload still requires mat1 and mat2 of one dtype."""
+        torch.addmm(
+            torch.randn(4, 6, device="neuron"),
+            torch.randn(4, 8, device="neuron").to(torch.bfloat16),
+            torch.randn(8, 6, device="neuron"),
+            out_dtype=torch.float32,
+        )
+
+    def test_addmm_dtype_float32_mats_self_of_out_dtype(self):
+        """A bfloat16 self with float32 mats and out_dtype=bfloat16 is valid."""
+        bias = torch.randn(4, 6).to(torch.bfloat16)
+        mat1 = torch.randn(4, 8)
+        mat2 = torch.randn(8, 6)
+        expected = torch.addmm(bias.float(), mat1, mat2).to(torch.bfloat16)
+
+        result = torch.addmm(
+            bias.to("neuron"), mat1.to("neuron"), mat2.to("neuron"), out_dtype=torch.bfloat16
+        )
+
+        assert result.dtype == torch.bfloat16
+        torch.testing.assert_close(result.cpu(), expected)
+
+    @assert_raises(RuntimeError, match="self and mat2 must have the same dtype")
+    def test_addmm_dtype_self_of_other_dtype_error(self):
+        """The .dtype overload accepts a self of mat2's dtype or of out_dtype only."""
+        torch.addmm(
+            torch.randn(4, 6, device="neuron").to(torch.float16),
+            torch.randn(4, 8, device="neuron").to(torch.bfloat16),
+            torch.randn(8, 6, device="neuron").to(torch.bfloat16),
+            out_dtype=torch.float32,
+        )
+
+    @assert_raises(RuntimeError, match="Expected out tensor to have dtype")
+    def test_addmm_dtype_out_wrong_dtype_error(self):
+        """The .dtype_out overload requires an out tensor of out_dtype."""
+        torch.addmm(
+            torch.randn(4, 6, device="neuron"),
+            torch.randn(4, 8, device="neuron").to(torch.bfloat16),
+            torch.randn(8, 6, device="neuron").to(torch.bfloat16),
+            out_dtype=torch.float32,
+            out=torch.empty(4, 6, dtype=torch.bfloat16, device="neuron"),
+        )
+
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
     def test_addmm_dtype_out(self, out_dtype):
         """Test aten::addmm.dtype_out dispatches to Neuron and casts to out_dtype."""

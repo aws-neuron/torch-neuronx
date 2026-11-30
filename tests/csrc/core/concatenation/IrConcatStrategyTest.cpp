@@ -41,6 +41,17 @@ TEST_F(MatMulToMatMulStrategyTest, EmptyString) {
   EXPECT_FALSE(strategy->IsFusibleBoundaryOperation(""));
 }
 
+TEST(NoFusibleBoundaryStrategyTest, NoOperationIsAFusibleBoundary) {
+  NoFusibleBoundaryStrategy strategy;
+
+  for (const char* op_name :
+       {"aten::linear", "aten::linear_backward", "aten::matmul", "aten::matmul_backward",
+        "aten::mm", "aten::bmm", "aten::addmm", "aten::baddbmm", "aten::addbmm", "aten::conv2d",
+        "nki_kernel_global", "aten::add", "unknown_op", ""}) {
+    EXPECT_FALSE(strategy.IsFusibleBoundaryOperation(op_name)) << op_name;
+  }
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

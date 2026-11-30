@@ -253,10 +253,10 @@ SKIP_GROUPS: list[SkipGroup] = [
         match_target="test_method",
     ),
     # ═══════════════════════════════════════════════════════════════
-    # Reduction ops not natively lowered on Neuron (6 ops).
+    # Reduction ops not natively lowered on Neuron (5 ops).
     # ═══════════════════════════════════════════════════════════════
     # Includes index-returning reductions (aminmax, _aminmax), and
-    # special reduction helpers (_logcumsumexp, nansum, bincount, renorm).
+    # special reduction helpers (_logcumsumexp, nansum, bincount).
     # Core reductions ARE supported natively: sum, mean, amax, amin, all,
     # any, cumsum, cummax, cummin, argmax, argmin.
     SkipGroup(
@@ -270,7 +270,6 @@ SKIP_GROUPS: list[SkipGroup] = [
             "*_aminmax_neuron*",
             "*_bincount_neuron*",
             "*_nansum_neuron*",
-            "*_renorm_neuron*",
         ],
         match_target="test_method",
     ),

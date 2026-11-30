@@ -3,8 +3,8 @@
 aten::silu_backward(grad_output, self) -> grad_input, elementwise:
     grad_input = grad_output * silu_dx(self)
 Both operands are [M, H]; M (tokens) is the dynamic dim, H + dtype baked. The
-kernel uses the same dynamic_range + scalar_offset structure as the fwd silu
-kernel, so ONE NEFF per (H, dtype) serves any M that tiles by 128. H is arbitrary
+kernel uses the same runtime-count tail as the forward silu kernel, so one NEFF
+per (H, dtype) serves any M. H is arbitrary
 (the kernel tiles the free dim at trace time: 512-wide tiles + a short remainder).
 """
 
@@ -14,7 +14,7 @@ from ..adapter_utils import (
     _TILE_M,
     _ceil_to_tile,
     _compile_or_load_neff,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
@@ -29,7 +29,7 @@ def _can_handle_silu_bwd(grad_output, self, out=None) -> bool:
     if grad_output.shape != self.shape or grad_output.dtype != self.dtype:
         return False
     M, H = grad_output.shape  # noqa: N806
-    if M == 0 or H == 0:  # noqa: SIM103  (any M > 0 — prepare_io pads rows; H arbitrary)
+    if M == 0 or H == 0:  # noqa: SIM103
         return False
     return True
 
@@ -47,24 +47,25 @@ def _compile_silu_bwd(compile_key) -> tuple[bytes, str]:
     H, dtype = compile_key  # noqa: N806
     grad = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
     inp = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
-    num_m_tiles = torch.tensor([[1]], dtype=torch.int32, device="meta")
+    num_rows = torch.tensor([[128]], dtype=torch.int32, device="meta")
     out = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
 
     kernel = TorchMlirKernel(torch_fn=dynamic_silu_bwd_nki, op_name="dynamic_nki_silu_bwd")
-    return _compile_or_load_neff(kernel, "dynamic_nki_silu_bwd", (grad, inp, num_m_tiles), out)
+    return _compile_or_load_neff(kernel, "dynamic_nki_silu_bwd", (grad, inp, num_rows), out)
 
 
 def _prepare_silu_bwd_io(grad_output, self, dest=None) -> tuple[tuple, tuple, int]:
-    """Pad both operands' rows up to M_ceil (next 128-multiple) so num_m_tiles
-    walks whole tiles; padded rows are sliced off in reshape_output."""
+    """Use exact rows when M >= 128; retain padding below one tile."""
     M, H = grad_output.shape  # noqa: N806
     M_ceil = _ceil_to_tile(M)  # noqa: N806
     device = grad_output.device
-    grad_2d = _pad_or_contig(grad_output, M_ceil)
-    inp_2d = _pad_or_contig(self, M_ceil)
-    num_m_tiles = _num_tiles_tensor(M_ceil // _TILE_M, device)
-    outputs = (torch.empty((M_ceil, H), dtype=grad_output.dtype, device=device),)
-    return (grad_2d, inp_2d, num_m_tiles), outputs, M
+    exact_rows = M >= _TILE_M
+    grad_2d = grad_output.contiguous() if exact_rows else _pad_or_contig(grad_output, M_ceil)
+    inp_2d = self.contiguous() if exact_rows else _pad_or_contig(self, M_ceil)
+    rows = M if exact_rows else M_ceil
+    num_rows = _num_rows_tensor(rows, device)
+    outputs = (torch.empty((rows, H), dtype=grad_output.dtype, device=device),)
+    return (grad_2d, inp_2d, num_rows), outputs, M
 
 
 def _reshape_silu_bwd_output(outputs, original_args):

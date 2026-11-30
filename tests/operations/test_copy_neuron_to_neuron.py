@@ -339,6 +339,42 @@ def test_to_copy_non_default_stream_uses_direct_primitive():
     torch.testing.assert_close(src.cpu().to(torch.float16), result.cpu())
 
 
+@pytest.mark.needs_process_isolation(reason="HostCC stream flags remain fixed after first use.")
+@requires_nrt_streams_with_host_cc
+def test_narrow_int_interleave_non_default_stream_skips_nki():
+    a_cpu = torch.arange(-64, 64, dtype=torch.int8)
+    out_cpu = torch.zeros(256, dtype=torch.int8)
+    a, out = a_cpu.to("neuron"), out_cpu.to("neuron")
+
+    stream = torch.neuron.Stream()
+    stream.wait_stream(torch.neuron.current_stream())
+    torch_neuronx.clear_op_tracking()
+    with torch.neuron.stream(stream):
+        out[0::2] = a
+    stream.synchronize()
+
+    assert not [op for op in torch_neuronx.get_executed_ops() if "nki" in op]
+    out_cpu[0::2] = a_cpu
+    assert torch.equal(out.cpu(), out_cpu)
+
+
+@pytest.mark.needs_process_isolation(reason="HostCC stream flags remain fixed after first use.")
+@requires_nrt_streams_with_host_cc
+def test_narrow_int_contiguous_copy_non_default_stream_stays_on_device():
+    src = torch.arange(-64, 64, dtype=torch.int8).to("neuron")
+    dst = torch.zeros(128, dtype=torch.int8, device="neuron")
+
+    stream = torch.neuron.Stream()
+    stream.wait_stream(torch.neuron.current_stream())
+    torch_neuronx.clear_op_tracking()
+    with torch.neuron.stream(stream):
+        dst.copy_(src)
+    stream.synchronize()
+
+    assert "neuron::copy::neuron_to_cpu" not in torch_neuronx.get_executed_ops()
+    assert torch.equal(dst.cpu(), src.cpu())
+
+
 # ═══════════════════════════════════════════════════════════════
 #  Conjugate / negation bit materialization during copy
 #
@@ -399,6 +435,15 @@ class TestNegBitCopyNeuronToNeuron:
         dst.copy_(t._neg_view())
         expected = torch.tensor([-1.0 - 2.0j, -3.0 + 4.0j], dtype=torch.complex64)
         torch.testing.assert_close(dst.cpu(), expected)
+
+    @pytest.mark.parametrize("dtype", [torch.int8, torch.int16])
+    @pytest.mark.parametrize("strided_dst", [False, True])
+    def test_copy_neg_narrow_int(self, dtype, strided_dst):
+        src = torch.arange(-50, 50, dtype=dtype)
+        base = torch.zeros(200, dtype=dtype, device="neuron")
+        dst = base[0::2] if strided_dst else base[:100]
+        dst.copy_(src.to("neuron")._neg_view())
+        assert torch.equal(dst.cpu(), -src)
 
     def test_clone_neg(self):
         t = torch.randn(4, 4, dtype=torch.complex64)

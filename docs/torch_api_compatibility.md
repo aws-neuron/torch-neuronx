@@ -93,12 +93,12 @@ Terms used in `limitations`:
 |75|torch.reshape|Y|Native. Noncontiguous inputs may require a native copy|
 |76|torch.row_stack|Y|Native|
 |77|torch.select|Y|Native. Returns a metadata view|
-|78|torch.scatter|Y|Native|
+|78|torch.scatter|Y|Native. In eager mode, `reduce="multiply"` with repeated indices multiplies each position by one `src` value only. CPU and `torch.compile` multiply by all the values|
 |79|torch.diagonal_scatter|Y|Native. `int64` inputs fall back (`aten::copy_`)|
 |80|torch.select_scatter|Y|Native. Non-contiguous `int64` inputs can fall back (`aten::copy_`)|
 |81|torch.slice_scatter|Y|Native|
-|82|torch.scatter_add|Y|Native; collision-heavy cases can differ from CPU|
-|83|torch.scatter_reduce|CPU_FALLBACK|Falls back (`aten::scatter_reduce.two_out`)|
+|82|torch.scatter_add|Y|Native; collision-heavy `bfloat16` cases can differ from CPU|
+|83|torch.scatter_reduce|CPU_FALLBACK|Eager falls back (`aten::scatter_reduce.two_out`). Under `torch.compile`, it runs on Neuron for all reductions|
 |84|torch.split|Y|Native. Returns tensor views|
 |85|torch.squeeze|Y|Native. Returns a metadata view|
 |86|torch.stack|Y|Native|
@@ -128,7 +128,7 @@ Terms used in `limitations`:
 |110|torch.get_rng_state|Y|Host-only (no device ops); does not read Neuron generator state|
 |111|torch.set_rng_state|Y|Host-only (no device ops); sets CPU RNG state, not Neuron RNG state|
 |112|torch.bernoulli|CPU_FALLBACK|Falls back (`aten::bernoulli_.Tensor`) for `float32` and `bfloat16`; `generator` must be `None`|
-|113|torch.multinomial|CPU_FALLBACK|Falls back (`aten::multinomial`) for `float32` and `bfloat16`|
+|113|torch.multinomial|CPU_FALLBACK|Eager falls back (`aten::multinomial`) for `float32` and `bfloat16`. Under `torch.compile`, it runs on Neuron with the on-device random number generator, so a seed gives different samples than on CPU. With an explicit CPU `generator`, it falls back under `torch.compile` too|
 |114|torch.normal|CPU_FALLBACK|Falls back (`aten::normal.Tensor_Tensor`, `aten::normal.float_Tensor`, …); scalar native|
 |115|torch.poisson|CPU_FALLBACK|Falls back (`aten::poisson`) for `float32`|
 |116|torch.rand|Y|Native. A custom Neuron generator is unsupported|
@@ -202,12 +202,12 @@ Terms used in `limitations`:
 |184|torch.floor_divide|Y|Native|
 |185|torch.fmod|CPU_FALLBACK|Falls back (`aten::fmod.Tensor_out`)|
 |186|torch.frac|Y|Native|
-|187|torch.frexp|CPU_FALLBACK|Falls back (`aten::frexp.Tensor_out`)|
+|187|torch.frexp|CPU_FALLBACK|Eager falls back (`aten::frexp.Tensor_out`). Under `torch.compile`, it runs on Neuron. Compiled `bfloat16` results can differ from CPU for some inputs|
 |188|torch.gradient|Y|Native. `int64` inputs fall back for promotion (`aten::_to_copy`)|
 |189|torch.imag|Y|Native. Returns a metadata view|
 |190|torch.ldexp|Y|Native|
 |191|torch.lerp|Y|Native; non-contiguous inputs fall back (`aten::lerp.Scalar`)|
-|192|torch.lgamma|CPU_FALLBACK|Falls back (`aten::lgamma.out`)|
+|192|torch.lgamma|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`). Under `torch.compile`, it also falls back. With `fullgraph=True`, it runs on Neuron and warns that the result can differ from eager|
 |193|torch.log|Y|Native|
 |194|torch.log10|Y|Native|
 |195|torch.log1p|Y|Native|
@@ -225,7 +225,7 @@ Terms used in `limitations`:
 |207|torch.igammac|CPU_FALLBACK|Falls back (`aten::igammac.out`)|
 |208|torch.mul|Y|Native|
 |209|torch.multiply|Y|Native|
-|210|torch.mvlgamma|CPU_FALLBACK|Falls back (`aten::lgamma.out`)|
+|210|torch.mvlgamma|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`). Under `torch.compile`, it runs on Neuron|
 |211|torch.nan_to_num|CPU_FALLBACK|Falls back (`aten::nan_to_num.out`)|
 |212|torch.neg|Y|Native|
 |213|torch.negative|Y|Native|
@@ -289,7 +289,7 @@ Terms used in `limitations`:
 |271|torch.var_mean|CPU_FALLBACK|Falls back (`aten::var_mean.correction`)|
 |272|torch.count_nonzero|CPU_FALLBACK|Falls back (`aten::count_nonzero.dim_IntList`)|
 |273|torch.allclose|Y|Native|
-|274|torch.argsort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`); `stable=True` is native|
+|274|torch.argsort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`); `stable=True` is a round-trip via CPU. Under `torch.compile`, it runs on Neuron, with the same limits as `torch.sort`|
 |275|torch.eq|Y|Native|
 |276|torch.equal|Y|Native|
 |277|torch.ge|Y|Native|
@@ -311,13 +311,13 @@ Terms used in `limitations`:
 |293|torch.less|Y|Native|
 |294|torch.maximum|Y|Native|
 |295|torch.minimum|Y|Native|
-|296|torch.fmax|CPU_FALLBACK|Falls back (`aten::fmax.out`)|
-|297|torch.fmin|CPU_FALLBACK|Falls back (`aten::fmin.out`)|
+|296|torch.fmax|CPU_FALLBACK|Eager falls back (`aten::fmax.out`). Under `torch.compile`, it runs on Neuron|
+|297|torch.fmin|CPU_FALLBACK|Eager falls back (`aten::fmin.out`). Under `torch.compile`, it runs on Neuron|
 |298|torch.ne|Y|Native|
 |299|torch.not_equal|Y|Native; scalar operands fall back (`aten::_to_copy`)|
-|300|torch.sort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`)|
-|301|torch.topk|Y|Native|
-|302|torch.msort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`)|
+|300|torch.sort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`). Under `torch.compile`, it runs on Neuron. One row of 1024 or more elements, and int32 or int64 input, use an exact, stable NKI bitonic sort, up to 2^19 elements at LNC2 and 2^18 at LNC1. Other float input uses the compiler TopK. int64 input sorts and returns only its low 32 bits. A call past these limits, or a float call with more than one row of over 16384 elements, breaks the graph and runs on CPU. See `TORCH_NEURONX_DEVICE_SORT`|
+|301|torch.topk|Y|Native. A float call that the compiler TopK cannot compile, or a row of 16384 or more elements with `k` of 64 or more, uses an exact NKI bitonic sort. int32 input uses the NKI sort, up to 2^19 elements at LNC2 and 2^18 at LNC1. In eager, int64, and int32 past that size, fall back (`aten::topk`). Under `torch.compile`, int64 uses the NKI sort and returns only its low 32 bits. A compiled call past that size breaks the graph and runs on CPU. See `TORCH_NEURONX_DEVICE_SORT`|
+|302|torch.msort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`). Under `torch.compile`, it runs on Neuron, with the same limits as `torch.sort` along dim 0|
 |303|torch.stft|CPU_FALLBACK|Falls back (`aten::_fft_r2c`)|
 |304|torch.istft|CPU_FALLBACK|Falls back (`aten::_fft_c2r`)|
 |305|torch.bartlett_window|Y|Native|
@@ -344,7 +344,7 @@ Terms used in `limitations`:
 |326|torch.cummax|Y|Native|
 |327|torch.cummin|Y|Native|
 |328|torch.cumprod|CPU_FALLBACK|Falls back (`aten::cumprod.out`)|
-|329|torch.cumsum|Y|Native|
+|329|torch.cumsum|Y|Native; integer sums past the `int32` range differ from CPU|
 |330|torch.diag|Y|Native; `int64` output assembly falls back (`aten::copy_`)|
 |331|torch.diag_embed|Y|Native; `int64` assembly falls back (`aten::copy_`)|
 |332|torch.diagflat|Y|Native; `int64` falls back (`aten::copy_`)|
@@ -365,7 +365,7 @@ Terms used in `limitations`:
 |347|torch.lcm|CPU_FALLBACK|Falls back (`aten::lcm.out`)|
 |348|torch.logcumsumexp|CPU_FALLBACK|Falls back (`aten::_logcumsumexp`)|
 |349|torch.ravel|Y|Native|
-|350|torch.renorm|CPU_FALLBACK|Falls back (`aten::renorm.out`)|
+|350|torch.renorm|CPU_FALLBACK|Eager falls back (`aten::renorm.out`). Under `torch.compile`, it runs on Neuron|
 |351|torch.repeat_interleave|Y|Native|
 |352|torch.roll|Y|Native|
 |353|torch.searchsorted|Y|Native|
@@ -488,6 +488,7 @@ Terms used in `limitations`:
 |470|torch.sym_min|Y|Host-only (no device ops)|
 |471|torch.sym_not|Y|Host-only (no device ops)|
 |472|torch.compile|Y|Native|
+|473|torch._grouped_mm|Y|Native, eager and `torch.compile`, with backward. 2D x 3D and 2D x 2D inputs with `offs` run on NKI kernels in bfloat16, float16 and float32. 3D x 3D and 3D x 2D inputs run on a padded path. Under `torch.compile`, bfloat16 2D x 3D and 2D x 2D calls stay in the graph. float32 calls and 3D inputs break the graph and run in eager. float16 fails under `torch.compile` in the PyTorch meta function. As on CPU, `bias`, an `out_dtype` other than the input dtype, operands of two different dtypes or of a dtype other than these three, and `offs` that is not a contiguous 1D `int32` tensor are not supported|
 
 ## torch.nn
 
@@ -652,7 +653,7 @@ Terms used in `limitations`:
 |157|torch.nn.SiLU|Y|Native|
 |158|torch.nn.Mish|Y|Native|
 |159|torch.nn.Softplus|Y|Native|
-|160|torch.nn.Softshrink|CPU_FALLBACK|`float32` and `bfloat16` run on CPU through fallback (`aten::softshrink.out`)|
+|160|torch.nn.Softshrink|CPU_FALLBACK|Eager falls back (`aten::softshrink.out`) for `float32` and `bfloat16`. Under `torch.compile`, it runs on Neuron|
 |161|torch.nn.Softsign|Y|Native through `torch.nn.functional.softsign`|
 |162|torch.nn.Tanh|Y|Native|
 |163|torch.nn.Tanhshrink|Y|Native through `torch.nn.functional.tanhshrink`|
@@ -720,8 +721,8 @@ Terms used in `limitations`:
 |225|torch.nn.FeatureAlphaDropout|CPU_FALLBACK|Training falls back (`aten::bernoulli_.float`); evaluation is native|
 |226|torch.nn.Embedding|Y|Native|
 |227|torch.nn.Embedding.from_pretrained|Y|Host-only (no device ops)|
-|228|torch.nn.EmbeddingBag|CPU_FALLBACK|Falls back (`aten::_embedding_bag`) for `float32` and `bfloat16`|
-|229|torch.nn.EmbeddingBag.forward|CPU_FALLBACK|Falls back (`aten::_embedding_bag`) for `float32` and `bfloat16`|
+|228|torch.nn.EmbeddingBag|Y|Native; `sparse=True` and `max_norm` fall back to the CPU|
+|229|torch.nn.EmbeddingBag.forward|Y|Native; `sparse=True` and `max_norm` fall back to the CPU|
 |230|torch.nn.EmbeddingBag.from_pretrained|Y|Native|
 |231|torch.nn.CosineSimilarity|Y|Native. Backward performs an internal dtype conversion on CPU (`aten::_to_copy`)|
 |232|torch.nn.PairwiseDistance|CPU_FALLBACK|Falls back (`aten::norm.out`) for `float32`, `bfloat16`, and `int64`|
@@ -911,7 +912,7 @@ Terms used in `limitations`:
 |52|F.softplus|Y|Native|
 |53|F.softmin|Y|Native without `dtype`; `float64` forward and backward fall back (`aten::_to_copy`)|
 |54|F.softmax|Y|Native; `dtype=torch.float64` and its backward fall back (`aten::_to_copy`)|
-|55|F.softshrink|CPU_FALLBACK|Falls back (`aten::softshrink.out`)|
+|55|F.softshrink|CPU_FALLBACK|Eager falls back (`aten::softshrink.out`). Under `torch.compile`, it runs on Neuron|
 |56|F.gumbel_softmax|CPU_FALLBACK|Falls back (`aten::exponential_`)|
 |57|F.log_softmax|Y|Native|
 |58|F.tanh|Y|Native|
@@ -934,7 +935,7 @@ Terms used in `limitations`:
 |75|F.dropout2d|CPU_FALLBACK|Falls back (`aten::bernoulli_.float`) in training mode|
 |76|F.dropout3d|CPU_FALLBACK|Training falls back (`aten::bernoulli_.float`); non-contiguous uses CPU|
 |77|F.embedding|Y|Native|
-|78|F.embedding_bag|CPU_FALLBACK|Falls back (`aten::_embedding_bag_forward_only`)|
+|78|F.embedding_bag|Y|Native; `sparse=True` and `max_norm` fall back to the CPU|
 |79|F.one_hot|Y|Native|
 |80|F.pairwise_distance|CPU_FALLBACK|Falls back (`aten::norm.out`)|
 |81|F.cosine_similarity|Y|Native. Backward performs an internal dtype conversion on CPU (`aten::_to_copy`)|
@@ -969,6 +970,21 @@ Terms used in `limitations`:
 |110|F.upsample_bilinear|Y|Native; non-contiguous inputs use CPU (`aten::upsample_bilinear2d`)|
 |111|F.grid_sample|Y|Native|
 |112|F.affine_grid|CPU_FALLBACK|Falls back for a noncontiguous `aten::copy_` scatter while constructing the grid|
+|113|F.scaled_mm|Y|Native for `TensorWise` and `RowWise` `float32` scales, with the same limits as `torch._scaled_mm`. MXFP8 on Trn3 supports the `BlockWise1x32` recipe, `NO_SWIZZLE` scales, `float8_e4m3fn` or `float8_e5m2` data, and a `bfloat16` or `float32` output. K must be divisible by 32. Other K values raise `RuntimeError` before compilation. A padding workaround uses 128, 256, or 512 values when K is at most 512. Larger K values pad to a multiple of 512. For example, K=160 and 224 pad to 256; K=768 and 800 pad to 1024. K=0 with static M and N gives a zero matmul result before bias. Other recipes raise `NotImplementedError`|
+|114|F.grouped_mm|Y|Same as `torch._grouped_mm`|
+
+## torch.nn.attention.varlen
+
+||pytorch_api|neuron_compatible|limitations|
+|---|---|---|---|
+|1|torch.nn.attention.varlen.varlen_attn|Y|Native Neuron NKI impl (aten::_flash_attention_forward, aten::_flash_attention_backward), in eager and `torch.compile`. `torch.compile` needs `dynamic=False`, and a `cu_seq` padded to a fixed length to reuse one graph. LNC 1 or 2 only. Supports causal, non-causal, and causal sliding window `window_size=(W - 1, 0)` attention. Other windows, `seqused_k`, `block_table`, `alibi_slopes` and dropout raise an error. `num_splits` must be None or 1. `num_splits=1` runs as None and warns once that the output is not guaranteed bitwise identical across batches. float32 and float16 have bfloat16 accuracy. In eager, a bfloat16 call with one `cu_seq` tensor for queries and keys, a head dim of at most 128 and a scale above 0 runs on the varlen attention kernels when their measured rules pick them for its shape and `max_q`. These kernels compute only the blocks inside each document. Under `torch.compile`, a call whose `max_q` is a constant in the trace picks its kernels by the same rules, and other calls run on the nkilib kernels. The nkilib kernels compute the masked blocks between documents, so more documents do not make them faster. A causal sliding window runs on the small-window attention kernels when they take its shape, else on the nkilib kernels. `TORCH_NEURONX_FLEX_VARLEN_FAST_PATH=0` keeps the kernel routes from before the fast path, with `num_splits=1` and causal sliding windows still supported. With two different `cu_seq` tensors, causal attention is slower: 1.7x under `torch.compile` and 3.1x in eager, for 8 documents of 1024 tokens with 8 heads of dim 128. As on other backends, the backward ignores the gradient of the returned logsumexp|
+|2|torch.nn.attention.varlen.varlen_attn_out|Y|Native Neuron NKI impl (aten::_flash_attention_forward_no_dropout_inplace), in eager and `torch.compile`. The output does not require grad, because PyTorch registers no autograd formula for this op. Same limitations as varlen_attn|
+
+## torch.nn.attention.flex_attention
+
+||pytorch_api|neuron_compatible|limitations|
+|---|---|---|---|
+|1|torch.nn.attention.flex_attention.flex_attention|Y|Native, eager and `torch.compile`. In eager, bfloat16 calls with no `score_mod`, a sequence length that the block size divides, and a causal, full, or document mask run on NKI attention kernels when the kernels support the shape, including MLA head dims (q/k 192, v 128) with a causal document mask. Other eager calls run the default PyTorch implementation. Under `torch.compile`, the same calls, causal sliding windows (with or without a document mask), and MLA head dims with a causal mask also run on these kernels. Sinks applied through the returned logsumexp run on these kernels with a causal mask or a sliding window. Other compiled calls use an NKI kernel generated from `score_mod` and `mask_mod`: query block 128, key block 128, 256 or 512, head dim up to 512, no captured tensors. Compiled float32 calls have bfloat16 accuracy. Compiled calls outside these limits, over `TORCH_NEURONX_FLEX_NKI_COMPILE_BUDGET_S`, or with a `mask_mod` that reads the batch or head index run on ATen ops, or raise an error if the ATen ops cannot run them. `TORCH_NEURONX_FLEX_VARLEN_FAST_PATH=0` keeps the kernel routes from before the fast path, and the batch and head index check still applies. Document masks support up to `TORCH_NEURONX_FLEX_DOCUMENT_CAPACITY` - 1 documents, with document ids counting up from 0 along each row. Compiled calls outside this return NaN|
 
 ## torch.Tensor
 
@@ -1025,7 +1041,7 @@ Terms used in `limitations`:
 |49|Tensor.apply_|N|Works only on CPU tensors|
 |50|Tensor.argmax|Y|Native|
 |51|Tensor.argmin|Y|Native|
-|52|Tensor.argsort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`); `stable=True` is native|
+|52|Tensor.argsort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`); `stable=True` is a round-trip via CPU. Under `torch.compile`, it runs on Neuron, with the same limits as `torch.sort`|
 |53|Tensor.argwhere|Y|Native|
 |54|Tensor.asin|Y|Native|
 |55|Tensor.asin_|Y|Native; `bool` and `int64` inputs rejected by result-casting rules|
@@ -1079,7 +1095,7 @@ Terms used in `limitations`:
 |103|Tensor.clip_|Y|Native|
 |104|Tensor.clone|Y|Native|
 |105|Tensor.contiguous|Y|Native|
-|106|Tensor.copy_|Y|Native|
+|106|Tensor.copy_|Y|Native; copies between Neuron devices round-trip via CPU|
 |107|Tensor.conj|Y|Native, including the tested `complex64` inputs|
 |108|Tensor.conj_physical|CPU_FALLBACK|Falls back (`aten::conj_physical.out`) for `complex64`; real inputs native|
 |109|Tensor.conj_physical_|N|`complex64` input raises because the Neuron dispatch kernel is unavailable|
@@ -1106,8 +1122,8 @@ Terms used in `limitations`:
 |130|Tensor.cummin|Y|Native|
 |131|Tensor.cumprod|CPU_FALLBACK|Falls back (`aten::cumprod.out`)|
 |132|Tensor.cumprod_|CPU_FALLBACK|Falls back (`aten::cumprod.out`)|
-|133|Tensor.cumsum|Y|Native|
-|134|Tensor.cumsum_|Y|Native|
+|133|Tensor.cumsum|Y|Native; integer sums past the `int32` range differ from CPU|
+|134|Tensor.cumsum_|Y|Native; integer sums past the `int32` range differ from CPU|
 |135|Tensor.chalf|Y|Native|
 |136|Tensor.cfloat|Y|Native|
 |137|Tensor.cdouble|Y|Native|
@@ -1124,8 +1140,8 @@ Terms used in `limitations`:
 |148|Tensor.diagonal|Y|Native|
 |149|Tensor.diagonal_scatter|Y|Native; non-contiguous `int64` copies may fall back (`aten::copy_`)|
 |150|Tensor.fill_diagonal_|Y|Native|
-|151|Tensor.fmax|CPU_FALLBACK|Falls back (`aten::fmax.out`)|
-|152|Tensor.fmin|CPU_FALLBACK|Falls back (`aten::fmin.out`)|
+|151|Tensor.fmax|CPU_FALLBACK|Eager falls back (`aten::fmax.out`). Under `torch.compile`, it runs on Neuron|
+|152|Tensor.fmin|CPU_FALLBACK|Eager falls back (`aten::fmin.out`). Under `torch.compile`, it runs on Neuron|
 |153|Tensor.diff|Y|Native|
 |154|Tensor.digamma|CPU_FALLBACK|Falls back (`aten::digamma.out`)|
 |155|Tensor.digamma_|CPU_FALLBACK|Floating inputs fall back (`aten::digamma.out`); `bool`/`int64` cast errors|
@@ -1174,7 +1190,7 @@ Terms used in `limitations`:
 |198|Tensor.fmod_|CPU_FALLBACK|Falls back (`aten::fmod.Tensor_out`)|
 |199|Tensor.frac|Y|Native|
 |200|Tensor.frac_|Y|Native|
-|201|Tensor.frexp|CPU_FALLBACK|Falls back (`aten::frexp.Tensor_out`)|
+|201|Tensor.frexp|CPU_FALLBACK|Eager falls back (`aten::frexp.Tensor_out`). Under `torch.compile`, it runs on Neuron. Compiled `bfloat16` results can differ from CPU for some inputs|
 |202|Tensor.gather|Y|Native|
 |203|Tensor.gcd|CPU_FALLBACK|Falls back (`aten::gcd.out`)|
 |204|Tensor.gcd_|CPU_FALLBACK|Falls back (`aten::gcd.out`)|
@@ -1251,8 +1267,8 @@ Terms used in `limitations`:
 |275|Tensor.less_equal_|Y|Native. `int64` inputs fall back (`aten::_to_copy`)|
 |276|Tensor.lerp|Y|Native|
 |277|Tensor.lerp_|Y|Native; non-contiguous inputs fall back (`aten::lerp_.Scalar`)|
-|278|Tensor.lgamma|CPU_FALLBACK|Falls back (`aten::lgamma.out`)|
-|279|Tensor.lgamma_|CPU_FALLBACK|Floating inputs fall back (`aten::lgamma.out`); `bool`/`int64` cast errors|
+|278|Tensor.lgamma|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`). Under `torch.compile`, it also falls back. With `fullgraph=True`, it runs on Neuron and warns that the result can differ from eager|
+|279|Tensor.lgamma_|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`) for floating inputs; `bool`/`int64` cast errors. Under `torch.compile`, floating inputs also fall back. With `fullgraph=True`, they run on Neuron and warn that the result can differ from eager|
 |280|Tensor.log|Y|Native|
 |281|Tensor.log_|Y|Native. `bool` and `int64` inputs raise result-cast errors|
 |282|Tensor.logdet|CPU_FALLBACK|Falls back (`aten::_linalg_slogdet.sign`) for `float32` inputs|
@@ -1307,15 +1323,15 @@ Terms used in `limitations`:
 |331|Tensor.mode|CPU_FALLBACK|Falls back (`aten::mode`)|
 |332|Tensor.movedim|Y|Native|
 |333|Tensor.moveaxis|Y|Native|
-|334|Tensor.msort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`)|
+|334|Tensor.msort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`). Under `torch.compile`, it runs on Neuron, with the same limits as `torch.sort` along dim 0|
 |335|Tensor.mul|Y|Native|
 |336|Tensor.mul_|Y|Native|
 |337|Tensor.multiply|Y|Native|
 |338|Tensor.multiply_|Y|Native|
-|339|Tensor.multinomial|CPU_FALLBACK|Falls back (`aten::multinomial`) for `bfloat16` and `float32` inputs|
+|339|Tensor.multinomial|CPU_FALLBACK|Eager falls back (`aten::multinomial`) for `float32` and `bfloat16`. Under `torch.compile`, it runs on Neuron with the on-device random number generator, so a seed gives different samples than on CPU. With an explicit CPU `generator`, it falls back under `torch.compile` too|
 |340|Tensor.mv|Y|Native|
-|341|Tensor.mvlgamma|CPU_FALLBACK|Falls back (`aten::lgamma.out`) for `bfloat16`, `float32`, and `int64` inputs|
-|342|Tensor.mvlgamma_|CPU_FALLBACK|`float32`/`bfloat16` fall back (`aten::mvlgamma.out`); `int64` falls back then raises|
+|341|Tensor.mvlgamma|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`) for `bfloat16`, `float32`, and `int64` inputs. Under `torch.compile`, it runs on Neuron|
+|342|Tensor.mvlgamma_|CPU_FALLBACK|Eager falls back (`aten::mvlgamma.out`) for floating inputs; `int64` cast errors as on CPU. Under `torch.compile`, floating inputs run on Neuron|
 |343|Tensor.nansum|CPU_FALLBACK|Falls back (`aten::nansum`)|
 |344|Tensor.narrow|Y|Native|
 |345|Tensor.narrow_copy|Y|Native|
@@ -1370,8 +1386,8 @@ Terms used in `limitations`:
 |394|Tensor.register_post_accumulate_grad_hook|Y|Host-only (no device ops)|
 |395|Tensor.remainder|Y|Native|
 |396|Tensor.remainder_|Y|Native|
-|397|Tensor.renorm|CPU_FALLBACK|Falls back (`aten::renorm.out`) for `bfloat16` and `float32` inputs|
-|398|Tensor.renorm_|CPU_FALLBACK|Falls back (`aten::renorm.out`) for `bfloat16` and `float32` inputs|
+|397|Tensor.renorm|CPU_FALLBACK|Eager falls back (`aten::renorm.out`) for `bfloat16` and `float32` inputs. Under `torch.compile`, it runs on Neuron|
+|398|Tensor.renorm_|CPU_FALLBACK|Eager falls back (`aten::renorm.out`) for `bfloat16` and `float32` inputs. Under `torch.compile`, it runs on Neuron|
 |399|Tensor.repeat|Y|Native|
 |400|Tensor.repeat_interleave|Y|Native|
 |401|Tensor.requires_grad|Y|Host-only (no device ops)|
@@ -1388,12 +1404,12 @@ Terms used in `limitations`:
 |412|Tensor.round_|Y|Native|
 |413|Tensor.rsqrt|Y|Native; `bool` false returns finite max instead of infinity|
 |414|Tensor.rsqrt_|Y|Native. `bool` and `int64` inputs raise PyTorch result-cast errors|
-|415|Tensor.scatter|Y|Native|
-|416|Tensor.scatter_|Y|Native|
-|417|Tensor.scatter_add_|Y|Native; large `float32` and `bfloat16` cases can differ from CPU|
-|418|Tensor.scatter_add|Y|Native; colliding `bfloat16` indices can differ from CPU|
-|419|Tensor.scatter_reduce_|CPU_FALLBACK|Falls back (`aten::scatter_reduce.two_out`)|
-|420|Tensor.scatter_reduce|CPU_FALLBACK|Falls back (`aten::scatter_reduce.two_out`)|
+|415|Tensor.scatter|Y|Native. In eager mode, `reduce="multiply"` with repeated indices multiplies each position by one `src` value only. CPU and `torch.compile` multiply by all the values|
+|416|Tensor.scatter_|Y|Native. In eager mode, `reduce="multiply"` with repeated indices multiplies each position by one `src` value only. CPU and `torch.compile` multiply by all the values|
+|417|Tensor.scatter_add_|Y|Native; collision-heavy `bfloat16` cases can differ from CPU|
+|418|Tensor.scatter_add|Y|Native; collision-heavy `bfloat16` cases can differ from CPU|
+|419|Tensor.scatter_reduce_|CPU_FALLBACK|Eager falls back (`aten::scatter_reduce.two_out`). Under `torch.compile`, it runs on Neuron for all reductions|
+|420|Tensor.scatter_reduce|CPU_FALLBACK|Eager falls back (`aten::scatter_reduce.two_out`). Under `torch.compile`, it runs on Neuron for all reductions|
 |421|Tensor.select|Y|Native|
 |422|Tensor.select_scatter|Y|Native. `int64` inputs fall back (`aten::copy_`)|
 |423|Tensor.set_|Y|Native|
@@ -1421,7 +1437,7 @@ Terms used in `limitations`:
 |445|Tensor.slogdet|CPU_FALLBACK|Falls back (`aten::_linalg_slogdet.sign`) for `float32`; no `bfloat16`|
 |446|Tensor.slice_scatter|Y|Native|
 |447|Tensor.softmax|Y|Base `float32` native; `float64` output and backward fall back (`aten::_to_copy`)|
-|448|Tensor.sort|CPU_FALLBACK|Falls back (`aten::sort.values_stable`)|
+|448|Tensor.sort|CPU_FALLBACK|Eager falls back (`aten::sort.values_stable`). Under `torch.compile`, it runs on Neuron, with the same limits as `torch.sort`|
 |449|Tensor.split|Y|Native|
 |450|Tensor.sparse_mask|N|Requires sparse tensors, which Neuron does not support|
 |451|Tensor.sparse_dim|Y|Host-only (no device ops). Returns tensor layout metadata|
@@ -1442,7 +1458,7 @@ Terms used in `limitations`:
 |466|Tensor.sub_|Y|Native|
 |467|Tensor.subtract|Y|Native|
 |468|Tensor.subtract_|Y|Native|
-|469|Tensor.sum|Y|Native; large `bfloat16` reductions can differ from CPU|
+|469|Tensor.sum|Y|Native|
 |470|Tensor.sum_to_size|Y|Native|
 |471|Tensor.svd|CPU_FALLBACK|Falls back (`aten::_linalg_svd.U`) for `float32` inputs|
 |472|Tensor.swapaxes|Y|Native|
@@ -1451,7 +1467,7 @@ Terms used in `limitations`:
 |475|Tensor.t_|Y|Native|
 |476|Tensor.tensor_split|Y|Native. Tensor-valued split indices must remain on CPU|
 |477|Tensor.tile|Y|Native|
-|478|Tensor.to|Y|Native|
+|478|Tensor.to|Y|Native; copies between Neuron devices round-trip via CPU|
 |479|Tensor.to_mkldnn|N|Converts to the CPU MKL-DNN layout|
 |480|Tensor.take|CPU_FALLBACK|Falls back (`aten::take`)|
 |481|Tensor.take_along_dim|Y|Native|
@@ -1464,7 +1480,7 @@ Terms used in `limitations`:
 |488|Tensor.arctanh|Y|Native as an alias of `Tensor.atanh`|
 |489|Tensor.arctanh_|Y|Native; `bool` and integer inputs raise dtype-cast errors|
 |490|Tensor.tolist|Y|Native. Copies tensor values to a Python list|
-|491|Tensor.topk|Y|Native; some `bfloat16` results differ from CPU|
+|491|Tensor.topk|Y|Native; some `bfloat16` results differ from CPU. Same NKI sort paths and limits as `torch.topk`|
 |492|Tensor.to_dense|N|Sparse tensors unsupported; dense tensors are a no-op|
 |493|Tensor.to_sparse|N|Sparse COO tensors not supported on Neuron; raises `NotImplementedError`|
 |494|Tensor.to_sparse_csr|N|Sparse CSR unsupported; `aten::_to_sparse_csr` falls back then raises|
@@ -1624,18 +1640,18 @@ Terms used in `limitations`:
 |11|torch.backends.cuda.cufft_plan_cache.max_size|N|Controls a CUDA cuFFT plan cache and is unavailable when CUDA is not built|
 |12|torch.backends.cuda.cufft_plan_cache.clear|N|Clears a CUDA cuFFT plan cache and is unavailable when CUDA is not built|
 |13|torch.backends.cuda.preferred_linalg_library|N|Controls CUDA cuSOLVER/MAGMA selection|
-|14|torch.backends.cuda.SDPBackend|N|CUDA scaled-dot-product-attention backend enum; does not select Neuron kernels|
-|15|torch.backends.cuda.cudnn_sdp_enabled|N|Reads a CUDA cuDNN attention setting|
-|16|torch.backends.cuda.enable_cudnn_sdp|N|Changes a CUDA cuDNN attention setting|
-|17|torch.backends.cuda.flash_sdp_enabled|N|Reads a CUDA Flash Attention setting|
-|18|torch.backends.cuda.enable_flash_sdp|N|Changes a CUDA Flash Attention setting|
-|19|torch.backends.cuda.mem_efficient_sdp_enabled|N|Reads a CUDA efficient-attention setting|
-|20|torch.backends.cuda.enable_mem_efficient_sdp|N|Changes a CUDA efficient-attention setting|
-|21|torch.backends.cuda.math_sdp_enabled|N|Reads a CUDA math-attention setting|
-|22|torch.backends.cuda.enable_math_sdp|N|Changes a CUDA math-attention setting|
-|23|torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp|N|Changes CUDA math-attention reduction behavior|
-|24|torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed|N|Reads CUDA math-attention reduction behavior|
-|25|torch.backends.cuda.sdp_kernel|N|CUDA-only; deprecated in favor of `torch.nn.attention.sdpa_kernel`|
+|14|torch.backends.cuda.SDPBackend|N|CUDA scaled-dot-product-attention backend enum. In `torch.nn.attention.sdpa_kernel`, it does not select the Neuron path: every selection, also `MATH` alone and `ERROR` alone, uses the Neuron kernel for 3-D and 4-D inputs. With `ERROR` alone, CPU raises `RuntimeError`|
+|15|torch.backends.cuda.cudnn_sdp_enabled|N|Reads a CUDA cuDNN attention setting, which has no effect on Neuron|
+|16|torch.backends.cuda.enable_cudnn_sdp|N|Changes a CUDA cuDNN attention setting. It has no effect on Neuron, even with the other flags off|
+|17|torch.backends.cuda.flash_sdp_enabled|N|Reads a CUDA Flash Attention setting, which has no effect on Neuron|
+|18|torch.backends.cuda.enable_flash_sdp|N|Changes a CUDA Flash Attention setting. It has no effect on Neuron, even with the other flags off|
+|19|torch.backends.cuda.mem_efficient_sdp_enabled|N|Reads a CUDA efficient-attention setting, which has no effect on Neuron|
+|20|torch.backends.cuda.enable_mem_efficient_sdp|N|Changes a CUDA efficient-attention setting. It has no effect on Neuron, even with the other flags off|
+|21|torch.backends.cuda.math_sdp_enabled|N|Reads a CUDA math-attention setting, which has no effect on Neuron|
+|22|torch.backends.cuda.enable_math_sdp|N|Changes a CUDA math-attention setting. It has no effect on Neuron. With math off, 2-D inputs still run the math path on Neuron, and CPU raises `RuntimeError`|
+|23|torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp|N|Changes CUDA math-attention reduction behavior. It does not change `bfloat16` results of 4-D inputs on Neuron, also with `SDPBackend.MATH` alone, because these inputs use the Neuron kernel|
+|24|torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed|N|Reads the `allow_fp16_bf16_reduction_math_sdp` setting. For its effect on Neuron, see that row|
+|25|torch.backends.cuda.sdp_kernel|N|CUDA-only; deprecated in favor of `torch.nn.attention.sdpa_kernel`. It has no effect on Neuron: 3-D and 4-D inputs use the Neuron kernel for every selection. With every flag `False`, CPU raises `RuntimeError` and Neuron still runs|
 |26|torch.backends.cudnn.version|Y|Host-only (no device ops)|
 |27|torch.backends.cudnn.is_available|Y|Host-only (no device ops); returns `False`|
 |28|torch.backends.cudnn.enabled|N|CuDNN-specific|
@@ -1740,10 +1756,10 @@ Terms used in `limitations`:
 |79|torch.distributed.new_subgroups_by_enumeration|Y|Host-only (no device ops)|
 |80|torch.distributed.split_group|N|The Neuron process-group backend does not support group splitting|
 |81|torch.distributed.shrink_group|N|The Neuron process-group backend does not support group shrinking|
-|82|torch.distributed.send|Y|Native; tensor must be contiguous; send to self only via `batch_isend_irecv`|
-|83|torch.distributed.recv|Y|Native; any-source receive is not supported|
-|84|torch.distributed.isend|Y|Native; posting `isend` and `irecv` to one peer at once hangs, use `batch_isend_irecv`|
-|85|torch.distributed.irecv|Y|Native; no any-source receive; posting `isend` and `irecv` to one peer at once hangs, use `batch_isend_irecv`|
+|82|torch.distributed.send|Y|Native; tensor must be contiguous; send to self only via `batch_isend_irecv`. With a remote peer, `tag` must be from 0 to 2^20 - 1. Other tags raise `RuntimeError`|
+|83|torch.distributed.recv|Y|Native; any-source receive is not supported. With a remote peer, `tag` must be from 0 to 2^20 - 1. Other tags raise `RuntimeError`|
+|84|torch.distributed.isend|Y|Native. With a remote peer, `tag` must be from 0 to 2^20 - 1. Other tags raise `RuntimeError`|
+|85|torch.distributed.irecv|Y|Native; no any-source receive. With a remote peer, `tag` must be from 0 to 2^20 - 1. Other tags raise `RuntimeError`|
 |86|torch.distributed.batch_isend_irecv|Y|Native|
 |87|torch.distributed.P2POp|Y|Host-only (no device ops)|
 |88|torch.distributed.send_object_list|Y|Native; objects serialize on host|
@@ -2050,7 +2066,7 @@ Terms used in `limitations`:
 |12|torch.special.expm1|Y|Native|
 |13|torch.special.gammainc|CPU_FALLBACK|Falls back (`aten::igamma.out`)|
 |14|torch.special.gammaincc|CPU_FALLBACK|Falls back (`aten::igammac.out`)|
-|15|torch.special.gammaln|CPU_FALLBACK|Falls back (`aten::lgamma.out`)|
+|15|torch.special.gammaln|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`). Under `torch.compile`, it also falls back. With `fullgraph=True`, it runs on Neuron and warns that the result can differ from eager|
 |16|torch.special.i0|CPU_FALLBACK|Falls back (`aten::i0.out`)|
 |17|torch.special.i0e|CPU_FALLBACK|Falls back (`aten::special_i0e.out`)|
 |18|torch.special.i1|CPU_FALLBACK|Falls back (`aten::special_i1.out`)|
@@ -2062,7 +2078,7 @@ Terms used in `limitations`:
 |24|torch.special.softmax|Y|Base `float32` native; `float64` output and backward fall back (`aten::_to_copy`)|
 |25|torch.special.logit|Y|Native|
 |26|torch.special.logsumexp|Y|Native|
-|27|torch.special.multigammaln|CPU_FALLBACK|Falls back (`aten::lgamma.out`); `bfloat16` can differ from CPU|
+|27|torch.special.multigammaln|CPU_FALLBACK|Eager falls back (`aten::lgamma.out`). Under `torch.compile`, it runs on Neuron; `bfloat16` can differ from CPU|
 |28|torch.special.ndtr|Y|Native|
 |29|torch.special.ndtri|CPU_FALLBACK|Falls back (`aten::special_ndtri.out`) for `float32`; no `bfloat16`|
 |30|torch.special.round|Y|Native|
@@ -2152,7 +2168,7 @@ Terms used in `limitations`:
 |33|torch.optim.Adafactor|Y|Host-only (no device ops)|
 |34|torch.optim.Adafactor.step|Y|Native|
 |35|torch.optim.Muon|Y|Host-only (no device ops)|
-|36|torch.optim.Muon.step|N|`float32` parameter updates differ from CPU|
+|36|torch.optim.Muon.step|Y|Native|
 |37|Optimizer.register_state_dict_pre_hook|Y|Host-only (no device ops)|
 |38|Optimizer.register_state_dict_post_hook|Y|Host-only (no device ops)|
 |39|Optimizer.register_load_state_dict_pre_hook|Y|Host-only (no device ops). Registers an optimizer load-state pre-hook|
@@ -2444,6 +2460,12 @@ Terms used in `limitations`:
 |212|torch.ao.ns.fx.utils.compute_sqnr|Y|Native for `float32`; `bfloat16` unsupported and returns `None`|
 |213|torch.ao.ns.fx.utils.compute_normalized_l2_error|Y|Native for `float32`; `bfloat16` unsupported and returns `None`|
 |214|torch.ao.ns.fx.utils.compute_cosine_similarity|Y|Native for `float32`; `bfloat16` unsupported and returns `None`|
+|215|torch._weight_int8pack_mm|Y|Native|
+|216|torch._convert_weight_to_int4pack|Y|Native. The packed layout is specific to Neuron, so use the result only with `torch._weight_int4pack_mm` on Neuron|
+|217|torch._weight_int4pack_mm|Y|Native. Requires a weight packed on Neuron by `torch._convert_weight_to_int4pack`|
+|218|torch._dyn_quant_pack_4bit_weight|Y|Native. Uses the CPU reference layout without KleidiAI; KleidiAI-packed weights are not supported|
+|219|torch._dyn_quant_matmul_4bit|Y|Native. Dequantizes the weight and runs a floating-point matmul; activations are not dynamically quantized|
+|220|torch._scaled_mm|Y|Native for tensorwise and rowwise `float32` scales on the fp8 dtypes that the platform supports. `use_fast_accum=True` is ignored with a warning. MXFP8 on Trn3 supports `float8_e8m0fnu` scales in the unswizzled (M, K/32) and (N, K/32) layout of `F.scaled_mm`. The output must be `bfloat16` or `float32`. K must be divisible by 32. Other K values raise `RuntimeError` before compilation. A padding workaround uses 128, 256, or 512 values when K is at most 512. Larger K values pad to a multiple of 512. For example, K=160 and 224 pad to 256; K=768 and 800 pad to 1024. K=0 with static M and N gives a zero matmul result before bias. Other configurations raise `NotImplementedError`|
 
 ## torch.random
 

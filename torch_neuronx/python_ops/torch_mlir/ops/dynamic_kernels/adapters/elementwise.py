@@ -1,16 +1,11 @@
-"""Elementwise dynamic NKI adapters (silu / exp / sin / cos / sigmoid / log / neg /
-ones_like / add / sub / mul / sigmoid_backward).
+"""Elementwise dynamic NKI adapters.
 
 All share one shape scheme with M dynamic, differing only in name and operand
-count. ``make_elementwise_entry`` builds the shared ``compile_fn`` +
-``prepare_io``; each op keeps its own ``can_handle``. Binary add/sub/mul pad M
-to one row tile per LNC program for row-interleaved sharding, as does ones_like —
-the one member whose kernel never reads its operand.
+count. ``make_elementwise_entry`` builds the shared ``compile_fn`` and
+``prepare_io``; each op keeps its own ``can_handle``.
 """
 
 import torch
-
-from torch_neuronx.utils import get_logical_neuron_cores
 
 from ..adapter_utils import (
     _TILE_M,
@@ -18,7 +13,7 @@ from ..adapter_utils import (
     _compile_or_load_neff,
     _dest_buffer,
     _hidden_compile_key,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
@@ -27,7 +22,7 @@ from ..registry import DynamicNkiEntry, register_dynamic_nki
 # ── per-op can_handle (kept separate; NOT merged into the factory) ──
 def _can_handle_unary(x, out=None) -> bool:
     """silu / exp / sin / cos / sigmoid / log / neg: one 2-D+ neuron tensor,
-    supported dtype, M % 128 == 0."""
+    supported dtype, any M > 0."""
     return _can_handle_elementwise_2d(x)
 
 
@@ -86,16 +81,12 @@ def make_elementwise_entry(name, can_handle, *, arity=1):
         DynamicNkiEntry: Entry that compiles and marshals the elementwise operation.
     """
     graph_name = f"dynamic_nki_{name}"
-    # Unsharded, every LNC program redundantly runs the whole kernel; ones_like is
-    # pure store, so that duplicated traffic is the entire cost of the op.
-    lnc_sharded = name in {"add", "sub", "ones_like"}
-    num_programs = int(get_logical_neuron_cores()) if lnc_sharded else 1
-    row_group = _TILE_M * num_programs
+    row_group = _TILE_M
     # Ops whose kernel never DMAs its operand — it only bakes [M, H] + dtype.
     reads_input = name not in {"ones_like"}
 
     def compile_fn(compile_key):
-        """Compile one row tile per logical Neuron core program.
+        """Compile one row tile.
 
         Args:
             compile_key (tuple): Baked hidden width and input dtype.
@@ -125,10 +116,11 @@ def make_elementwise_entry(name, can_handle, *, arity=1):
         return _compile_or_load_neff(kernel, graph_name, (*ins, nm), out)
 
     def prepare_io(*tensors, dest=None, **_):
-        """Pad rows so each logical Neuron core program runs equal tile counts.
+        """Flatten operands, using exact rows when ``M >= 128``.
 
         Args:
-            *tensors (torch.Tensor): Input tensors to flatten and pad without mutation.
+            *tensors (torch.Tensor): Input tensors to flatten, and pad below one row
+                tile, without mutation.
             dest (torch.Tensor, optional): Candidate output destination. When no row
                 padding is needed and it is reusable, the returned output aliases it
                 and the kernel writes it in place. Defaults to ``None``.
@@ -139,13 +131,25 @@ def make_elementwise_entry(name, can_handle, *, arity=1):
             row count. The output is fresh when rows are padded or ``dest`` is unusable.
 
         Note:
-            For ``ones_like``, the output buffer is also the unread kernel input.
+            Sub-tile inputs (``M < 128``) are still padded to one row tile. For
+            ``ones_like``, the output buffer is also the unread kernel input.
         """
         x = tensors[0]
         H = x.shape[-1]  # noqa: N806
         M = x.numel() // H  # noqa: N806
-        M_ceil = -(-M // row_group) * row_group  # noqa: N806
         device = x.device
+
+        if M >= _TILE_M:
+            num_rows = _num_rows_tensor(M, device)
+            outputs = (_dest_buffer(dest, M, H, x.dtype, device),)
+            ins = (
+                tuple(tensors[i].reshape(-1, H).contiguous() for i in range(arity))
+                if reads_input
+                else (outputs[0],)
+            )
+            return (*ins, num_rows), outputs, M
+
+        M_ceil = -(-M // row_group) * row_group  # noqa: N806
 
         def to_2d(t):
             # _pad_or_contig avoids a redundant .contiguous() on the pad path (the
@@ -162,7 +166,7 @@ def make_elementwise_entry(name, can_handle, *, arity=1):
             """
             return _pad_or_contig(t.reshape(-1, H), M_ceil)
 
-        nm = _num_tiles_tensor(M_ceil // row_group, device)
+        nm = _num_rows_tensor(M_ceil, device)
         # Output buffer is M_ceil rows; a caller dest= (M*H) can only back it unpadded.
         dest_buf = dest if M_ceil == M else None
         outputs = (_dest_buffer(dest_buf, M_ceil, H, x.dtype, device),)
@@ -184,6 +188,8 @@ def make_elementwise_entry(name, can_handle, *, arity=1):
             torch.Tensor: View of the first output buffer with the first input's shape.
         """
         x = original_args[0]
+        if outputs[0].numel() == x.numel():
+            return outputs[0].reshape(x.shape)
         H = x.shape[-1]  # noqa: N806
         M = x.numel() // H  # noqa: N806
         return outputs[0][:M].reshape(x.shape)

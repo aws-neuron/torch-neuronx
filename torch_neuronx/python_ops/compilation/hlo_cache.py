@@ -5,7 +5,7 @@ eliminating re-tracing on process restart. One ``get`` / ``put`` pair serves two
 callers, selected by ``compile_mode``:
 
   compile_mode=False  eager ops, keyed by the C++ dispatch key.
-                      Enable: TORCH_NEURONX_HLO_CACHE=1 (default on)
+                      Enable: TORCH_NEURONX_HLO_CACHE=read_hint (default) or read_hlo
   compile_mode=True   torch.compile, keyed by the FX graph
                       (see compute_fx_cache_key).
                       Enable: TORCH_NEURONX_HLO_COMPILE_CACHE=1 (default off)
@@ -16,27 +16,51 @@ serialization are identical. Both modes share one blob layout:
 
 Cache dir: TORCH_NEURONX_HLO_CACHE_DIR (default: /tmp/hlo_cache).
 Both modes are also disabled by TORCH_NEURONX_NEFF_DISABLE_CACHE.
+
+A process that waits for the lowering of a key by a different process checks the cache every
+LOCK_POLL_S seconds. The process stops the wait when the entry is in the cache, and it does not
+get the exclusive lock (see ``acquire_or_get``).
 """
 
 import hashlib
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import filelock
 import torch
 
 from torch_neuronx.kernels.cache_utils import is_caching_disabled
 
 logger = logging.getLogger(__name__)
 
-_enabled = os.environ.get("TORCH_NEURONX_HLO_CACHE", "1") == "1"
+# Keep in sync with GetHloCacheMode() in PlatformUtils.cpp. read_hint also stores the dispatch
+# records and the NEFF key hints, in C++. "1" and "0" are the values of the old on/off flag.
+_HLO_CACHE_MODES = {
+    "read_hint": "read_hint",
+    "1": "read_hint",
+    "read_hlo": "read_hlo",
+    "off": "off",
+    "0": "off",
+}
+_mode_value = os.environ.get("TORCH_NEURONX_HLO_CACHE", "read_hint")
+_mode = _HLO_CACHE_MODES.get(_mode_value, "off")
+if _mode_value not in _HLO_CACHE_MODES:
+    logger.warning(
+        "TORCH_NEURONX_HLO_CACHE=%r is not a valid mode, so the HLO cache is off. "
+        "Set it to read_hint, read_hlo, or off.",
+        _mode_value,
+    )
+_enabled = _mode != "off"
 _compile_enabled = os.environ.get("TORCH_NEURONX_HLO_COMPILE_CACHE", "0") == "1"
 _SCHEMA_VERSION = 1
-_FX_KEY_VERSION = 1
+_FX_KEY_VERSION = 2
 CACHE_DIR = os.environ.get("TORCH_NEURONX_HLO_CACHE_DIR", "/tmp/hlo_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+LOCK_POLL_S = 0.02
 
 
 def _serialize_meta_tensor(t):
@@ -197,6 +221,21 @@ def _blob_key(cache_key: str, suffix: str) -> str:
     declined: otherwise nothing could ever overwrite it.
     """
     return f"{cache_key}_v{_SCHEMA_VERSION}_{suffix}"
+
+
+def hlo_blob_key(cache_key: str) -> str:
+    """Return the storage key of the HLO blob of an entry.
+
+    Args:
+        cache_key (str): Base key identifying the cache entry.
+
+    Returns:
+        str: Key that ``_get_hlo_cache`` reads the HLO bytes from.
+
+    A persisted dispatch entry holds this key instead of the HLO. Dispatch then reads the
+    blob only when a compile or an IR merge needs the HLO.
+    """
+    return _blob_key(cache_key, "hlo")
 
 
 @dataclass
@@ -374,6 +413,43 @@ def put(cache_key: str, entry: CachedHLO, *, compile_mode: bool = False) -> None
         logger.debug("HLO cache write failed", exc_info=True)
 
 
+def acquire_or_get(
+    lock: filelock.BaseFileLock, cache_key: str, poll_s: float, timeout_s: float
+) -> CachedHLO | None:
+    """Acquire ``lock``, or return the entry that a different process writes during the wait.
+
+    Args:
+        lock (filelock.BaseFileLock): Per-key lock. The process that does the lowering of the
+            key holds this lock.
+        cache_key (str): Base key of the eager entry.
+        poll_s (float): Seconds between two checks of the cache.
+        timeout_s (float): Seconds to wait. After this time, ``filelock.Timeout`` occurs.
+
+    Returns:
+        CachedHLO or None: The entry from the cache when the lock is not held, or ``None`` when
+        the lock is held.
+
+    Note:
+        ``put`` writes the manifest last, and ``get`` compares the payload hash with the
+        manifest. Thus a read without the lock never returns an entry that is not full. Without
+        this function, each waiter gets the exclusive lock one at a time after the release, only
+        to read the entry.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            # A filelock version before 3.24 does not have poll_interval.
+            retry_s = min(poll_s, getattr(lock, "poll_interval", poll_s))
+            lock.acquire(timeout=poll_s, poll_interval=retry_s)
+            return None
+        except filelock.Timeout:
+            entry = get(cache_key)
+            if entry is not None:
+                return entry
+            if time.monotonic() >= deadline:
+                raise
+
+
 # ---------------------------------------------------------------------------
 # torch.compile path: StableHLO keyed by the FX graph
 # ---------------------------------------------------------------------------
@@ -420,12 +496,20 @@ def compute_fx_cache_key(
     Note:
         The key covers its schema version, graph and lifted constants, FX-pass setting,
         platform target, logical Neuron core count, alias fingerprint, tensorizer setting,
-        and source package version. FX passes can bake the target and core count into HLO,
-        although the downstream NEFF key also includes them. ``alias_fingerprint`` becomes
+        ``TORCH_NEURONX_INLINE_INVOKE_SUBGRAPH`` and ``TORCH_NEURONX_ATEN_HIERARCHY``
+        settings, and source package version. The graph hash does not cover the two
+        settings: one selects the func.call or the inline form of each
+        nested_compile_region, and the other changes the op locations. FX passes can bake
+        the target and core count into HLO, although the downstream NEFF key also includes
+        them. ``alias_fingerprint`` becomes
         ``mhlo.input_output_alias`` and is the only alias source when passes are disabled.
         Tensorizer legalization changes HLO to Linalg. Hashing the output instead would
         perform the lowering this cache skips.
     """
+    from torch_neuronx.neuron_dynamo_backend.fx.fx_importer import (
+        enable_aten_hierarchy,
+        inline_invoke_subgraph,
+    )
     from torch_neuronx.utils import (
         get_logical_neuron_cores,
         get_platform_target,
@@ -446,5 +530,7 @@ def compute_fx_cache_key(
     _field(f"{get_platform_target()}/{get_logical_neuron_cores()}".encode())
     _field(alias_fingerprint.encode())
     _field(b"tensorizer=1" if use_tensorizer else b"tensorizer=0")
+    _field(f"inline_invoke_subgraph={int(inline_invoke_subgraph())}".encode())
+    _field(f"aten_hierarchy={int(enable_aten_hierarchy())}".encode())
     _field(global_version_hash().encode())
     return hasher.hexdigest()

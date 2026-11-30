@@ -28,7 +28,9 @@ func.func @torch.aten.erfinv$basic(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.v
 // -----
 
 // CHECK-LABEL:  func.func @torch.aten.lgamma$basic(
-// CHECK:         %[[T1:.*]] = chlo.lgamma %{{.*}} : tensor<?x?xf32> -> tensor<?x?xf32>
+// CHECK:         %[[LANCZOS:.*]] = chlo.lgamma %{{.*}} : tensor<?x?xf32> -> tensor<?x?xf32>
+// CHECK:         %[[IN_RANGE:.*]] = stablehlo.and
+// CHECK:         stablehlo.select %[[IN_RANGE]], %{{.*}}, %[[LANCZOS]] : tensor<?x?xi1>, tensor<?x?xf32>
 func.func @torch.aten.lgamma$basic(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
   %0 = torch.aten.lgamma %arg0 : !torch.vtensor<[?,?],f32> -> !torch.vtensor<[?,?],f32>
   return %0 : !torch.vtensor<[?,?],f32>
@@ -36,11 +38,58 @@ func.func @torch.aten.lgamma$basic(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.v
 
 // -----
 
+// CHECK-LABEL:  func.func @torch.aten.lgamma$bf16(
+// CHECK:         stablehlo.convert %{{.*}} : (tensor<4xbf16>) -> tensor<4xf32>
+// CHECK:         chlo.lgamma %{{.*}} : tensor<4xf32> -> tensor<4xf32>
+// CHECK:         stablehlo.convert %{{.*}} : (tensor<4xf32>) -> tensor<4xbf16>
+func.func @torch.aten.lgamma$bf16(%arg0: !torch.vtensor<[4],bf16>) -> !torch.vtensor<[4],bf16> {
+  %0 = torch.aten.lgamma %arg0 : !torch.vtensor<[4],bf16> -> !torch.vtensor<[4],bf16>
+  return %0 : !torch.vtensor<[4],bf16>
+}
+
+// -----
+
 // CHECK-LABEL:  func.func @torch.aten.digamma$basic(
-// CHECK:         %[[T1:.*]] = chlo.digamma %{{.*}} : tensor<?x?xf32> -> tensor<?x?xf32>
+// CHECK-SAME:         %[[ARG0:.*]]: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+// CHECK:         %[[X:.*]] = torch_c.to_builtin_tensor %[[ARG0]] : !torch.vtensor<[?,?],f32> -> tensor<?x?xf32>
+// CHECK:         %[[DG:.*]] = chlo.digamma %[[X]] : tensor<?x?xf32> -> tensor<?x?xf32>
+// CHECK:         %[[ZERO:.*]] = "chlo.constant_like"(%[[X]]) <{value = 0.000000e+00 : f32}> : (tensor<?x?xf32>) -> tensor<?x?xf32>
+// CHECK:         %[[NEG1:.*]] = "chlo.constant_like"(%[[X]]) <{value = -1.000000e+00 : f32}> : (tensor<?x?xf32>) -> tensor<?x?xf32>
+// CHECK:         %[[EQ:.*]] = stablehlo.compare  EQ, %[[X]], %[[ZERO]] : (tensor<?x?xf32>, tensor<?x?xf32>) -> tensor<?x?xi1>
+// CHECK:         %[[AT0:.*]] = stablehlo.divide %[[NEG1]], %[[X]] : tensor<?x?xf32>
+// CHECK:         %[[RES:.*]] = stablehlo.select %[[EQ]], %[[AT0]], %[[DG]] : tensor<?x?xi1>, tensor<?x?xf32>
+// CHECK:         %[[OUT:.*]] = torch_c.from_builtin_tensor %[[RES]] : tensor<?x?xf32> -> !torch.vtensor<[?,?],f32>
+// CHECK:         return %[[OUT]] : !torch.vtensor<[?,?],f32>
 func.func @torch.aten.digamma$basic(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
   %0 = torch.aten.digamma %arg0 : !torch.vtensor<[?,?],f32> -> !torch.vtensor<[?,?],f32>
   return %0 : !torch.vtensor<[?,?],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.digamma$int(
+// CHECK:         %[[X:.*]] = stablehlo.convert %{{.*}} : (tensor<4xi64>) -> tensor<4xf32>
+// CHECK:         %[[DG:.*]] = chlo.digamma %[[X]] : tensor<4xf32> -> tensor<4xf32>
+// CHECK:         %[[EQ:.*]] = stablehlo.compare  EQ, %[[X]], %{{.*}} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// CHECK:         %[[AT0:.*]] = stablehlo.divide %{{.*}}, %[[X]] : tensor<4xf32>
+// CHECK:         stablehlo.select %[[EQ]], %[[AT0]], %[[DG]] : tensor<4xi1>, tensor<4xf32>
+func.func @torch.aten.digamma$int(%arg0: !torch.vtensor<[4],si64>) -> !torch.vtensor<[4],f32> {
+  %0 = torch.aten.digamma %arg0 : !torch.vtensor<[4],si64> -> !torch.vtensor<[4],f32>
+  return %0 : !torch.vtensor<[4],f32>
+}
+
+// -----
+
+// CHECK-LABEL:  func.func @torch.aten.digamma$bf16(
+// CHECK:         %[[X:.*]] = stablehlo.convert %{{.*}} : (tensor<4xbf16>) -> tensor<4xf32>
+// CHECK:         %[[DG:.*]] = chlo.digamma %[[X]] : tensor<4xf32> -> tensor<4xf32>
+// CHECK:         %[[EQ:.*]] = stablehlo.compare  EQ, %[[X]], %{{.*}} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// CHECK:         %[[AT0:.*]] = stablehlo.divide %{{.*}}, %[[X]] : tensor<4xf32>
+// CHECK:         %[[RES:.*]] = stablehlo.select %[[EQ]], %[[AT0]], %[[DG]] : tensor<4xi1>, tensor<4xf32>
+// CHECK:         stablehlo.convert %[[RES]] : (tensor<4xf32>) -> tensor<4xbf16>
+func.func @torch.aten.digamma$bf16(%arg0: !torch.vtensor<[4],bf16>) -> !torch.vtensor<[4],bf16> {
+  %0 = torch.aten.digamma %arg0 : !torch.vtensor<[4],bf16> -> !torch.vtensor<[4],bf16>
+  return %0 : !torch.vtensor<[4],bf16>
 }
 
 // -----

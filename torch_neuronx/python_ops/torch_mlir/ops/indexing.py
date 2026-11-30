@@ -1,11 +1,16 @@
 """Indexing, slicing, and selection operations."""
 
+import math
+
 import torch
+from torch._prims_common import canonicalize_dim
 
 from torch_neuronx.dtype_utils import torch_dtype_to_scalar_type_name, torch_dtype_to_type_meta_name
 from torch_neuronx.python_ops.nki_kernels.bound_check import assert_index_in_bounds
-from torch_neuronx.utils import skip_op_preconditions
+from torch_neuronx.python_ops.nki_kernels.scatter_add import _has_nki_dedup_scatter_add
+from torch_neuronx.utils import get_logical_neuron_cores, skip_op_preconditions
 
+from ... import one_hot_reduce
 from ..operation_registry import Preprocessing, register_aten
 from ..validation import validate_inplace_broadcast
 from .unary import _validate_float_promoting_out
@@ -247,6 +252,13 @@ def torch_index_copy(x, dim, indexes, source, out=None):
     return torch.index_copy(x, dim, indexes, source)
 
 
+# The nkilib kernel compares row indices as fp32, which is exact below 2^24.
+_NKI_INDEX_ADD_MAX_ROWS = 1 << 24
+# The NKI path copies the input once more than the StableHLO scatter. With 8192-wide rows, that
+# copy costs more than the faster kernel saves below one source row for each 4 input rows.
+_NKI_INDEX_ADD_MAX_ROWS_PER_SOURCE_ROW = 4
+
+
 @register_aten(
     ["aten::index_add", "aten::index_add_", "aten::index_add.out"],
     static_argnums=(1,),
@@ -271,7 +283,54 @@ def torch_index_add(x, dim, index, source, alpha=1, out=None):
     Raises:
         RuntimeError: If floating-point ``x`` has a non-floating-point ``out``.
     """
+    # A StableHLO scatter is several times slower than the NKI kernel for repeated rows.
+    if (
+        _has_nki_dedup_scatter_add
+        and x.dim() == 2
+        and index.dim() == 1
+        and dim in (0, -2)
+        and alpha == 1
+        and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and source.dtype == x.dtype
+        and index.dtype in (torch.int32, torch.int64)
+        and source.shape == (index.numel(), x.shape[1])
+        and x.shape[0] <= _NKI_INDEX_ADD_MAX_ROWS_PER_SOURCE_ROW * index.numel()
+        and 0 < x.shape[0] < _NKI_INDEX_ADD_MAX_ROWS
+        and x.shape[1] % int(get_logical_neuron_cores()) == 0
+    ):
+        from torch_neuronx.python_ops.nki_kernels.scatter_add import scatter_add_dedup_
+
+        if not skip_op_preconditions():
+            index = assert_index_in_bounds(index, x.shape[0])
+        out = x.clone()
+        scatter_add_dedup_(out, index.to(torch.int32), source)
+        return out
     return torch.index_add(x, dim, index, source, alpha=alpha)
+
+
+def lift_scalar_operands(*operands):
+    """Lift 0-d operands to rank 1 when gather/scatter ranks mix 0 and 1.
+
+    ATen treats every 0-d operand of gather, scatter and scatter_add as rank 1
+    (``ensure_nonempty_dim``), so a 0-d input, index or src can meet a 1-d one.
+    The StableHLO conversion needs equal ranks ("`index` and `input` param should
+    have the same rank"). Non-tensor operands pass through.
+
+    Args:
+        *operands: The op's tensor operands, in any order.
+
+    Returns:
+        tuple: The operands, with 0-d tensors reshaped to rank 1 when lifted, and
+        whether any were lifted. When lifted, ``dim`` is 0 and the caller restores
+        the ATen result rank.
+    """
+    ranks = [t.dim() for t in operands if isinstance(t, torch.Tensor)]
+    if min(ranks) == max(ranks) or max(ranks) > 1:
+        return operands, False
+    lifted = tuple(
+        t.reshape(1) if isinstance(t, torch.Tensor) and t.dim() == 0 else t for t in operands
+    )
+    return lifted, True
 
 
 def _validate_index_fill(self, dim, index, value, out=None, **_kwargs):
@@ -345,12 +404,80 @@ def _validate_gather(x, dim, index, *, sparse_grad=False, out=None):
                     f"{list(index.shape)} to be no larger than self {list(x.shape)} "
                     f"apart from dimension {axis}"
                 )
+    # Every index is out of bounds on an empty gather axis. stablehlo.gather fails to
+    # lower a zero-sized operand, so raise CPU's error for the first index here (this
+    # validator sees the real tensors, so the value can be read).
+    if x.dim() > 0 and x.size(dim % x.dim()) == 0 and index.numel() > 0:
+        first = index.reshape(-1)[0].item()
+        raise RuntimeError(
+            f"index {first} is out of bounds for dimension {dim % x.dim()} with size 0"
+        )
+
+
+def _gather_index_bcast_dims(x, dim, index):
+    """Return the dims where the index is broadcast. Return None if there is no such dim.
+
+    out[i] = x[i with i_dim = index[i]]. If the index is constant over each other dim
+    where x varies, out reads rows of x that index selects. C++ PreprocessArgs makes the
+    index dense, so the decision must use the caller's strides.
+    """
+    if x.dim() == 0 or index.dim() != x.dim() or index.numel() == 0 or x.is_complex():
+        return None
+    if index.dtype not in (torch.int32, torch.int64):
+        return None
+    if not -x.dim() <= dim < x.dim():
+        return None
+    dim = dim % x.dim()
+    bcast = []
+    for d in range(x.dim()):
+        if d == dim or index.size(d) == 1:
+            continue
+        if index.stride(d) == 0:
+            bcast.append(d)
+        elif x.stride(d) != 0:
+            return None
+    return tuple(bcast) or None
+
+
+def _gather_rows_fn(x, dim, index, index_bcast_dims):
+    out_shape = index.shape
+    ndim = x.dim()
+    dim = dim % ndim
+    for d in range(ndim):
+        if d in index_bcast_dims:
+            x = x.narrow(d, 0, index.size(d))
+            index = index.narrow(d, 0, 1)
+        elif d != dim:
+            x = x.narrow(d, 0, 1)
+    rows = x.index_select(dim, index.reshape(-1))
+    rows = rows.reshape(*x.shape[:dim], *index.shape, *x.shape[dim + 1 :])
+    # Put each x dim next to its index dim. One of each pair has size 1.
+    order = []
+    for d in range(ndim):
+        order.append(dim + d)
+        if d != dim:
+            order.append(d if d < dim else ndim + d - 1)
+    return rows.permute(order).reshape(out_shape).contiguous()
+
+
+def _gather_broadcast(x, dim, index, *, sparse_grad=False):
+    """Run a row-lookup gather as eager index_select on the compact index.
+
+    Returns:
+        torch.Tensor | None: The gathered values, or ``None`` to use the compiled gather.
+    """
+    index_bcast_dims = _gather_index_bcast_dims(x, dim, index)
+    if index_bcast_dims is None:
+        return None
+    _validate_gather(x, dim, index)
+    return _gather_rows_fn(x, dim, index, index_bcast_dims)
 
 
 @register_aten(
     ["aten::gather", "aten::gather.out"],
     static_argnums=(1,),
     validate_static_inputs=_validate_gather,
+    broadcast_fn=_gather_broadcast,
 )
 def torch_gather(x, dim, index, *, sparse_grad=False, out=None):
     """Gather values along one dimension.
@@ -370,14 +497,20 @@ def torch_gather(x, dim, index, *, sparse_grad=False, out=None):
     Raises:
         RuntimeError: If ``out`` has the wrong dtype or non-gather dimensions are too large.
     """
-    # ATen accepts a 0-dim tensor against a 1-dim counterpart, but the StableHLO
-    # conversion requires index and input to have the same rank ("`index` and
-    # `input` param should have the same rank"). Align the ranks and restore the
-    # ATen result rank afterwards.
-    if x.dim() == 0 and index.dim() == 1:
-        return torch.gather(x.reshape(1), 0, index)
-    if x.dim() == 1 and index.dim() == 0:
-        return torch.gather(x, 0, index.reshape(1)).reshape(())
+    # stablehlo.gather crashes on a zero-sized operand, and an empty index needs no
+    # gather: the result is empty with the index's shape.
+    # TODO: Raise CPU's "index i is out of bounds for dimension d with size 0" for an
+    # empty input with a non-empty index, which still reaches stablehlo.gather and fails
+    # to lower. CPU's message names the index value, so the check belongs in input
+    # validation (real tensors), not in this traced body (P537086946).
+    if index.numel() == 0:
+        return x.new_zeros(index.shape)
+    # The gather result follows the index rank.
+    (x1, index1), lifted = lift_scalar_operands(x, index)
+    if lifted:
+        canonicalize_dim(1, dim)  # ATen treats the 0-d operands as rank 1
+        result = torch.gather(x1, 0, index1)
+        return result.reshape(()) if index.dim() == 0 else result
     return torch.gather(x, dim, index)
 
 
@@ -443,6 +576,9 @@ def torch_scatter_value(x, dim, index, value, out=None):
         Raises:
             RuntimeError: If ``index`` contains an out-of-bounds value.
         """
+        form = one_hot_reduce.plan(x, dim, index, value, op="assign")
+        if form is one_hot_reduce.Form.LAST_DIM:
+            return one_hot_reduce.apply(form, x, index, value, op="assign")
         # In-graph bounds check: scatter consumes the checked index (keeps the
         # check alive through DCE, ordered before the scatter).
         if not skip_op_preconditions():
@@ -452,6 +588,10 @@ def torch_scatter_value(x, dim, index, value, out=None):
             value = value.expand_as(index)
         if value.dtype != x.dtype:
             value = value.to(x.dtype)
+        (x1, index1, value1), lifted = lift_scalar_operands(x, index, value)
+        if lifted:
+            canonicalize_dim(1, dim)  # ATen treats the 0-d operands as rank 1
+            return torch.scatter(x1, 0, index1, value1).reshape(x.shape)
         return torch.scatter(x, dim, index, value)
 
     return torch_scatter_value_fn, (x, dim, index, value), {"out": out}
@@ -518,6 +658,13 @@ def torch_scatter_src(x, dim, index, src, out=None, reduce=None):
         if isinstance(src, torch.Tensor) and src.dim() == 0:
             # without expanding, we hit dimension mismatch issues
             src = src.expand_as(index)
+        (x1, index1, src1), lifted = lift_scalar_operands(x, index, src)
+        if lifted:
+            canonicalize_dim(1, dim)  # ATen treats the 0-d operands as rank 1
+            return _scatter_src(x1, 0, index1, src1, reduce).reshape(x.shape)
+        return _scatter_src(x, dim, index, src, reduce)
+
+    def _scatter_src(x, dim, index, src, reduce):
         if reduce is None:
             return torch.scatter(x, dim, index, src)
 
@@ -705,27 +852,34 @@ def torch_masked_fill(x, mask, value, out=None):
     return torch.masked_fill(x, mask, value)
 
 
-def _masked_scatter_true_count(self, mask):
-    from torch._subclasses.fake_tensor import FakeTensor
-
-    if not isinstance(mask, torch.Tensor) or mask.is_meta or isinstance(mask, FakeTensor):
-        return None
-    shape = torch.broadcast_shapes(self.shape, mask.shape)
-    return int(mask.broadcast_to(shape).sum())
-
-
 def _validate_masked_scatter(self, mask, source, out=None, **_kwargs):
     if isinstance(mask, torch.Tensor) and mask.dtype != torch.bool:
         raise RuntimeError(
             f"masked_scatter_ only supports boolean masks, but got mask with dtype {mask.dtype}"
         )
-    if isinstance(source, torch.Tensor):
-        n_true = _masked_scatter_true_count(self, mask)
-        if n_true is not None and source.numel() < n_true:
-            raise RuntimeError(
-                f"masked_scatter: source has {source.numel()} elements, but the mask "
-                f"needs {n_true}. Provide a source with at least {n_true} elements."
-            )
+
+
+def _masked_scatter_error_handler(ctx):
+    """Raise the source-too-small error for the _check_source_size fault."""
+    mask = ctx.tensor(1)
+    shape = torch.broadcast_shapes(tuple(ctx.shape(0)), tuple(mask.shape))
+    n_source, n_true = math.prod(ctx.shape(2)), int(mask.broadcast_to(shape).sum())
+    raise RuntimeError(
+        f"masked_scatter: source has {n_source} elements, but the mask "
+        f"needs {n_true}. Provide a source with at least {n_true} elements."
+    )
+
+
+def _check_source_size(self, mask, source):
+    """Fault in-graph if the mask needs more than source has; the op must use the result."""
+    if skip_op_preconditions():
+        return mask
+    shape = torch.broadcast_shapes(self.shape, mask.shape)
+    repeat = math.prod(shape) // max(mask.numel(), 1)
+    needed = mask.to(torch.int32).sum(dtype=torch.int32) * repeat
+    # needed - 1 is in [-1, numel) exactly when the source is large enough.
+    checked = assert_index_in_bounds((needed - 1).reshape(1), source.numel(), lo=-1)
+    return mask & (checked >= -1).reshape(())
 
 
 def _validate_masked_scatter_inplace(self, mask, source, out=None, **kwargs):
@@ -734,16 +888,41 @@ def _validate_masked_scatter_inplace(self, mask, source, out=None, **kwargs):
     validate_inplace_broadcast(self, mask, **kwargs)
 
 
+def _expanded_over_last_dim(mask, shape):
+    # The trace sees a stride-0 mask as dense; only the raw strides show it.
+    return (
+        mask.dim() > 0
+        and tuple(mask.shape) == tuple(shape)
+        and shape[-1] > 1
+        and mask.stride(-1) == 0
+    )
+
+
+def _masked_scatter_row_mask_fn(self, mask, source):
+    # A [..., 1] mask selects the row path in masked_scatter_decomposition.
+    mask = _check_source_size(self, mask[..., :1], source)
+    return torch.ops.aten.masked_scatter(self, mask, source)
+
+
+def _masked_scatter_fn(self, mask, source):
+    mask = _check_source_size(self, mask, source)
+    return torch.ops.aten.masked_scatter(self, mask, source)
+
+
 @register_aten(
     ["aten::masked_scatter", "aten::masked_scatter.out"],
+    preprocessing=Preprocessing.SHAPE_ONLY,
     validate_static_inputs=_validate_masked_scatter,
+    error_handler=_masked_scatter_error_handler,
 )
 @register_aten(
     ["aten::masked_scatter_"],
+    preprocessing=Preprocessing.SHAPE_ONLY,
     validate_static_inputs=_validate_masked_scatter_inplace,
+    error_handler=_masked_scatter_error_handler,
 )
 def torch_masked_scatter(self, mask, source, out=None):
-    """Copy source elements into true mask positions.
+    """Prepare a masked-scatter operation for shape-only preprocessing.
 
     Args:
         self (torch.Tensor): Input tensor.
@@ -753,18 +932,32 @@ def torch_masked_scatter(self, mask, source, out=None):
             ``None``.
 
     Returns:
-        torch.Tensor: Masked-scatter result.
+        tuple: Compute function, arguments, and empty keyword arguments.
 
     Raises:
         RuntimeError: If the mask is non-boolean, source is too short, or in-place broadcast expands
             ``self``.
     """
-    return torch.ops.aten.masked_scatter(self, mask, source)
+    if _expanded_over_last_dim(mask, self.shape):
+        return _masked_scatter_row_mask_fn, (self, mask, source), {}
+    return _masked_scatter_fn, (self, mask, source), {}
 
 
-@register_aten(["aten::masked_scatter_backward"], static_argnums=(2,))
+def _masked_scatter_backward_row_mask_fn(grad_output, mask, sizes):
+    return torch.ops.aten.masked_scatter_backward(grad_output, mask[..., :1], sizes)
+
+
+def _masked_scatter_backward_fn(grad_output, mask, sizes):
+    return torch.ops.aten.masked_scatter_backward(grad_output, mask, sizes)
+
+
+@register_aten(
+    ["aten::masked_scatter_backward"],
+    static_argnums=(2,),
+    preprocessing=Preprocessing.SHAPE_ONLY,
+)
 def torch_masked_scatter_backward(grad_output, mask, sizes):
-    """Compute the masked-scatter source gradient.
+    """Prepare the masked-scatter source gradient for shape-only preprocessing.
 
     Args:
         grad_output (torch.Tensor): Gradient with respect to the output.
@@ -772,9 +965,11 @@ def torch_masked_scatter_backward(grad_output, mask, sizes):
         sizes (list[int]): Shape of the forward source tensor.
 
     Returns:
-        torch.Tensor: Gradient with respect to the source.
+        tuple: Compute function, arguments, and empty keyword arguments.
     """
-    return torch.ops.aten.masked_scatter_backward(grad_output, mask, sizes)
+    if _expanded_over_last_dim(mask, grad_output.shape):
+        return _masked_scatter_backward_row_mask_fn, (grad_output, mask, sizes), {}
+    return _masked_scatter_backward_fn, (grad_output, mask, sizes), {}
 
 
 # NOTE: where.ScalarOther, where.ScalarSelf, and where.Scalar are NOT registered
@@ -853,9 +1048,32 @@ def torch_nonzero_static(tensor, size=None, fill_value=-1, out=None, with_count=
     return torch.nonzero_static(tensor, size=size, fill_value=fill_value)
 
 
+def _topk_on_cpu(x, k, dim=-1, largest=True, sorted=True, values=None, indices=None):
+    """Return True for an integer topk that no exact Neuron path serves.
+
+    The compiler TopK compares as fp32, so int32 needs the device sort. int64 runs on CPU,
+    except in the packed int64 mode, which keeps the low 32 bits by contract and so takes the
+    int32 path.
+    """
+    from torch_neuronx.int64_policy import is_packed_int64_mode
+    from torch_neuronx.python_ops import device_sort
+
+    if not isinstance(x, torch.Tensor) or x.dtype not in (torch.int32, torch.int64):
+        return False
+    n = x.shape[dim] if x.dim() > 0 else 1
+    if k == 0 or n <= 1:
+        return False
+    if x.dtype == torch.int64:
+        if not is_packed_int64_mode():
+            return True
+        x = torch.empty(x.shape, dtype=torch.int32, device="meta")
+    return not device_sort.serves(x, dim)
+
+
 @register_aten(
     ["aten::topk", "aten::topk.values"],
     static_argnums=(1, 2, 3, 4),
+    cpu_fallback_if=_topk_on_cpu,
 )
 def torch_topk(x, k, dim=-1, largest=True, sorted=True, values=None, indices=None):
     """Return the largest or smallest ``k`` values and indices.
@@ -1330,11 +1548,7 @@ def torch_slice_backward(grad_output, input_sizes, dim, start, end, step):
     Returns:
         torch.Tensor: Gradient with shape ``input_sizes``.
     """
-    grad_input = torch.zeros(input_sizes, dtype=grad_output.dtype, device=grad_output.device)
-    indices = [slice(None)] * len(input_sizes)
-    indices[dim] = slice(start, end, step)
-    grad_input[tuple(indices)] = grad_output
-    return grad_input
+    return torch.ops.aten.slice_backward.default(grad_output, input_sizes, dim, start, end, step)
 
 
 @register_aten(["aten::select_backward"], static_argnums=(1, 2, 3))

@@ -8,6 +8,12 @@ Environment Variables
 
 This document provides an overview of the different environment variables available to configure ``torch_neuronx`` behavior.
 
+.. note::
+
+   This page lists only some of the variables. The `environment variables page <https://github.com/aws-neuron/torch-neuronx/blob/main/docs/environment_variables.md>`_
+   in the repository is the complete list for the ``main`` branch. Some of its variables are not in release 2.34.
+   For release 2.34, use the same page on the ``release-2.34`` branch.
+
 ``neuron`` backend for ``torch.compile``
 ----------------------------------------
 
@@ -21,12 +27,12 @@ This document provides an overview of the different environment variables availa
      - Description
    * - ``TORCH_NEURONX_DEBUG_DIR``
      - str
-     - ``/tmp/neuron_backend_<uuid>``
+     - ``/tmp/neuron_backend``
      - Directory where compilation artifacts (FX graphs, StableHLO IR, NEFF files) are saved.
    * - ``TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS``
      - bool
      - ``False``
-     - When ``1``, keeps compilation artifacts after execution. Useful for debugging via IR inspection.
+     - When ``1``, writes the debug dumps of each compilation (FX graphs, Torch IR, StableHLO) and keeps them and the compiler work directory after execution. Useful for debugging via IR inspection. When unset, no debug dumps are written.
    * - ``TORCH_NEURONX_DISABLE_FALLBACK_EXECUTION``
      - bool
      - ``True``
@@ -34,7 +40,7 @@ This document provides an overview of the different environment variables availa
    * - ``TORCH_NEURONX_RETAIN_DEVICE_MODE``
      - bool
      - ``False``
-     - When ``1``, outputs retain original device placement instead of Neuron device.
+     - When ``1``, each compiled output goes to the device that the trace gives it, instead of the Neuron device. A CPU input or an explicit ``device="cpu"`` gives a CPU output.
    * - ``TORCH_NEURONX_DYNAMO_TENSOR_DUMPS``
      - str
      - ``""``
@@ -68,7 +74,36 @@ The working directory used by all neuronx-cc calls is preserved under ``TORCH_NE
 Input/output dump files (``inp-*.p``, ``out-*.p``) are only written when ``TORCH_NEURONX_DYNAMO_TENSOR_DUMPS`` is set.
 Each file is a pickled dict mapping ``"input0"``, ``"input1"``, ... (or ``"output0"``, ...) to numpy arrays.
 
-When ``TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1``, all directories and their contents are preserved for debugging and analysis.
+The per-job dumps of the FX-to-StableHLO lowering (the FX graph, transformed FX, raw Torch IR, StableHLO, and its Torch-MLIR error files) are written only when ``TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1``. Then all directories and their contents are preserved for debugging and analysis. Without it, a compilation writes no debug dumps: it writes only its ``neuronx-cc/{hash}/`` work directory, and removes it when the compilation ends. Tensor dumps are separate: ``TORCH_NEURONX_DYNAMO_TENSOR_DUMPS`` turns them on, and they go to the job directory when the graph runs.
+
+Concatenation
+-------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 8 15 52
+
+   * - Variable
+     - Type
+     - Default
+     - Description
+   * - ``TORCH_NEURONX_DISABLE_CONCATENATION_FUSIBLE_BOUNDARIES``
+     - bool
+     - ``False``
+     - Set to ``1`` to select ``NoFusibleBoundaryStrategy``. Other values select ``MatMulToMatMulStrategy``.
+
+Set this flag before process startup. The default factory reads it when creating a concatenation core.
+An exact value of ``1`` selects ``NoFusibleBoundaryStrategy``; other values select ``MatMulToMatMulStrategy``.
+Existing cores and explicitly supplied strategies retain their policy when the environment changes.
+The flag requires ``TORCH_NEURONX_ENABLE_CONCATENATION=1`` to affect execution.
+It disables both fusible boundary detection and the corresponding accumulation restart trigger.
+Non-fusible boundaries and explicit flushes still apply.
+
+.. code-block:: bash
+
+   TORCH_NEURONX_ENABLE_CONCATENATION=1 \
+   TORCH_NEURONX_DISABLE_CONCATENATION_FUSIBLE_BOUNDARIES=1 \
+   python training.py
 
 Compiler
 --------

@@ -148,7 +148,7 @@ def _make_compare_entry(name):
         # keep the cold compile from dispatching to the device.
         graph_name = f"dynamic_nki_{name}_tensor" if tensor_operand else f"dynamic_nki_{name}"
         x = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
-        ctrl = torch.empty(2, 1, dtype=torch.int32, device="meta")
+        ctrl = torch.empty(1, 3, dtype=torch.int32, device="meta")
         out = torch.empty(_TILE_M, H, dtype=torch.bool, device="meta")
         if tensor_operand:
             other = torch.empty(_TILE_M, H, dtype=dtype, device="meta")
@@ -158,7 +158,7 @@ def _make_compare_entry(name):
             wrapper = _WRAPPERS[name]
 
         kernel = TorchMlirKernel(torch_fn=wrapper, op_name=graph_name)
-        return _compile_or_load_neff(kernel, graph_name, (x, other, ctrl), out)
+        return _compile_or_load_neff(kernel, graph_name, (x, other, ctrl), out, barrier_free=True)
 
     def prepare_io(x, other, *, dest=None, **_):
         """Marshal comparison operands and output buffers for the kernel.

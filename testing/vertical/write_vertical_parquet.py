@@ -87,6 +87,28 @@ _STR_FIELDS = (
 # come from the run-metadata dict.
 _RUN_METADATA_COLUMNS = ("commit_sha", "branch", "run_id", "workflow_type")
 
+# The DevOps mirror copies this tree to S3 verbatim, so these form the S3 key prefix
+# and must match the table DDL. TABLE_FAMILY separates the vertical tables from the
+# upstream_pytorch tables in the same bucket.
+ARTIFACT_ROOT = "custom-test-artifacts"
+TABLE_FAMILY = "vertical_ops"
+
+
+def _partition_path(root: Path, table: str, branch: str, run_id: str, run_date: str) -> Path:
+    """Build the ``<table>/branch=.../dt=.../run_<id>.parquet`` partition path.
+
+    A "/" in the branch becomes "_": it would otherwise split the partition key and
+    Athena would never reach dt=. The branch column keeps the true ref.
+    """
+    return (
+        root
+        / TABLE_FAMILY
+        / table
+        / f"branch={branch.replace('/', '_')}"
+        / f"dt={run_date}"
+        / f"run_{run_id}.parquet"
+    )
+
 
 def _get_run_metadata() -> dict:
     """Pull commit/branch/run-id/workflow from GitHub Actions env vars.
@@ -97,7 +119,7 @@ def _get_run_metadata() -> dict:
     """
     return {
         "commit_sha": os.environ.get("GITHUB_SHA", "unknown"),
-        "branch": (os.environ.get("GITHUB_REF_NAME") or os.environ.get("GITHUB_REF", "unknown")),
+        "branch": os.environ.get("GITHUB_REF_NAME") or os.environ.get("GITHUB_REF", "unknown"),
         "run_id": os.environ.get("GITHUB_RUN_ID", "unknown"),
         "workflow_type": os.environ.get("GITHUB_WORKFLOW", "unknown"),
     }

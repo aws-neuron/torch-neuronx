@@ -260,9 +260,10 @@ class ScaledDotProductAttnMLIRImpl(AttentionOpImpl):
             # Match the 7-element tuple format expected by DispatchNkiImpl
             placeholder = query.new_zeros(())
             if dropout_p > 0.0:
-                philox_seed = torch.randint(
-                    0, 2**31 - 1, (1,), device=query.device, dtype=torch.int32
-                )
+                # The primitive backward needs the exact mask sampled by this
+                # forward. The schema names this slot philox_seed, but the
+                # primitive SDPA path uses it to carry the mask.
+                philox_seed = dropout_mask
                 philox_offset = torch.zeros(1, device=query.device, dtype=torch.int32)
             else:
                 philox_seed = (query.flatten()[0] * 0).to(torch.int32)
@@ -505,7 +506,11 @@ class ScaledDotProductAttnBackwardMLIRImpl(AttentionOpImpl):
 
             if attn_bias is None or attn_bias.numel() == 0:
                 attn_bias = torch.zeros((1,), dtype=query.dtype, device=query.device)
-            dropout_mask = torch.zeros((1,), dtype=query.dtype, device=query.device)
+            dropout_mask = (
+                philox_seed
+                if dropout_p > 0.0
+                else torch.zeros((1,), dtype=query.dtype, device=query.device)
+            )
 
             grad_q, grad_k, grad_v, grad_attn_bias = compute_attention_backward(
                 grad_out,

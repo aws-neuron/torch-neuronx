@@ -30,6 +30,34 @@ from torch_neuronx.neuron_dynamo_backend.wlo_contract import (
 logger = logging.getLogger(__name__)
 
 
+def _as_plain_tensor(value):
+    """Return a plain ``torch.Tensor`` view of a tensor subclass that has no dispatch handler.
+
+    Dynamo gives the backend the caller's tensor subclass instances. Dynamo already traced
+    the subclass ``__torch_function__`` into the graph, and it wraps the outputs again after the
+    call, so the executor needs only the data. A subclass without its own ``__torch_dispatch__``
+    cannot handle an aten op that a dispatch mode declines. AOTAutograd runs the first call of a
+    compiled graph under ``_AnalyzeCustomOpInputOutputMode``, which declines every tensor type
+    that is not a plain tensor. Thus an executor op on such an input (for example the CPU to
+    Neuron copy) failed with "Multiple dispatch failed for aten._to_copy". Inductor does not
+    dispatch aten ops on its inputs, so it does not see this.
+
+    The view shares storage with the input, so input mutations and copy-backs still write to the
+    caller tensor. ``nn.Parameter`` and subclasses with their own ``__torch_dispatch__`` (wrapper
+    subclasses, FakeTensor, FunctionalTensor) are returned unchanged.
+    """
+    tensor_type = type(value)
+    if (
+        tensor_type is torch.Tensor
+        or not issubclass(tensor_type, torch.Tensor)
+        or issubclass(tensor_type, torch.nn.Parameter)
+        or tensor_type.__torch_dispatch__ is not torch.Tensor.__torch_dispatch__
+    ):
+        return value
+    with torch._C.DisableTorchFunctionSubclass():
+        return value.as_subclass(torch.Tensor)
+
+
 class Executor:
     """Execute a separately compiled graph through cache-based NEFF execution.
 
@@ -46,6 +74,8 @@ class Executor:
             Defaults to ``None``.
         wlo_transforms (list | None, optional): WLO weight-relayout rules. Defaults to ``None``.
         dump_dir (str | None, optional): Tensor-dump directory. Defaults to ``None``.
+        output_devices (list[str | None] | None, optional): Traced output device types for
+            ``retain_device``. Defaults to ``None``.
 
     Raises:
         WLOContractError: If a WLO rule violates its contract, targets an unavailable input,
@@ -74,6 +104,7 @@ class Executor:
         alias_buffer_map: dict[int, int] | None = None,
         wlo_transforms: list | None = None,
         dump_dir: str | None = None,
+        output_devices: list[str | None] | None = None,
     ):
         """Initialize executor with cache key and I/O specifications.
 
@@ -91,6 +122,9 @@ class Executor:
                 dims, transpose = permutation of the reshape rank); see _prepare_inputs.
             dump_dir (str | None): Directory for tensor I/O dumps. If set, a
                 TensorDumper is attached.
+            output_devices (list[str | None] | None): Traced device type of each output in
+                the caller signature (``None`` for a non-tensor). With ``retain_device``, the
+                outputs go to these devices. If ``None``, the outputs go to the input device.
         """
         self.graph_name = graph_name
         self.cache_key = cache_key
@@ -102,11 +136,14 @@ class Executor:
         self.copy_back_map = get_mutation_copy_back_inputs(self.pass_mutations)
 
         self.retain_device = retain_device
+        self.output_devices = output_devices
         self._tensor_dumper = TensorDumper(dump_dir) if dump_dir else None
         self._execution_counter = 0
 
         self.wlo_transforms = wlo_transforms or []
         self._wlo_cache: dict[int, tuple[int, torch.Tensor]] = {}
+        # (cast_spec, copy of copy_back_map, plan) of _copy_back_plan
+        self._copy_back_plan_cache = None
 
         relayout_indices = set()
         for t in self.wlo_transforms:
@@ -148,83 +185,94 @@ class Executor:
         - Downcasts 64-bit dtypes (int64, uint64, float64) to 32-bit equivalents
         - Handles scalar tensors by reshaping before view operation
 
+        Only the inputs that ``_C._graph_inputs_to_prepare`` lists, and the inputs with a WLO rule,
+        run this step, in input order.
+
         Args:
             inputs (Iterable): Input tensors and scalars.
             device_id (int): Target neuron device ID.
 
-        Yields:
-            torch.Tensor: Prepared inputs as tensors on neuron device.
+        Returns:
+            list[torch.Tensor]: Prepared inputs as tensors on neuron device.
 
         Raises:
             RuntimeError: If CPU tensors are provided and
                           TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY=1.
         """
         device_str = f"neuron:{device_id}"
-        disable_cpu_autocopy = _getenv_bool("TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY", False)
-        prepared = []
-
-        for i, inp in enumerate(inputs):
-            # Convert Python scalars to scalar tensors
-            if not isinstance(inp, torch.Tensor):
-                tensor = torch.tensor(inp, device=device_str)
-            elif inp.device.type == "cpu":
-                if disable_cpu_autocopy:
-                    raise RuntimeError(
-                        f"Input tensor at index {i} is on cpu device, expected neuron. "
-                        "Move tensor to Neuron device first with tensor.to('neuron')"
-                    )
-                tensor = inp.to(device_str)
-            else:
-                tensor = inp
-
-            if not tensor.is_contiguous():
-                tensor = tensor.contiguous()
-            if tensor.dtype in self.INT_64_TO_32:
-                if tensor.dim() == 0:
-                    tensor = tensor.reshape(1).view(self.INT_64_TO_32[tensor.dtype])
-                else:
-                    tensor = tensor.view(self.INT_64_TO_32[tensor.dtype])
-            elif tensor.dtype == torch.float64:
-                tensor = tensor.to(torch.float32)
-            elif tensor.dtype == torch.complex128:
-                tensor = tensor.to(torch.complex64)
-
-            if self.wlo_transforms:
-                for t in self.wlo_transforms:
-                    if t["input_index"] == i:
-                        ptr = inp.data_ptr() if isinstance(inp, torch.Tensor) else id(inp)
-                        cached = self._wlo_cache.get(i)
-                        if cached is not None and cached[0] == ptr:
-                            tensor = cached[1]
-                        else:
-                            original_shape = tensor.shape
-                            reshape_numel = math.prod(t["reshape"])
-                            if reshape_numel != tensor.numel():
-                                raise RuntimeError(
-                                    f"WLO: transform for input {i} expects {reshape_numel} "
-                                    f"elements (reshape={t['reshape']}) but the runtime tensor "
-                                    f"has {tensor.numel()} (shape={tuple(original_shape)}, "
-                                    f"dtype={tensor.dtype}). The weight-layout rules do not "
-                                    "match this input; refusing to relayout."
-                                )
-                            # Apply the wlo_contract relayout: reshape to the target
-                            # dims, permute, then materialize the optimal byte layout
-                            # with contiguous(). The final reshape is the compiler's
-                            # reshape-back -- reconstructed from original_shape, which
-                            # always equals the weight's original shape -- so the NEFF
-                            # still sees the original shape with only the bytes relaid out.
-                            tensor = (
-                                tensor.reshape(t["reshape"])
-                                .permute(t["transpose"])
-                                .contiguous()
-                                .reshape(original_shape)
-                            )
-                            self._wlo_cache[i] = (ptr, tensor)
-                        break
-
-            prepared.append(tensor)
-
+        prepared = list(inputs)
+        selected = torch_neuronx._C._graph_inputs_to_prepare(prepared)
+        wlo = {}
+        for transform in self.wlo_transforms:
+            wlo.setdefault(transform["input_index"], transform)  # an input's first rule applies
+        if wlo:
+            selected = sorted(set(selected).union(i for i in wlo if i < len(prepared)))
+        for i in selected:
+            inp = prepared[i]
+            tensor = self._prepare_input(i, inp, device_str)
+            if i in wlo:
+                tensor = self._relayout_wlo_input(i, inp, tensor, wlo[i])
+            prepared[i] = tensor
         return prepared
+
+    def _prepare_input(self, i, inp, device_str):
+        """Return input ``i`` as a contiguous device tensor of a dtype the NEFF takes."""
+        # Convert Python scalars to scalar tensors
+        if not isinstance(inp, torch.Tensor):
+            tensor = torch.tensor(inp, device=device_str)
+        elif inp.device.type == "cpu":
+            if _getenv_bool("TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY", False):
+                raise RuntimeError(
+                    f"Input tensor at index {i} is on cpu device, expected neuron. "
+                    "Move tensor to Neuron device first with tensor.to('neuron')"
+                )
+            tensor = inp.to(device_str)
+        else:
+            tensor = inp
+
+        if not tensor.is_contiguous():
+            tensor = tensor.contiguous()
+        if tensor.dtype in self.INT_64_TO_32:
+            if tensor.dim() and tensor.shape[-1] == 1 and tensor.stride(-1) != 1:
+                tensor = tensor.clone(memory_format=torch.contiguous_format)
+            if tensor.dim() == 0:
+                tensor = tensor.reshape(1).view(self.INT_64_TO_32[tensor.dtype])
+            else:
+                tensor = tensor.view(self.INT_64_TO_32[tensor.dtype])
+        elif tensor.dtype == torch.float64:
+            tensor = tensor.to(torch.float32)
+        elif tensor.dtype == torch.complex128:
+            tensor = tensor.to(torch.complex64)
+        return tensor
+
+    def _relayout_wlo_input(self, index, inp, tensor, transform):
+        """Return the WLO relayout of input ``index``, cached while the weight is unchanged."""
+        ptr = inp.data_ptr() if isinstance(inp, torch.Tensor) else id(inp)
+        cached = self._wlo_cache.get(index)
+        if cached is not None and cached[0] == ptr:
+            return cached[1]
+        original_shape = tensor.shape
+        reshape_numel = math.prod(transform["reshape"])
+        if reshape_numel != tensor.numel():
+            raise RuntimeError(
+                f"WLO: transform for input {index} expects {reshape_numel} elements "
+                f"(reshape={transform['reshape']}) but the runtime tensor has {tensor.numel()} "
+                f"(shape={tuple(original_shape)}, dtype={tensor.dtype}). The weight-layout rules "
+                "do not match this input; refusing to relayout."
+            )
+        # Apply the wlo_contract relayout: reshape to the target dims, permute, then materialize
+        # the optimal byte layout with contiguous(). The final reshape is the compiler's
+        # reshape-back -- reconstructed from original_shape, which always equals the weight's
+        # original shape -- so the NEFF still sees the original shape with only the bytes
+        # relaid out.
+        tensor = (
+            tensor.reshape(transform["reshape"])
+            .permute(transform["transpose"])
+            .contiguous()
+            .reshape(original_shape)
+        )
+        self._wlo_cache[index] = (ptr, tensor)
+        return tensor
 
     def _process_outputs(self, outputs):
         """Process execution outputs with dtype upcasting and shape correction.
@@ -316,12 +364,62 @@ class Executor:
             else:
                 yield output
 
+    def _copy_back_plan(self):
+        """Return the static part of the copy-back checks: index bounds and expected shapes.
+
+        It depends only on ``copy_back_map`` and ``cast_spec``, so it is built once and reused
+        while the map compares equal and ``cast_spec`` is the same object (a tuple of frozen
+        TensorSpecs with tuple shapes in production; editing a list-valued ``cast_spec``, or a
+        list-valued spec shape, in place is not supported). A serving graph has one entry per KV
+        cache it writes, and rebuilding this per call cost about a third of a microsecond per
+        entry on a CPU host.
+
+        Returns:
+            tuple | None: ``(lowest caller index, highest caller index, ((caller index, expected
+            torch.Size or None when dynamic), ...))``, or None when the metadata cannot be
+            planned (an output index past ``cast_spec``, a spec that is not a TensorSpec, a caller
+            index that is not an int, a shape that is not integers), which leaves every check to
+            the full loop.
+        """
+        cached = self._copy_back_plan_cache
+        if cached is not None and cached[0] is self.cast_spec and cached[1] == self.copy_back_map:
+            return cached[2]
+        plan = None
+        try:
+            entries = []
+            for out_idx, caller_in_idx in self.copy_back_map.items():
+                spec = self.cast_spec[out_idx]
+                shape = None if spec.is_dynamic() else torch.Size(spec.shape)
+                entries.append((caller_in_idx, shape))
+        except (AttributeError, IndexError, TypeError):
+            pass
+        else:
+            indices = [caller_in_idx for caller_in_idx, _ in entries]
+            if all(type(caller_in_idx) is int for caller_in_idx in indices):
+                plan = (min(indices, default=0), max(indices, default=-1), tuple(entries))
+        self._copy_back_plan_cache = (self.cast_spec, dict(self.copy_back_map), plan)
+        return plan
+
     def _validate_copy_back_targets(self, inputs):
         """Check the copy-back metadata before anything executes.
 
         Once the NEFF has written its aliased buffers a raise cannot unwind them. A negative
         index would resolve from the end and copy over an unrelated caller tensor.
+
+        Every call checks every target: the bounds once against the input count, then each
+        target's type and static shape. Only when one fails does the full loop below run, to
+        raise with the first problem named.
         """
+        plan = self._copy_back_plan()
+        if plan is not None and plan[0] >= 0 and plan[1] < len(inputs):
+            for caller_in_idx, shape in plan[2]:
+                orig = inputs[caller_in_idx]
+                if not isinstance(orig, torch.Tensor) or (
+                    shape is not None and orig.shape != shape
+                ):
+                    break
+            else:
+                return
         for out_idx, caller_in_idx in self.copy_back_map.items():
             if not 0 <= caller_in_idx < len(inputs):
                 raise NEFFExecutionError(
@@ -364,6 +462,10 @@ class Executor:
         for out_idx, caller_in_idx in self.copy_back_map.items():
             orig = inputs[caller_in_idx]
             result = tensors[out_idx]
+            if result is orig:
+                # The NEFF wrote the caller's own tensor object (an aliased input that needed no
+                # preparation): same device, storage, shape and stride, so nothing to compare.
+                continue
             if (
                 result.device == orig.device
                 and result.data_ptr() == orig.data_ptr()
@@ -417,6 +519,9 @@ class Executor:
         device_id = torch.neuron.current_device()
         device_str = f"neuron:{device_id}"
 
+        # Work on plain tensor views of subclass inputs (see _as_plain_tensor).
+        inputs = tuple(_as_plain_tensor(inp) for inp in inputs)
+
         # Apply input mutations to transform caller inputs into NEFF inputs
         mutated_inputs = apply_input_mutations(list(inputs), self.pass_mutations, device_str)
 
@@ -455,11 +560,34 @@ class Executor:
         tensors = self._process_outputs(neuron_outputs)
         tensors = self._writeback_shadowed_aliases(inputs, tensors)
 
-        if self.retain_device:
+        if self.retain_device and self.output_devices is None:
             # Apply copy-back from NEFF outputs directly back to caller inputs
             tensors = list(self._cast_output_device(inputs, tensors))
 
         # Apply output mutations to restore original graph signature
         tensors = apply_output_mutations(tensors, self.pass_mutations, device_str, list(inputs))
 
+        if self.retain_device and self.output_devices is not None:
+            tensors = self._restore_traced_devices(tensors)
+
         return tuple(tensors)
+
+    def _restore_traced_devices(self, outputs):
+        """Move each output to the device type that the traced graph gives it.
+
+        The trace is the reference for each output: a CPU input or an explicit
+        ``device="cpu"`` gives a CPU output, and a Neuron input gives a Neuron output.
+        Thus one graph can have inputs on different devices.
+        """
+        if len(outputs) != len(self.output_devices):
+            raise NEFFExecutionError(
+                f"The graph has {len(outputs)} output(s) but the trace gives "
+                f"{len(self.output_devices)} output device(s). Clear the compilation cache "
+                "and compile again."
+            )
+        return [
+            out.to(device)
+            if device is not None and isinstance(out, torch.Tensor) and out.device.type != device
+            else out
+            for out, device in zip(outputs, self.output_devices, strict=True)
+        ]

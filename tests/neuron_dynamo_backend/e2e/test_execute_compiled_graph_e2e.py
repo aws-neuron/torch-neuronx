@@ -25,12 +25,10 @@ the API is general-purpose.
 
 import os
 
-# NKI-beta kernels used by the tests below. They must live at module
-# scope so NKI's ParserFrontend can resolve them by qualified name at
-# compile time. Each kernel's source-level parameter names surface as
-# NEFF input port names, and the ``output_names`` compile option renames
-# the return value's port — together they let a test pick which NEFF
-# ports match the runtime's ``input{i}`` / ``output{i}`` fallback.
+# NKI-beta kernels used by the tests below. Source-level parameter names
+# become NEFF input port names, and the ``output_names`` compile option
+# renames the return value's port. Together they let a test pick which ports
+# match the runtime's ``input{i}`` / ``output{i}`` fallback.
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -89,7 +87,7 @@ def _compile_beta_add_kernel(shape, fn, input_port_names, output_port_names):
     persistent cache under a unique ``cache_key``.
 
     ``input_port_names`` must exactly match the source-level parameter names
-    of ``fn`` — ParserFrontend uses the ``inputs`` dict keys as both the
+    of ``fn`` — NKI uses the ``inputs`` dict keys as both the
     Python binding and the NEFF input port names.
     ``output_port_names`` is the ``output_names`` override on the return
     value.
@@ -106,7 +104,7 @@ def _compile_beta_add_kernel(shape, fn, input_port_names, output_port_names):
     import tempfile
 
     from nki.compiler.driver import compile_to_bir
-    from nki.compiler.frontend import ParserFrontend
+    from nki.compiler.frontend import resolve_frontend_cls
     from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
     from nki.framework.kernel import Kernel as _NkiBetaKernel
 
@@ -123,7 +121,7 @@ def _compile_beta_add_kernel(shape, fn, input_port_names, output_port_names):
         )
         nir = compile_to_bir(
             kernel,
-            frontend=ParserFrontend(),
+            frontend=resolve_frontend_cls()(),
             inputs={input_port_names[0]: np_a, input_port_names[1]: np_a},
             compile_opts=opts,
             output_names=list(output_port_names),

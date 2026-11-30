@@ -31,9 +31,8 @@ def _format_replica_groups(replica_groups):
     """Encode replica_groups as a string TorchToNeuron's regex parses.
 
     Format: "[[r0,r1,...],[...],...]". TorchToNeuron::createReplicaGroups
-    extracts the integer rows with `\\[([\\d,\\s]+)\\]`. Falls back to the
-    WORLD_SIZE env var when the string contains no groups, but we always
-    produce a valid spec so that path is never taken in practice.
+    extracts the integer rows with `\\[([\\d,\\s]+)\\]`. It reports an error
+    when the string contains no groups, so always pass a valid spec.
     """
     return "[" + ",".join("[" + ",".join(str(r) for r in g) + "]" for g in replica_groups) + "]"
 

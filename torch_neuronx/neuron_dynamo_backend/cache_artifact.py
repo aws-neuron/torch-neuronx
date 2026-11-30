@@ -26,6 +26,7 @@ from torch.compiler._cache import CacheArtifact, CacheArtifactFactory, CacheArti
 import torch_neuronx
 from torch_neuronx.neuron_dynamo_backend.fx.io_mutation import PassMutations
 from torch_neuronx.neuron_dynamo_backend.utils.stablehlo_utils import FunctionIO, TensorSpec
+from torch_neuronx.numa import _visible_core_of_local_rank
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,8 @@ class NeuronOutputCode(OutputCode):
         graph_name (str, optional): Model or graph name. Defaults to ``""``.
         cache_key (str, optional): NEFF cache key and execution handle. Defaults to ``""``.
         hlo_cache_key (str, optional): Deprecated fallback key. Defaults to ``""``.
+        compiler_args (str, optional): neuronx-cc flags of the graph. ``cache_key`` carries
+            their tag. Defaults to ``""``.
         hlo_bytes (bytes, optional): Serialized StableHLO. Defaults to ``b""``.
         io_spec (FunctionIO | None, optional): Flattened I/O specification. Defaults to ``None``.
         cast_spec (list[TensorSpec], optional): Output shape and dtype specifications used for
@@ -108,6 +111,8 @@ class NeuronOutputCode(OutputCode):
         alias_buffer_map (dict[int, int], optional): Output-to-input aliases. Defaults to an
             empty dict.
         dump_dir (str | None, optional): Directory for tensor I/O dumps. Defaults to ``None``.
+        output_devices (list[str | None] | None, optional): Traced device type of each output
+            for ``retain_device``. Defaults to ``None``.
 
     Note:
         Warm loads asynchronously resubmit embedded StableHLO through ``compile_graph`` so the
@@ -117,6 +122,7 @@ class NeuronOutputCode(OutputCode):
     graph_name: str = ""
     cache_key: str = ""
     hlo_cache_key: str = ""  # Deprecated: kept for backward compat with old cache entries
+    compiler_args: str = ""
     hlo_bytes: bytes = b""
     io_spec: FunctionIO | None = None
     cast_spec: list[TensorSpec] = dataclasses.field(default_factory=list)
@@ -125,6 +131,7 @@ class NeuronOutputCode(OutputCode):
     pass_mutations: list[PassMutations] = dataclasses.field(default_factory=list)
     alias_buffer_map: dict[int, int] = dataclasses.field(default_factory=dict)
     dump_dir: str | None = None
+    output_devices: list[str | None] | None = None
 
     def __post_init__(self):
         self._executor = None
@@ -159,11 +166,13 @@ class NeuronOutputCode(OutputCode):
         # wrapped_neff.hlo sidecar (CompilationCache only loads it from the persistent sidecar cache
         # when the kernel RequiresWrappedNeffHlo). Without this, a cross-process warm load would
         # recover an empty sidecar and run the relaid NEFF against untransformed weights.
+        kwargs = {"compiler_args": self.compiler_args} if self.compiler_args else {}
         torch_neuronx._C.compile_graph(
             key,
             hlo_bytes,
             self.has_collectives,
             wlo=key.endswith("|wlo"),
+            **kwargs,
         )
 
     def _get_executor(self):
@@ -196,6 +205,7 @@ class NeuronOutputCode(OutputCode):
                 alias_buffer_map=self.alias_buffer_map,
                 wlo_transforms=wlo_transforms,
                 dump_dir=self.dump_dir,
+                output_devices=self.output_devices,
             )
         return self._executor
 
@@ -265,7 +275,7 @@ _original_serialize = CacheArtifactManager.serialize.__func__
 
 def _wrapped_serialize(cls):
     """Sync device and collect Neuron artifacts before serializing."""
-    torch.neuron.synchronize()
+    torch_neuronx._synchronize_streams()
     _collect_neuron_artifacts()
     return _original_serialize(cls)
 
@@ -286,12 +296,29 @@ def _resolve_package_element() -> str | None:
     even with data parallelism, and a launcher repeats it across a cold and a
     warm run. Fall back to the torch.distributed rank, then RANK.
 
+    The first ``neuron`` process group sets a core list, a range, or an unset
+    value to the core of LOCAL_RANK (``resolve_visible_cores``). That can be
+    after an import-time compile has looked up its package. With LOCAL_RANK and
+    LOCAL_WORLD_SIZE set, return that core up front, so the lookup and the save
+    at exit use one directory.
+
     NEURON_RT_VISIBLE_CORES must be disjoint per rank. A launcher that gives each
-    rank the same core range makes each rank return the same element. The ranks
-    then share one directory with no warning, which is the collision this patch
-    prevents.
+    rank the same core range and no LOCAL_RANK makes each rank return the same
+    element. The ranks then share one directory with no warning, which is the
+    collision this patch prevents.
     """
     cores = os.environ.get("NEURON_RT_VISIBLE_CORES")
+    local_rank = os.environ.get("LOCAL_RANK")
+    if (
+        (not cores or "," in cores or "-" in cores)
+        and local_rank is not None
+        and local_rank.isdigit()
+        and os.environ.get("LOCAL_WORLD_SIZE") is not None
+    ):
+        try:
+            return f"cores_{_visible_core_of_local_rank(cores, int(local_rank))}"
+        except ValueError:
+            pass
     if cores:
         return "cores_" + cores.replace(" ", "").replace(",", "_").replace("-", "_")
 
@@ -884,6 +911,199 @@ def _install_builtins_dict_share() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Globals of an inlined function that belong to no module
+# ---------------------------------------------------------------------------
+
+_UNNAMED_SCOPE_PREFIX = "___unnamed_scope"
+_UNNAMED_SCOPE_SOURCES_ATTR = "_neuron_unnamed_scope_sources"
+# Each minted key embeds the compile id, which is unique in a process.
+_unnamed_scope_sources: dict = {}
+
+
+def _install_unnamed_scope_binding() -> None:
+    """Bind ``___unnamed_scope_<id>_c<n>`` keys when a package is installed.
+
+    Dynamo guards the globals of an inlined function whose globals belong to no
+    module, such as a NamedTuple ``__new__``, through a key it mints into the
+    frame's module. The key embeds ``id()`` of that dict in the saving process,
+    so a fresh process never has it, and every guard on it fails with a
+    KeyError. Record how the namespace was reached when the key is minted, save
+    that source with the guard state, and evaluate it in the loading process to
+    bind the key to the live namespace before the guards are built.
+
+    A torch with ``OutputGraphGuardsState.unnamed_scope_sources`` does this
+    itself, and the patch is skipped.
+    """
+    import torch._dynamo.guards as dynamo_guards
+    import torch._dynamo.package as dynamo_package
+    from torch._dynamo.output_graph import OutputGraphGuardsState
+    from torch._dynamo.source import AttrSource, get_global_source_name
+    from torch._dynamo.symbolic_convert import InliningInstructionTranslator
+
+    if "unnamed_scope_sources" in {f.name for f in dataclasses.fields(OutputGraphGuardsState)}:
+        return
+    original_get = InliningInstructionTranslator.get_globals_source_and_value
+    if getattr(original_get, "_neuron_patched", False):
+        return
+    original_pickle = dynamo_guards.pickle_guards_state
+    original_load = dynamo_package.load_guard_manager
+
+    def get_globals_source_and_value(self, name):
+        """Record the source of an unnamed scope namespace as Dynamo mints its key."""
+        result = original_get(self, name)
+        key = get_global_source_name(result[2])
+        if key is not None and key.startswith(_UNNAMED_SCOPE_PREFIX):
+            source = getattr(self.funcvar, "source", None)
+            root = get_global_source_name(source)
+            if root is not None and not root.startswith(_UNNAMED_SCOPE_PREFIX):
+                _unnamed_scope_sources.setdefault(key, AttrSource(source, "__globals__"))
+        return result
+
+    def pickle_guards_state(state, builder):
+        """Save the recorded sources of the unnamed scope keys the guards read."""
+        output_graph = state.output_graph
+        sources = {
+            key: _unnamed_scope_sources[key]
+            for key in output_graph.global_scope
+            if key in _unnamed_scope_sources
+        }
+        if sources:
+            setattr(output_graph, _UNNAMED_SCOPE_SOURCES_ATTR, sources)
+        return original_pickle(state, builder)
+
+    def load_guard_manager(guards_state, target_code, runtime_global_scope):
+        """Bind each saved unnamed scope key to its live namespace, then build guards."""
+        sources = getattr(guards_state.output_graph, _UNNAMED_SCOPE_SOURCES_ATTR, None) or {}
+        closure_vars = dynamo_guards._get_closure_vars()
+        for key, source in sources.items():
+            if key in runtime_global_scope:
+                continue
+            try:
+                namespace = source.get_value({"G": runtime_global_scope}, closure_vars, {})
+            except Exception as exc:
+                logger.debug("Left %s unbound: %s raised %r", key, source.name, exc)
+                continue
+            if isinstance(namespace, dict):
+                runtime_global_scope[key] = namespace
+        return original_load(guards_state, target_code, runtime_global_scope)
+
+    get_globals_source_and_value._neuron_patched = True
+    InliningInstructionTranslator.get_globals_source_and_value = get_globals_source_and_value
+    dynamo_guards.pickle_guards_state = pickle_guards_state
+    dynamo_package.load_guard_manager = load_guard_manager
+    logger.debug(
+        "Patched Dynamo to bind ___unnamed_scope keys on a package install. A "
+        "warm restore now serves frames that inline a NamedTuple constructor."
+    )
+
+
+def _install_pytree_registry_guard_drop() -> None:
+    """Drop the pytree registry size check of a restored entry.
+
+    A frame that traces a pytree call guards entries of
+    ``torch.utils._pytree.SUPPORTED_NODES`` by their key position. Such a guard
+    also checks the number of registered types. A restored entry is built at
+    ``torch.compile()`` time, which can be before the model imports register
+    more types, so the entry never matches. Drop the guards that read an entry
+    by position, and the key order guard on the registry, from restored entries
+    only. The guards that a needed type is in the registry stay.
+    """
+    import torch._dynamo.guards as dynamo_guards
+    import torch._dynamo.package as dynamo_package
+    import torch.utils._pytree as pytree
+    from torch._guards import GuardsSet
+    from torch.utils._ordered_set import OrderedSet
+
+    original_load = dynamo_package.load_guard_manager
+    if getattr(original_load, "_neuron_pytree_patched", False):
+        return
+
+    def load_guard_manager(guards_state, target_code, runtime_global_scope):
+        """Build the guards of a restored entry without the pytree registry size check."""
+        output_graph = guards_state.output_graph
+        closure_vars = dynamo_guards._get_closure_vars()
+
+        def is_registry(source) -> bool:
+            try:
+                value = source.get_value({"G": runtime_global_scope}, closure_vars, {})
+            except Exception:
+                return False
+            return value is pytree.SUPPORTED_NODES
+
+        def reads_registry_entry(source) -> bool:
+            base = getattr(source, "base", None)
+            while base is not None:
+                if is_registry(base):
+                    return True
+                base = getattr(base, "base", None)
+            return False
+
+        guards = list(output_graph._guards)
+        kept = [guard for guard in guards if not reads_registry_entry(guard.originating_source)]
+        if len(kept) != len(guards):
+            output_graph._guards = GuardsSet(OrderedSet(kept))
+            output_graph.guard_on_key_order = {
+                source for source in output_graph.guard_on_key_order if not is_registry(source)
+            }
+        return original_load(guards_state, target_code, runtime_global_scope)
+
+    load_guard_manager._neuron_pytree_patched = True
+    dynamo_package.load_guard_manager = load_guard_manager
+    logger.debug(
+        "Patched Dynamo package install. A restored entry no longer checks the "
+        "size of the pytree registry."
+    )
+
+
+def _install_inlined_source_dedup() -> None:
+    """Record each inlined code object once per package.
+
+    Dynamo appends a code object to traced_code on every inline, so a model with
+    N identical layers passes each layer function N times (and every DTensor or
+    parametrization helper once per parameter access). SourceInfo.add_code reads,
+    compares, and hashes the source on each call, then adds an equal
+    InlinedSource to a set. Skip the code objects the package already recorded.
+    """
+    from torch._dynamo.package import CompilePackage
+
+    original = getattr(CompilePackage, "add_inlined_source", None)
+    if original is None:
+        logger.debug(
+            "Skipped the inlined-source dedup. This torch version has no "
+            "CompilePackage.add_inlined_source, so there is no per-inline cost."
+        )
+        return
+    if getattr(original, "_neuron_patched", False):
+        return
+
+    def add_inlined_source(self, sources, *args, **kwargs) -> None:
+        """Pass only the code objects not yet recorded for this source info.
+
+        Args:
+            sources: Code objects Dynamo inlined in the current frame.
+            *args: Extra positional arguments, forwarded to the original.
+            **kwargs: Extra keyword arguments, forwarded to the original.
+        """
+        info = self._source_info
+        seen_for = getattr(self, "_neuron_inlined_seen", None)
+        if seen_for is None or seen_for[0] is not info:
+            seen_for = (info, {})
+            self._neuron_inlined_seen = seen_for
+        seen = seen_for[1]
+        # Key by identity: equal code objects can come from different files.
+        unique = {id(code): code for code in sources}
+        fresh = [code for key, code in unique.items() if key not in seen]
+        entry = self._current_entry
+        original(self, fresh, *args, **kwargs)
+        if entry is not None and not entry.bypassed:
+            seen.update((id(code), code) for code in fresh)
+
+    add_inlined_source._neuron_patched = True
+    CompilePackage.add_inlined_source = add_inlined_source
+    logger.debug("Patched CompilePackage.add_inlined_source to skip repeated code objects.")
+
+
 def _apply_precompile_patches():
     """Apply monkey-patches and config needed for caching_precompile.
 
@@ -918,6 +1138,17 @@ def _apply_precompile_patches():
     # A package restore installs a builtins-dict name with no cleanup; let a
     # later compile in the same module reuse it.
     _install_builtins_dict_share()
+
+    # A fresh process has no binding for the ___unnamed_scope key of a
+    # NamedTuple constructor, so a warm restore misses each frame that inlines one.
+    _install_unnamed_scope_binding()
+
+    # A restored entry built at torch.compile() time sees a smaller pytree
+    # registry than the call that comes after the model imports.
+    _install_pytree_registry_guard_drop()
+
+    # Record each inlined code object once per package.
+    _install_inlined_source_dedup()
 
     # Fix precompile guard-state deserialization with no active trace.
     # load_guards_state() unpickles dynamo Sources; ImportSource.__post_init__

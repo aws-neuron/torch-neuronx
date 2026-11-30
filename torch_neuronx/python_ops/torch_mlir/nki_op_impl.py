@@ -29,8 +29,9 @@ class NkiKernel(TorchMlirKernel):
 
     Note:
         Cache keys include kernel and backend identities, constants, launch grid,
-        tensor shapes and dtypes, and the global version. Output metadata is padded
-        to match provided aliased-output tuples before parent execution logic runs.
+        tensor shapes and dtypes, the ``alias_outputs_in_place`` flag when it is set,
+        and the global version. Output metadata is padded to match provided
+        aliased-output tuples before parent execution logic runs.
     """
 
     def _generate_unified_cache_key(self, inputs: tuple, kwargs: dict, context=None) -> str:
@@ -49,9 +50,12 @@ class NkiKernel(TorchMlirKernel):
 
         # Include tensor shapes/dtypes for cache differentiation
         tensor_info = tuple((t.shape, t.dtype) for t in inputs if isinstance(t, torch.Tensor))
+        # Use the flag that this lowering applies, so the key always matches the graph.
+        # Add it only when set, so keys for kernels without the flag stay the same.
+        alias_suffix = "_alias_in_place" if getattr(self, "alias_outputs_in_place", False) else ""
         return (
             f"nki_{kernel_idx}_{kernel_name}_{config_hash}"
-            f"_{constant_args_key}_{grid}_{tensor_info}"
+            f"_{constant_args_key}_{grid}_{tensor_info}{alias_suffix}"
             f":{global_version_hash()}"
         )
 
@@ -183,6 +187,10 @@ class NKITorchMlirOpImpl(TorchMlirOpImpl):
 
         # Attach aliasing info to kernel for use in internal methods
         self.kernel.operand_output_aliases = operand_output_aliases
+        # This path passes separate out= buffers for the returns and the aliased inputs,
+        # so it cannot drop duplicate outputs. Reset the flag, because the eager dispatch
+        # lowering of another kernel can leave it set on this shared kernel.
+        self.kernel.alias_outputs_in_place = False
 
         if operand_output_aliases:
             tensor_inputs = [arg for arg in args if isinstance(arg, torch.Tensor)]
@@ -197,6 +205,15 @@ class NKITorchMlirOpImpl(TorchMlirOpImpl):
                     io_tensor.empty(shape, dtype=map_external_dtype_to_torch(dtype), device=device)
                 )
 
+            # Start aliased outputs from the caller's values; the kernel may write only part.
+            aliases = [
+                (tensor_inputs[i], output_tensors[o])
+                for i, o in operand_output_aliases.items()
+                if i < len(tensor_inputs) and o < len(output_tensors)
+            ]
+            for inp, out in aliases:
+                out.copy_(inp)
+
             # Add aliased input tensors (these will be mutated in-place)
             for input_id in operand_output_aliases:
                 if input_id < len(tensor_inputs):
@@ -207,6 +224,8 @@ class NKITorchMlirOpImpl(TorchMlirOpImpl):
             result = self.execute(*args, **kwargs)
 
             if result.success:
+                for inp, out in aliases:
+                    inp.copy_(out)
                 # Return only the actual outputs (first len(return_types) tensors)
                 actual_outputs = output_tensors[: len(return_types)]
                 return actual_outputs[0] if len(actual_outputs) == 1 else tuple(actual_outputs)

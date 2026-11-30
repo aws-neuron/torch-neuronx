@@ -3,9 +3,11 @@
 python -m torch_neuronx.collect_env
 """
 
+import os
 import platform
 import re
 import subprocess
+import sys
 from importlib.metadata import PackageNotFoundError, version
 
 PYTHON_PACKAGES = ("torch-neuronx", "torch", "neuronx-cc", "nki")
@@ -50,16 +52,36 @@ def driver_version():
         return "not loaded"
 
 
-def device_usable():
+DEVICE_PROBE = """
+try:
+    import torch
+    import torch_neuronx
+
+    x = torch.zeros(1, device="neuron")
+    print(x)
+except Exception as exc:
+    print(f"no ({type(exc).__name__})")
+"""
+
+
+def device_usable(timeout=300):
+    # Run the probe in a child process, so a hang or a crash cannot stop collect_env.
+    # Turn the CPU fallback off, or a failed compile runs on CPU and the probe says yes.
+    env = {**os.environ, "TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS": "1"}
     try:
-        import torch
-
-        import torch_neuronx  # noqa: F401
-
-        torch.zeros(1, device="neuron")
-        return "yes"
-    except Exception as exc:
-        return f"no ({type(exc).__name__})"
+        proc = subprocess.run(
+            [sys.executable, "-c", DEVICE_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return f"no (no result after {timeout} s)"
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("no ("):
+            return line
+    return "yes" if proc.returncode == 0 else f"no (exit code {proc.returncode})"
 
 
 def main():

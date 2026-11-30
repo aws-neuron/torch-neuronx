@@ -50,6 +50,7 @@
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronSegmentAllocator.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMemorySnapshot.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 
 extern "C" {
 #include <nrt/nrt.h>
@@ -71,9 +72,9 @@ std::atomic<bool> g_metrics_enabled{false};
 std::once_flag g_metrics_init_flag;
 
 void InitMetricsEnabledFromEnv() {
-  const char* env_value = std::getenv("TORCH_NEURONX_METRICS_ENABLED");
-  if (env_value != nullptr) {
-    std::string value(env_value);
+  const auto env_value = utils::GetEnv("TORCH_NEURONX_METRICS_ENABLED");
+  if (env_value) {
+    const std::string& value = *env_value;
     // Enable if explicitly set to "1", "true", or "yes" (case-insensitive)
     if (value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES") {
       g_metrics_enabled.store(true, std::memory_order_relaxed);
@@ -384,11 +385,13 @@ std::string MetricFnTime(double value) {
   for (size_t i = 0; i < sizeof(time_parts) / sizeof(time_parts[0]); ++i) {
     const TimePart& part = time_parts[i];
     double ctime = value / part.scaler;
-    if (ctime >= 1.0 || count > 0 || i + 1 == sizeof(time_parts) / sizeof(time_parts[0])) {
+    const bool last = i + 1 == sizeof(time_parts) / sizeof(time_parts[0]);
+    if (ctime >= 1.0 || count > 0 || last) {
       ss.precision(part.precision);
       ss.width(part.width);
       ss.fill(part.fill);
-      ss << std::fixed << ctime << part.suffix;
+      // Truncate each larger unit. The smaller units print its remainder.
+      ss << std::fixed << (last ? ctime : std::floor(ctime)) << part.suffix;
       value -= std::floor(ctime) * part.scaler;
       ++count;
     }
@@ -579,9 +582,11 @@ void RecordMerge(int device_id) {
   stats.num_merges.fetch_add(1, std::memory_order_relaxed);
 }
 
-void RecordAllocDeferred(int device_id, size_t size_bytes, c10::StreamId stream_id) {
+void RecordAllocDeferred(int device_id, size_t size_bytes, c10::StreamId stream_id,
+                         bool predicted) {
   auto& stats = DeviceMemoryStatsRegistry::Instance().GetDeviceStats(device_id);
   stats.num_alloc_deferred.fetch_add(1, std::memory_order_relaxed);
+  if (predicted) stats.num_alloc_deferred_predicted.fetch_add(1, std::memory_order_relaxed);
   if (NeuronMemorySnapshot::IsRecordingEnabled()) {
     NeuronMemorySnapshot::RecordTrace(NeuronMemorySnapshot::TraceAction::ALLOC_DEFERRED, device_id,
                                       /*addr=*/0, size_bytes, /*stream=*/0,
@@ -634,7 +639,8 @@ void RecordOOMFailure(int device_id, size_t requested_size, c10::StreamId stream
                " num_alloc_retries=", p.num_alloc_retries, " num_ooms=", p.num_ooms,
                " num_alloc_deferred=", p.num_alloc_deferred,
                " num_alloc_drain_retry_ok=", p.num_alloc_drain_retry_ok,
-               " num_alloc_drain_retry_fail=", p.num_alloc_drain_retry_fail);
+               " num_alloc_drain_retry_fail=", p.num_alloc_drain_retry_fail,
+               " num_alloc_deferred_predicted=", p.num_alloc_deferred_predicted);
   }
 
   // Dump segment pool state for OOM diagnostics
@@ -663,7 +669,9 @@ void RecordOOMFailure(int device_id, size_t requested_size, c10::StreamId stream
     int64_t active = cur.active_bytes.current.load(std::memory_order_relaxed);
     int64_t cached_free = reserved - allocated;
     int64_t nrt_free = static_cast<int64_t>(total_hbm) - reserved;
-    size_t real_total_free = total_hbm - static_cast<size_t>(allocated);
+    // Clamp: the scaled limit can be below the physical allocation (size_t underflow).
+    size_t real_total_free =
+        total_hbm > static_cast<size_t>(allocated) ? total_hbm - static_cast<size_t>(allocated) : 0;
 
     TORCH_WARN(
         "Neuron OOM: Segment pool state:"
@@ -681,7 +689,8 @@ void RecordOOMFailure(int device_id, size_t requested_size, c10::StreamId stream
     // Try to get free memory from VNC stats
     uint64_t bytes_limit = 0, bytes_used = 0;
     if (c10_neuron::get_vnc_memory_stats(device_id, &bytes_limit, &bytes_used)) {
-      device_free = bytes_limit - bytes_used;
+      // Clamp: the scaled bytes_limit can be below bytes_used (size_t underflow).
+      device_free = bytes_limit > bytes_used ? bytes_limit - bytes_used : 0;
     }
 
     NeuronMemorySnapshot::RecordTrace(
@@ -755,6 +764,7 @@ DeviceMemoryStatsInfo DeviceMemoryStatsRegistry::GetMemoryStats(int device_index
       stats_ptr->num_alloc_deferred.load(std::memory_order_relaxed),
       stats_ptr->num_alloc_drain_retry_ok.load(std::memory_order_relaxed),
       stats_ptr->num_alloc_drain_retry_fail.load(std::memory_order_relaxed),
+      stats_ptr->num_alloc_deferred_predicted.load(std::memory_order_relaxed),
       stats_ptr->num_scalar_cache_hits.load(std::memory_order_relaxed),
       stats_ptr->num_scalar_cache_misses.load(std::memory_order_relaxed),
       stats_ptr->scalar_cache_size.load(std::memory_order_relaxed)};
@@ -822,7 +832,8 @@ void DeviceMemoryStatsRegistry::CachePeakStats(int device_index) {
                 device_stats->num_merges.load(std::memory_order_relaxed),
                 device_stats->num_alloc_deferred.load(std::memory_order_relaxed),
                 device_stats->num_alloc_drain_retry_ok.load(std::memory_order_relaxed),
-                device_stats->num_alloc_drain_retry_fail.load(std::memory_order_relaxed)};
+                device_stats->num_alloc_drain_retry_fail.load(std::memory_order_relaxed),
+                device_stats->num_alloc_deferred_predicted.load(std::memory_order_relaxed)};
   peak.timestamp_ns = GetCurrentTimeNs();
   peak.valid = true;
 }

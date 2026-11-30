@@ -7,6 +7,8 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.varlen import AuxRequest, varlen_attn, varlen_attn_out
 
 import torch_neuronx
 from tests.utils.neuron_test_utils import (
@@ -17,6 +19,7 @@ from tests.utils.neuron_test_utils import (
 from torch_neuronx.neuron_dynamo_backend.fx.fx_transform import convert_fx_to_stablehlo
 from torch_neuronx.python_ops.base import ExecutionResult
 from torch_neuronx.python_ops.compilation import hlo_cache
+from torch_neuronx.python_ops.nki_kernels import varlen_attn_plan
 from torch_neuronx.utils import use_mlir_aten_ops
 
 
@@ -519,19 +522,6 @@ def test_scaled_dot_product_attention_mlir_fallback(
         (4, 4, 256, 256, 0.0, torch.bfloat16, False, True),
         (4, 2, 256, 512, 0.0, torch.float32, True, False),
         (2, 1, 64, 577, 0.0, torch.bfloat16, False, False),
-        pytest.param(
-            2,
-            2,
-            64,
-            256,
-            0.1,
-            torch.float32,
-            False,
-            True,
-            marks=pytest.mark.xfail(
-                reason="grad_q and grad_k are not matching CPU when dropout is enabled"
-            ),
-        ),
     ],
 )
 @patch(
@@ -801,6 +791,75 @@ def test_scaled_dot_product_attention_uses_mlir_with_dropout():
     assert output.shape == (batch_size, num_heads, seq_len, head_dim)
     assert output.device.type == "neuron"
     assert_op_runs_on_neuron("_scaled_dot_product_fused_attention_overrideable")
+
+
+@pytest.mark.parametrize(
+    "is_causal,use_attn_bias",
+    [
+        (False, False),
+        (True, False),
+        (False, True),
+    ],
+)
+def test_scaled_dot_product_attention_dropout_backward_uses_forward_mask(is_causal, use_attn_bias):
+    """Test that eager SDPA backward uses the dropout mask sampled by forward."""
+    if not torch.neuron.is_available():
+        pytest.skip("Neuron device not available")
+
+    torch.manual_seed(0)
+    batch_size, num_heads, seq_len = 2, 2, 16
+    q = torch.randn(batch_size, num_heads, seq_len, seq_len)
+    k = torch.randn(batch_size, num_heads, seq_len, seq_len)
+    v = torch.eye(seq_len).expand(batch_size, num_heads, seq_len, seq_len).contiguous()
+    grad_output = torch.randn(batch_size, num_heads, seq_len, seq_len)
+    attn_bias = torch.randn(batch_size, num_heads, seq_len, seq_len) if use_attn_bias else None
+
+    q_neuron = q.to("neuron").requires_grad_()
+    k_neuron = k.to("neuron").requires_grad_()
+    v_neuron = v.to("neuron").requires_grad_()
+    attn_bias_neuron = attn_bias.to("neuron") if attn_bias is not None else None
+
+    with track_neuron_ops():
+        output = F.scaled_dot_product_attention(
+            q_neuron,
+            k_neuron,
+            v_neuron,
+            attn_mask=attn_bias_neuron,
+            dropout_p=0.3,
+            is_causal=is_causal,
+        )
+        output.backward(grad_output.to("neuron"))
+
+    # With V=I, output is the attention matrix after dropout. Its nonzero
+    # entries identify the mask sampled by the Neuron forward.
+    dropout_keep = output.detach().float().cpu() != 0
+    q_reference = q.detach().clone().requires_grad_()
+    k_reference = k.detach().clone().requires_grad_()
+    v_reference = v.detach().clone().requires_grad_()
+    attention_probs = F.scaled_dot_product_attention(
+        q_reference,
+        k_reference,
+        v,
+        attn_mask=attn_bias,
+        dropout_p=0.0,
+        is_causal=is_causal,
+    )
+    reference_output = (attention_probs * dropout_keep / 0.7) @ v_reference
+    reference_output.backward(grad_output)
+
+    for actual, expected in (
+        (q_neuron.grad, q_reference.grad),
+        (k_neuron.grad, k_reference.grad),
+        (v_neuron.grad, v_reference.grad),
+    ):
+        torch.testing.assert_close(
+            actual.float().cpu(),
+            expected,
+            rtol=1e-3,
+            atol=1e-4,
+        )
+    assert_op_runs_on_neuron("_scaled_dot_product_fused_attention_overrideable")
+    assert_op_runs_on_neuron("_scaled_dot_product_fused_attention_overrideable_backward")
 
 
 def test_sdpa_stride_cache_hit_for_views():
@@ -1333,3 +1392,812 @@ def test_scaled_dot_product_attention_float64_with_mask():
     torch.testing.assert_close(
         actual.cpu().to(torch.float32), expected.to(torch.float32), rtol=1e-2, atol=1e-2
     )
+
+
+_VARLEN_FWD_OP = "aten::_flash_attention_forward"
+_VARLEN_BWD_OP = "aten::_flash_attention_backward"
+_VARLEN_OUT_OP = "aten::_flash_attention_forward_no_dropout_inplace"
+_VARLEN_UNSUPPORTED_MATCH = "not supported on Neuron"
+# The measured rel-L2 error of the output is approximately 0.0025 for bf16 and 0.003 for fp16 and
+# fp32. The grad error is below 0.005 for every dtype.
+_VARLEN_MAX_REL_L2 = 1e-2
+
+
+def _varlen_doc_lens(total, split):
+    """Return the document lengths for the named split of `total` packed tokens."""
+    if split == "one_doc":
+        lens = [total]
+    elif split == "equal":
+        lens = [total // 8] * 8
+    elif split == "straddle":
+        # Each document boundary is 64 tokens from a 128-token tile boundary.
+        lens = [64] + [384] * ((total - 64) // 384)
+        if total > sum(lens):
+            lens.append(total - sum(lens))
+    elif split == "len1":
+        lens = [1, 1, 254, 1, total - 258, 1]
+    else:
+        max_len = {"short": 127, "random": total // 2}[split]
+        gen = torch.Generator().manual_seed(0)
+        lens = []
+        while sum(lens) < total:
+            n = int(torch.randint(1, max_len + 1, (1,), generator=gen))
+            lens.append(min(n, total - sum(lens)))
+    assert sum(lens) == total, (split, total)
+    return lens
+
+
+def _varlen_cu_seq(doc_lens, device):
+    return torch.tensor([0, *doc_lens]).cumsum(0).to(dtype=torch.int32, device=device)
+
+
+def _varlen_inputs(total, hq, hkv, head_dim, dtype):
+    """Return the packed (T, H, D) query, key, value and grad_out on CPU."""
+    gen = torch.Generator().manual_seed(0)
+    # Generate the values in `dtype`, not as bf16 values, so that the error of fp16 and fp32
+    # includes the bf16 rounding inside the kernel.
+    q, k, v = (torch.randn(total, h, head_dim, generator=gen).to(dtype) for h in (hq, hkv, hkv))
+    # A small grad_out, as in test_scaled_dot_product_attention_accuracy, keeps the bf16 grad
+    # error below atol.
+    grad_out = torch.randn(total, hq, head_dim, generator=gen).clamp(-1, 1) * 0.1
+    return q, k, v, grad_out.to(dtype)
+
+
+def _varlen_reference(query, key, value, doc_lens, *, causal, scale, grad_out=None):
+    """Run CPU fp32 SDPA on each document. Return the packed output and the input grads."""
+    q, k, v = (t.detach().float().requires_grad_(grad_out is not None) for t in (query, key, value))
+    outs = []
+    for qd, kd, vd in zip(q.split(doc_lens), k.split(doc_lens), v.split(doc_lens), strict=True):
+        out = F.scaled_dot_product_attention(
+            qd.transpose(0, 1),
+            kd.transpose(0, 1),
+            vd.transpose(0, 1),
+            is_causal=causal,
+            scale=scale,
+            enable_gqa=True,
+        )
+        outs.append(out.transpose(0, 1))
+    out = torch.cat(outs)
+    if grad_out is None:
+        return out.detach(), None
+    out.backward(grad_out.float())
+    return out.detach(), (q.grad, k.grad, v.grad)
+
+
+def _varlen_reference_lse(query, key, doc_lens, *, causal, scale):
+    """Return the CPU fp32 log-sum-exp of the scaled scores of each document, shape (Hq, T)."""
+    q = query.float()
+    k = key.float().repeat_interleave(q.shape[1] // key.shape[1], dim=1)
+    if scale is None:
+        scale = 1.0 / math.sqrt(q.shape[-1])
+    lses = []
+    for qd, kd in zip(q.split(doc_lens), k.split(doc_lens), strict=True):
+        scores = torch.einsum("qhd,khd->hqk", qd, kd) * scale
+        if causal:
+            n = qd.shape[0]
+            scores = scores.masked_fill(torch.ones(n, n, dtype=torch.bool).triu(1), float("-inf"))
+        lses.append(scores.logsumexp(dim=-1))
+    return torch.cat(lses, dim=1)
+
+
+def _varlen_reference_qk(query, key, value, q_lens, k_lens, *, causal, grad_out):
+    """Run CPU fp32 attention with different query and key documents, as in FlashAttention.
+
+    The causal mask aligns to the end of each document. A query with no keys gets output 0.
+    Return the packed output and the input grads.
+    """
+    q, k, v = (t.detach().float().requires_grad_() for t in (query, key, value))
+    groups = q.shape[1] // k.shape[1]
+    outs = []
+    for qd, kd, vd in zip(q.split(q_lens), k.split(k_lens), v.split(k_lens), strict=True):
+        kd, vd = (t.repeat_interleave(groups, dim=1) for t in (kd, vd))
+        mask = torch.ones(qd.shape[0], kd.shape[0], dtype=torch.bool)
+        if causal:
+            mask = mask.tril(kd.shape[0] - qd.shape[0])
+        scores = torch.einsum("qhd,khd->hqk", qd, kd) / math.sqrt(q.shape[-1])
+        probs = scores.masked_fill(~mask, -1e30).softmax(dim=-1)
+        out = torch.einsum("hqk,khd->qhd", probs, vd) * mask.any(dim=1)[:, None, None]
+        outs.append(out)
+    out = torch.cat(outs)
+    out.backward(grad_out.float())
+    return out.detach(), (q.grad, k.grad, v.grad)
+
+
+def _run_varlen_attn(query, key, value, doc_lens, *, causal=False, out=None, **kwargs):
+    """Call varlen_attn, or varlen_attn_out if `out` is given. Q and K/V use the same documents."""
+    cu_seq = _varlen_cu_seq(doc_lens, query.device)
+    max_len = max(doc_lens)
+    args = (query, key, value, cu_seq, cu_seq, max_len, max_len)
+    kwargs.setdefault("window_size", (-1, 0) if causal else (-1, -1))
+    kwargs["enable_gqa"] = query.shape[1] != key.shape[1]
+    if out is None:
+        return varlen_attn(*args, **kwargs)
+    return varlen_attn_out(out, *args, **kwargs)
+
+
+def _assert_varlen_close(actual, expected, dtype, name):
+    """Compare with the SDPA accuracy tolerances, then compare the relative L2 error."""
+    actual = actual.detach().cpu().float()
+    # attention_cte computes in bf16, except the softmax statistics, so fp16 and fp32 get bf16
+    # accuracy, and the fp32 tolerance is bf16-level too. The kernel rounds the bf16 softmax
+    # weights before the PV matmul. In a short document whose value rows cancel, this gives an
+    # absolute error near 5e-3, so use atol 1e-2 for every dtype.
+    rtol, atol = (1e-2, 1e-2) if dtype == torch.float32 else (5e-2, 1e-2)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, msg=lambda m: f"{name}: {m}")
+    rel_l2 = ((actual - expected).norm() / expected.norm()).item()
+    assert rel_l2 < _VARLEN_MAX_REL_L2, f"{name}: rel_l2={rel_l2:.4f}"
+
+
+_VARLEN_PARAMS = "total,split,hq,hkv,head_dim,dtype,causal,scale"
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+
+
+def _varlen_op_kwargs(backward=False):
+    """Return neuron kwargs for aten::_flash_attention_forward, or _backward, on two documents.
+
+    The backward tensors are empty. The tests that use them expect an error before the kernel runs.
+    """
+    doc_lens = [100, 156]
+    q, k, v, _ = (t.to("neuron") for t in _varlen_inputs(sum(doc_lens), 4, 2, 64, _BF16))
+    cu_seq = _varlen_cu_seq(doc_lens, q.device)
+    kwargs = {
+        "query": q,
+        "key": k,
+        "value": v,
+        "cum_seq_q": cu_seq,
+        "cum_seq_k": cu_seq,
+        "max_q": max(doc_lens),
+        "max_k": max(doc_lens),
+        "dropout_p": 0.0,
+        "is_causal": False,
+    }
+    if not backward:
+        return {**kwargs, "return_debug_mask": False}
+    rng_state = torch.empty(2, dtype=torch.uint64, device=q.device)
+    return {
+        **kwargs,
+        "grad_out": torch.empty_like(q),
+        "out": torch.empty_like(q),
+        "logsumexp": torch.empty(q.shape[1], q.shape[0], dtype=torch.float32, device=q.device),
+        "rng_state": rng_state,
+        "unused": rng_state,
+    }
+
+
+def _varlen_invalid_like(t, problem):
+    """Return an empty tensor like t, but on the CPU, with another dtype or with another shape."""
+    if problem == "device":
+        return torch.empty(t.shape, dtype=t.dtype)
+    if problem == "dtype":
+        return torch.empty_like(
+            t, dtype=torch.float16 if t.dtype == torch.float32 else torch.float32
+        )
+    # copy_ broadcasts into this shape without an error.
+    return t.new_empty((2, *t.shape))
+
+
+class TestVarlenAttention:
+    """varlen_attn on Neuron through aten::_flash_attention_forward and _backward."""
+
+    @pytest.mark.parametrize(
+        _VARLEN_PARAMS,
+        [
+            pytest.param(
+                1024, "one_doc", 8, 8, 128, _BF16, True, None, id="one_doc-causal-mha-bf16"
+            ),
+            pytest.param(
+                1500, "one_doc", 8, 2, 64, _FP32, False, None, id="one_doc-T1500-gqa-fp32"
+            ),
+            pytest.param(4096, "equal", 8, 2, 128, _BF16, True, None, id="equal-causal-gqa-bf16"),
+            pytest.param(1000, "equal", 4, 4, 64, _FP16, False, None, id="equal-T1000-mha-fp16"),
+            pytest.param(4096, "random", 8, 2, 128, _BF16, True, None, id="random-causal-gqa-bf16"),
+            pytest.param(2048, "random", 8, 8, 128, _FP32, False, None, id="random-mha-fp32"),
+            pytest.param(
+                777, "random", 8, 1, 64, _FP16, True, 0.05, id="random-T777-causal-mqa-fp16-scale"
+            ),
+            pytest.param(2048, "short", 8, 8, 128, _BF16, True, None, id="short-causal-mha-bf16"),
+            pytest.param(1000, "short", 8, 2, 64, _BF16, False, None, id="short-T1000-gqa-bf16"),
+            pytest.param(
+                4096, "straddle", 8, 2, 128, _BF16, True, None, id="straddle-causal-gqa-bf16"
+            ),
+            pytest.param(
+                1500, "straddle", 4, 4, 128, _FP32, True, None, id="straddle-T1500-causal-mha-fp32"
+            ),
+            pytest.param(4096, "len1", 8, 2, 128, _BF16, True, None, id="len1-causal-gqa-bf16"),
+            pytest.param(1027, "len1", 4, 4, 64, _FP32, False, None, id="len1-T1027-mha-fp32"),
+            pytest.param(
+                1024, "random", 4, 2, 256, _BF16, True, None, id="random-causal-gqa-bf16-d256"
+            ),
+            pytest.param(
+                8192, "random", 8, 2, 128, _BF16, True, None, id="random-T8192-causal-gqa-bf16"
+            ),
+        ],
+    )
+    def test_matches_per_doc_sdpa(self, total, split, hq, hkv, head_dim, dtype, causal, scale):
+        """The output and the grads match CPU SDPA that runs on each document."""
+        doc_lens = _varlen_doc_lens(total, split)
+        q, k, v, grad_out = _varlen_inputs(total, hq, hkv, head_dim, dtype)
+        ref_out, ref_grads = _varlen_reference(
+            q, k, v, doc_lens, causal=causal, scale=scale, grad_out=grad_out
+        )
+
+        q_n, k_n, v_n = (t.to("neuron").requires_grad_() for t in (q, k, v))
+        with track_neuron_ops():
+            out = _run_varlen_attn(q_n, k_n, v_n, doc_lens, causal=causal, scale=scale)
+            out.backward(grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        assert out.shape == q.shape
+        assert out.dtype == dtype
+        _assert_varlen_close(out, ref_out, dtype, "out")
+        for name, t, ref in zip(
+            ("grad_q", "grad_k", "grad_v"), (q_n, k_n, v_n), ref_grads, strict=True
+        ):
+            assert t.grad.shape == t.shape
+            _assert_varlen_close(t.grad, ref, dtype, name)
+
+    def test_output_contract(self):
+        """The output, the LSE and the raw grads have the layout of the upstream flash op."""
+        total, hq, hkv = 1000, 8, 2
+        doc_lens = _varlen_doc_lens(total, "short")
+        q, k, v, grad_out = _varlen_inputs(total, hq, hkv, 128, _BF16)
+        ref_out, ref_grads = _varlen_reference(
+            q, k, v, doc_lens, causal=True, scale=None, grad_out=grad_out
+        )
+        ref_lse = _varlen_reference_lse(q, k, doc_lens, causal=True, scale=None)
+
+        q_n, k_n, v_n = (t.to("neuron").requires_grad_() for t in (q, k, v))
+        with track_neuron_ops():
+            out, lse = _run_varlen_attn(
+                q_n, k_n, v_n, doc_lens, causal=True, return_aux=AuxRequest(lse=True)
+            )
+            # autograd.grad returns the grads of the op. A leaf .grad can be a copy in a new layout.
+            grads = torch.autograd.grad(out, (q_n, k_n, v_n), grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        assert out.shape == q_n.shape
+        assert out.stride() == torch.empty_like(q_n).stride()
+        assert lse.dtype == torch.float32
+        assert lse.shape == (hq, total)
+        assert lse.is_contiguous()
+        for grad, t in zip(grads, (q_n, k_n, v_n), strict=True):
+            assert grad.shape == t.shape
+            assert grad.is_contiguous()
+        _assert_varlen_close(out, ref_out, _BF16, "out")
+        _assert_varlen_close(lse, ref_lse, _BF16, "lse")
+        for name, grad, ref in zip(("grad_q", "grad_k", "grad_v"), grads, ref_grads, strict=True):
+            _assert_varlen_close(grad, ref, _BF16, name)
+
+    def test_noncontiguous_kv(self):
+        """K and V can be strided views of one packed KV tensor, as in the upstream tests."""
+        total = 2048
+        doc_lens = _varlen_doc_lens(total, "random")
+        q, k, v, grad_out = _varlen_inputs(total, 8, 2, 128, _BF16)
+        ref_out, ref_grads = _varlen_reference(
+            q, k, v, doc_lens, causal=True, scale=None, grad_out=grad_out
+        )
+
+        q_n = q.to("neuron").requires_grad_()
+        kv_n = torch.stack((k, v), dim=1).to("neuron").requires_grad_()
+        k_n, v_n = kv_n[:, 0], kv_n[:, 1]
+        assert not k_n.is_contiguous()
+        assert not v_n.is_contiguous()
+        with track_neuron_ops():
+            out = _run_varlen_attn(q_n, k_n, v_n, doc_lens, causal=True)
+            out.backward(grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        _assert_varlen_close(out, ref_out, _BF16, "out")
+        grads = (q_n.grad, kv_n.grad[:, 0], kv_n.grad[:, 1])
+        for name, grad, ref in zip(("grad_q", "grad_k", "grad_v"), grads, ref_grads, strict=True):
+            _assert_varlen_close(grad, ref, _BF16, name)
+
+    @pytest.mark.parametrize(
+        _VARLEN_PARAMS,
+        [
+            pytest.param(
+                1000, "len1", 8, 2, 128, _BF16, True, None, id="len1-T1000-causal-gqa-bf16"
+            ),
+            pytest.param(
+                1500, "straddle", 4, 4, 64, _FP16, False, 0.1, id="straddle-T1500-mha-fp16-scale"
+            ),
+        ],
+    )
+    def test_varlen_attn_out(self, total, split, hq, hkv, head_dim, dtype, causal, scale):
+        """varlen_attn_out writes the output into `out` and returns the per-document LSE."""
+        doc_lens = _varlen_doc_lens(total, split)
+        q, k, v, _ = _varlen_inputs(total, hq, hkv, head_dim, dtype)
+        ref_out, _ = _varlen_reference(q, k, v, doc_lens, causal=causal, scale=scale)
+        ref_lse = _varlen_reference_lse(q, k, doc_lens, causal=causal, scale=scale)
+
+        q_n, k_n, v_n = (t.to("neuron") for t in (q, k, v))
+        out = torch.full_like(q_n, float("nan"))
+        with torch.no_grad(), track_neuron_ops():
+            result, lse = _run_varlen_attn(
+                q_n,
+                k_n,
+                v_n,
+                doc_lens,
+                causal=causal,
+                scale=scale,
+                out=out,
+                return_aux=AuxRequest(lse=True),
+            )
+            assert_op_runs_on_neuron(_VARLEN_OUT_OP)
+
+        assert result is out
+        assert lse.shape == (hq, total)
+        assert lse.dtype == torch.float32
+        _assert_varlen_close(out, ref_out, dtype, "out")
+        _assert_varlen_close(lse, ref_lse, dtype, "lse")
+
+    @pytest.mark.parametrize(
+        "window_size,use_seqused_k",
+        [
+            pytest.param((64, 64), False, id="two_sided_window"),
+            pytest.param((128, -1), False, id="left_window_not_causal"),
+            pytest.param((-1, -1), True, id="seqused_k"),
+        ],
+    )
+    def test_varlen_attn_unsupported_args_raise(self, window_size, use_seqused_k):
+        """varlen_attn raises NotImplementedError for an unsupported argument."""
+        doc_lens = [100, 156]
+        q, k, v, _ = (t.to("neuron") for t in _varlen_inputs(sum(doc_lens), 4, 4, 64, _BF16))
+        kwargs = {"window_size": window_size}
+        if use_seqused_k:
+            kwargs["seqused_k"] = torch.tensor(doc_lens, dtype=torch.int32, device=q.device)
+
+        with pytest.raises(NotImplementedError, match=_VARLEN_UNSUPPORTED_MATCH):
+            _run_varlen_attn(q, k, v, doc_lens, **kwargs)
+            torch.neuron.synchronize()
+
+    @pytest.mark.parametrize(
+        "q_lens,k_lens,causal,dtype",
+        [
+            pytest.param([3, 5], [5, 3], True, _FP32, id="T8-causal-fp32"),
+            pytest.param([300, 500, 200], [500, 300, 200], True, _BF16, id="causal-bf16"),
+            pytest.param([300, 500, 200], [500, 300, 200], False, _BF16, id="full-bf16"),
+            pytest.param(
+                [100, 700, 37], [612, 200, 101], True, _FP32, id="Tq837-Tk913-causal-fp32"
+            ),
+            # The padded lengths differ: 300 pads to 512 and 900 pads to 1024.
+            pytest.param([100, 200], [400, 500], True, _BF16, id="Tq300-Tk900-causal-bf16"),
+            pytest.param([100, 200], [400, 500], False, _BF16, id="Tq300-Tk900-full-bf16"),
+            pytest.param([400, 500], [100, 200], True, _FP32, id="Tq900-Tk300-causal-fp32"),
+        ],
+    )
+    def test_different_query_and_key_documents(self, q_lens, k_lens, causal, dtype):
+        """cu_seq_q and cu_seq_k can differ. The causal mask aligns to the end of each document."""
+        q, _, _, grad_out = _varlen_inputs(sum(q_lens), 4, 2, 64, dtype)
+        _, k, v, _ = _varlen_inputs(sum(k_lens), 4, 2, 64, dtype)
+        ref_out, ref_grads = _varlen_reference_qk(
+            q, k, v, q_lens, k_lens, causal=causal, grad_out=grad_out
+        )
+
+        q_n, k_n, v_n = (t.to("neuron").requires_grad_() for t in (q, k, v))
+        with track_neuron_ops():
+            out, lse = varlen_attn(
+                q_n,
+                k_n,
+                v_n,
+                _varlen_cu_seq(q_lens, q_n.device),
+                _varlen_cu_seq(k_lens, q_n.device),
+                max(q_lens),
+                max(k_lens),
+                window_size=(-1, 0) if causal else (-1, -1),
+                enable_gqa=True,
+                return_aux=AuxRequest(lse=True),
+            )
+            out.backward(grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        _assert_varlen_close(out, ref_out, dtype, "out")
+        for name, t, ref in zip(
+            ("grad_q", "grad_k", "grad_v"), (q_n, k_n, v_n), ref_grads, strict=True
+        ):
+            _assert_varlen_close(t.grad, ref, dtype, name)
+        # A query with no keys gets LSE +inf, as in FlashAttention.
+        no_keys = torch.cat(
+            [
+                torch.arange(lq) < (lq - lk if causal else 0)
+                for lq, lk in zip(q_lens, k_lens, strict=True)
+            ]
+        )
+        assert torch.isposinf(lse.cpu()[:, no_keys]).all()
+        assert torch.isfinite(lse.cpu()[:, ~no_keys]).all()
+
+    @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
+    def test_extra_key_rows(self, causal):
+        """K and V can have rows after cu_seq[-1], with one cu_seq tensor for Q and K.
+
+        The extra rows make the padded key length 512 and the padded query length 256. FA2 leaves
+        the grads of the extra rows undefined, so compare only the rows inside cu_seq[-1].
+        """
+        doc_lens = [100, 156]
+        total = sum(doc_lens)
+        q, k, v, grad_out = _varlen_inputs(total, 4, 2, 64, _BF16)
+        _, k_extra, v_extra, _ = _varlen_inputs(44, 4, 2, 64, _BF16)
+        ref_out, ref_grads = _varlen_reference(
+            q, k, v, doc_lens, causal=causal, scale=None, grad_out=grad_out
+        )
+
+        q_n = q.to("neuron").requires_grad_()
+        k_n, v_n = (
+            torch.cat(t).to("neuron").requires_grad_() for t in ((k, k_extra), (v, v_extra))
+        )
+        with track_neuron_ops():
+            out = _run_varlen_attn(q_n, k_n, v_n, doc_lens, causal=causal)
+            out.backward(grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        _assert_varlen_close(out, ref_out, _BF16, "out")
+        grads = (q_n.grad, k_n.grad[:total], v_n.grad[:total])
+        for name, grad, ref in zip(("grad_q", "grad_k", "grad_v"), grads, ref_grads, strict=True):
+            _assert_varlen_close(grad, ref, _BF16, name)
+
+    @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
+    def test_zero_scale(self, causal):
+        """scale=0.0 matches CPU SDPA. attention_bwd alone changes a zero scale to 1/sqrt(d)."""
+        doc_lens = [300, 500, 200]
+        q, k, v, grad_out = _varlen_inputs(sum(doc_lens), 4, 2, 64, _BF16)
+        # CPU flash attention gives NaN for causal scale=0.0, because it multiplies the -inf mask
+        # by the scale. The math backend scales Q and K before the mask.
+        with sdpa_kernel(SDPBackend.MATH):
+            ref_out, ref_grads = _varlen_reference(
+                q, k, v, doc_lens, causal=causal, scale=0.0, grad_out=grad_out
+            )
+
+        q_n, k_n, v_n = (t.to("neuron").requires_grad_() for t in (q, k, v))
+        with track_neuron_ops():
+            out = _run_varlen_attn(q_n, k_n, v_n, doc_lens, causal=causal, scale=0.0)
+            out.backward(grad_out.to("neuron"))
+            assert_op_runs_on_neuron(_VARLEN_FWD_OP)
+            assert_op_runs_on_neuron(_VARLEN_BWD_OP)
+
+        _assert_varlen_close(out, ref_out, _BF16, "out")
+        _assert_varlen_close(v_n.grad, ref_grads[2], _BF16, "grad_v")
+        # The scores do not depend on Q or K, so grad_q and grad_k must be exactly 0. A zero
+        # reference has no rel-L2, so do not use _assert_varlen_close.
+        for name, t, ref in zip(("grad_q", "grad_k"), (q_n, k_n), ref_grads[:2], strict=True):
+            assert not ref.any(), name
+            assert not t.grad.cpu().any(), name
+
+    @pytest.mark.parametrize("case", ["dropout", "alibi_slopes", "block_table", "dense_layout"])
+    def test_flash_attention_forward_unsupported_args_raise(self, case):
+        """The forward op raises NotImplementedError for an unsupported argument."""
+        doc_lens = [100, 156]
+        total, max_len = sum(doc_lens), max(doc_lens)
+        q, k, v, _ = (t.to("neuron") for t in _varlen_inputs(total, 4, 4, 64, _BF16))
+        cu_seq = _varlen_cu_seq(doc_lens, q.device)
+        kwargs = {
+            "query": q,
+            "key": k,
+            "value": v,
+            "cum_seq_q": cu_seq,
+            "cum_seq_k": cu_seq,
+            "max_q": max_len,
+            "max_k": max_len,
+            "dropout_p": 0.0,
+            "is_causal": False,
+            "return_debug_mask": False,
+        }
+        if case == "dropout":
+            kwargs["dropout_p"] = 0.1
+        elif case == "alibi_slopes":
+            kwargs["alibi_slopes"] = torch.ones(4, dtype=torch.float32, device=q.device)
+        elif case == "block_table":
+            kwargs["block_table"] = torch.zeros(2, 1, dtype=torch.int32, device=q.device)
+        else:
+            kwargs.update(
+                query=q[None],
+                key=k[None],
+                value=v[None],
+                cum_seq_q=None,
+                cum_seq_k=None,
+                max_q=total,
+                max_k=total,
+            )
+
+        with pytest.raises(NotImplementedError, match=_VARLEN_UNSUPPORTED_MATCH):
+            torch.ops.aten._flash_attention_forward(**kwargs)
+            torch.neuron.synchronize()
+
+    @pytest.mark.parametrize(
+        "arg,make_invalid,match",
+        [
+            pytest.param("query", lambda t: t[:, 0], "query has shape", id="query_2d"),
+            pytest.param("key", lambda t: t[..., :32], "key and value have shapes", id="key_dim"),
+            pytest.param("value", lambda t: t[:-1], "key and value have shapes", id="value_tokens"),
+            pytest.param(
+                "value", lambda t: t[:, :1], "key and value have shapes", id="value_heads"
+            ),
+            pytest.param(
+                "value", lambda t: torch.empty_like(t, dtype=_FP32), "have dtypes", id="value_dtype"
+            ),
+            pytest.param("cum_seq_k", lambda t: t.cpu(), "cum_seq_k is on cpu", id="cu_seq_cpu"),
+            pytest.param(
+                "cum_seq_q",
+                lambda t: t.cpu().long().to(t.device),
+                "cum_seq_q has dtype torch.int64",
+                id="cu_seq_int64",
+            ),
+            pytest.param("cum_seq_q", lambda t: t[None], "contiguous 1-D", id="cu_seq_2d"),
+            pytest.param(
+                "cum_seq_q",
+                lambda t: t.cpu().repeat_interleave(2).to(t.device)[::2],
+                "contiguous 1-D",
+                id="cu_seq_strided",
+            ),
+            pytest.param("cum_seq_k", lambda t: t[:-1], "Use batch_size", id="cu_seq_lengths"),
+        ],
+    )
+    def test_flash_attention_forward_invalid_inputs_raise(self, arg, make_invalid, match):
+        """The forward op raises RuntimeError for the inputs that CUDA FlashAttention rejects."""
+        kwargs = _varlen_op_kwargs()
+        kwargs[arg] = make_invalid(kwargs[arg])
+
+        with pytest.raises(RuntimeError, match=match):
+            torch.ops.aten._flash_attention_forward(**kwargs)
+            torch.neuron.synchronize()
+
+    @pytest.mark.parametrize("problem", ["device", "dtype", "shape", "layout"])
+    def test_varlen_attn_out_invalid_out_raises(self, problem):
+        """varlen_attn_out raises RuntimeError for an out that copy_ would accept and convert."""
+        doc_lens = [100, 156]
+        q, k, v, _ = (t.to("neuron") for t in _varlen_inputs(sum(doc_lens), 4, 2, 64, _BF16))
+        if problem == "layout":
+            out, match = q.new_empty(q.shape[::-1]).permute(2, 1, 0), "out has stride"
+        else:
+            out = _varlen_invalid_like(q, problem)
+            match = "out is on cpu" if problem == "device" else f"out has {problem}"
+
+        with pytest.raises(RuntimeError, match=match):
+            _run_varlen_attn(q, k, v, doc_lens, out=out)
+            torch.neuron.synchronize()
+
+    @pytest.mark.parametrize("problem", ["device", "dtype", "shape"])
+    @pytest.mark.parametrize("arg", ["grad_out", "out", "logsumexp"])
+    def test_flash_attention_backward_invalid_inputs_raise(self, arg, problem):
+        """The backward op raises RuntimeError for a grad_out, out or LSE that does not match."""
+        kwargs = _varlen_op_kwargs(backward=True)
+        kwargs[arg] = _varlen_invalid_like(kwargs[arg], problem)
+        match = f"{arg} is on cpu" if problem == "device" else f"{arg} has {problem}"
+
+        with pytest.raises(RuntimeError, match=match):
+            torch.ops.aten._flash_attention_backward(**kwargs)
+
+    @pytest.mark.parametrize("use_out", [False, True], ids=["varlen_attn", "varlen_attn_out"])
+    def test_num_splits_one_matches_none(self, use_out, monkeypatch):
+        """num_splits=1 runs as None, bitwise in the output and the grads, and warns."""
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        decompositions._warn_varlen_num_splits_one.cache_clear()
+        doc_lens = [100, 156]
+        q, k, v, _ = _varlen_inputs(sum(doc_lens), 4, 4, 64, _BF16)
+
+        def run(num_splits):
+            qn, kn, vn = (t.to("neuron").requires_grad_(not use_out) for t in (q, k, v))
+            out = torch.empty_like(qn) if use_out else None
+            res = _run_varlen_attn(qn, kn, vn, doc_lens, out=out, num_splits=num_splits)
+            if use_out:
+                return [res.cpu()]
+            res.sum().backward()
+            return [t.cpu() for t in (res, qn.grad, kn.grad, vn.grad)]
+
+        expected = run(None)
+        with pytest.warns(UserWarning, match="num_splits=1 runs as num_splits=None"):
+            actual = run(1)
+        for a, e in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("num_splits", [0, 2])
+    @pytest.mark.parametrize("use_out", [False, True], ids=["varlen_attn", "varlen_attn_out"])
+    def test_num_splits_raises(self, num_splits, use_out):
+        """num_splits other than None or 1 raises NotImplementedError."""
+        doc_lens = [100, 156]
+        q, k, v, _ = (t.to("neuron") for t in _varlen_inputs(sum(doc_lens), 4, 4, 64, _BF16))
+        out = torch.empty_like(q) if use_out else None
+
+        with pytest.raises(NotImplementedError, match=f"num_splits={num_splits} is not supported"):
+            _run_varlen_attn(q, k, v, doc_lens, out=out, num_splits=num_splits)
+            torch.neuron.synchronize()
+
+
+def _gpt_oss_reference(q, k, v, sinks, doc_lens, left, scale, grad_out):
+    """CPU fp32 upstream GPT-OSS varlen attention: output and the grads of q, k, v and sinks.
+
+    Each query i of a document keeps the keys from i - left to i (left -1: all earlier keys).
+    The sink rescale reads the LSE as a constant, as varlen_attn marks it non-differentiable.
+    """
+    q, k, v = (t.detach().float().requires_grad_() for t in (q, k, v))
+    s = sinks.detach().float().requires_grad_()
+    kk, vv = (t.repeat_interleave(q.shape[1] // k.shape[1], dim=1) for t in (k, v))
+    keep = torch.zeros(q.shape[0], q.shape[0], dtype=torch.bool)
+    start = 0
+    for n in doc_lens:
+        i, j = torch.arange(n).view(-1, 1), torch.arange(n).view(1, -1)
+        keep[start : start + n, start : start + n] = (j <= i) & ((j >= i - left) | (left < 0))
+        start += n
+    scores = torch.einsum("qhd,khd->hqk", q, kk) * scale
+    scores = scores.masked_fill(~keep, float("-inf"))
+    lse = scores.logsumexp(-1)
+    out = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vv)
+    out = out * torch.sigmoid(lse.detach().t() - s).unsqueeze(-1)
+    out.backward(grad_out.float())
+    return out.detach(), (q.grad, k.grad, v.grad, s.grad)
+
+
+class TestVarlenGptOssWindow:
+    """Upstream GPT-OSS varlen attention: sinks by out_transform, window_size (127, 0), doc mask.
+
+    Shapes: one TP4 rank of GPT-OSS 20B (16 query and 2 key heads of dim 64), 2048 tokens.
+    """
+
+    _DOC_LENS = (700, 64, 1, 900, 383)
+    _SCALE = 0.125
+
+    def _run(self, left, compile_fn, monkeypatch):
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        # Count the calls that ran on the small-window kernels, and on nkilib with a window.
+        calls = {"window": 0, "nki_window": 0}
+        for name, key in (
+            ("_varlen_window_attention", "window"),
+            ("_varlen_window_attention_backward", "window"),
+            ("_compute_varlen_attention_nki", "nki_window"),
+            ("_compute_varlen_attention_backward_nki", "nki_window"),
+        ):
+            orig = getattr(decompositions, name)
+
+            def spy(*args, _orig=orig, _key=key, **kwargs):
+                if _key == "window" or kwargs.get("window"):
+                    calls[_key] += 1
+                return _orig(*args, **kwargs)
+
+            monkeypatch.setattr(decompositions, name, spy)
+        torch._dynamo.reset()
+        doc_lens, total = list(self._DOC_LENS), sum(self._DOC_LENS)
+        q, k, v, grad_out = _varlen_inputs(total, 16, 2, 64, _BF16)
+        sinks = torch.randn(16, generator=torch.Generator().manual_seed(1))
+        cu_seq = _varlen_cu_seq(doc_lens, "neuron")
+
+        def layer(q, k, v, sinks):
+            out, lse = varlen_attn(
+                q,
+                k,
+                v,
+                cu_seq,
+                cu_seq,
+                max(doc_lens),
+                max(doc_lens),
+                scale=self._SCALE,
+                window_size=(left, 0),
+                enable_gqa=True,
+                num_splits=1,
+                return_aux=AuxRequest(lse=True),
+            )
+            return out * torch.sigmoid(lse.t() - sinks).unsqueeze(-1).to(out.dtype)
+
+        fn = torch.compile(layer, backend="neuron", dynamic=False) if compile_fn else layer
+        inputs = [t.to("neuron").requires_grad_() for t in (q, k, v, sinks)]
+        out = fn(*inputs)
+        out.backward(grad_out.to("neuron"))
+        ref_out, ref_grads = _gpt_oss_reference(
+            q, k, v, sinks, doc_lens, left, self._SCALE, grad_out
+        )
+        _assert_varlen_close(out, ref_out, _BF16, "out")
+        for name, x, ref in zip(("dq", "dk", "dv", "dsinks"), inputs, ref_grads, strict=True):
+            _assert_varlen_close(x.grad, ref, _BF16, name)
+        return calls
+
+    @pytest.mark.parametrize("compile_fn", [False, True], ids=["eager", "compile"])
+    def test_two_layers_match_cpu_reference(self, compile_fn, monkeypatch):
+        """A sliding-window layer runs on the small-window kernels, then a full causal layer."""
+        assert self._run(127, compile_fn, monkeypatch) == {"window": 2, "nki_window": 0}
+        assert self._run(-1, compile_fn, monkeypatch) == {"window": 0, "nki_window": 0}
+
+    def test_window_fallback_matches_cpu_reference(self, monkeypatch):
+        """A window above the small-window limit runs on the nkilib kernels with bounds."""
+        from torch_neuronx.python_ops.nki_kernels import _window_attn
+
+        calls = self._run(_window_attn.MAX_WINDOW, False, monkeypatch)
+        assert calls == {"window": 0, "nki_window": 2}
+
+
+@pytest.mark.skipif(not varlen_attn_plan.fast_paths(), reason="checks the flex/varlen fast paths")
+class TestVarlenEagerPacking:
+    """Eager varlen calls pad cu_seq to a sequence bucket inside the op.
+
+    A new packing with a sequence count in a bucket that already ran compiles nothing, and the
+    pad sequences hold no tokens, so the results match the unpadded cu_seq bitwise. Shapes: one
+    TP4 rank of GPT-OSS 20B (16 query and 2 key heads of dim 64), 2048 tokens.
+    """
+
+    _SCALE = 0.125
+    # 5 and 7 sequences fill the bucket of 8 entries, 8 sequences need the bucket of 16.
+    _PACK_5 = (700, 64, 1, 900, 383)
+    _PACK_7 = (300, 300, 300, 300, 300, 300, 248)
+    _PACK_8 = (256,) * 8
+    _PACK_11 = (200,) * 10 + (48,)
+
+    @staticmethod
+    def _left(path):
+        from torch_neuronx.python_ops.nki_kernels import _window_attn
+
+        return {"window_kernels": 127, "nki_window": _window_attn.MAX_WINDOW, "nki": -1}[path]
+
+    def _run(self, doc_lens, left):
+        total = sum(doc_lens)
+        q, k, v, grad_out = _varlen_inputs(total, 16, 2, 64, _BF16)
+        cu_seq = _varlen_cu_seq(list(doc_lens), "neuron")
+        qn, kn, vn = (t.to("neuron").requires_grad_() for t in (q, k, v))
+        out, lse = varlen_attn(
+            qn,
+            kn,
+            vn,
+            cu_seq,
+            cu_seq,
+            max(doc_lens),
+            max(doc_lens),
+            scale=self._SCALE,
+            window_size=(left, 0),
+            enable_gqa=True,
+            return_aux=AuxRequest(lse=True),
+        )
+        out.backward(grad_out.to("neuron"))
+        return [t.cpu() for t in (out, lse, qn.grad, kn.grad, vn.grad)]
+
+    @staticmethod
+    def _entries():
+        return torch_neuronx._C._get_compilation_cache_stats()["total_entries"]
+
+    @pytest.mark.parametrize("path", ["window_kernels", "nki_window", "nki"])
+    def test_new_packing_in_a_bucket_compiles_nothing(self, path):
+        left = self._left(path)
+        self._run(self._PACK_5, left)
+        torch.neuron.synchronize()
+        before = self._entries()
+        self._run(self._PACK_7, left)
+        torch.neuron.synchronize()
+        assert self._entries() == before
+
+    @pytest.mark.parametrize("path", ["window_kernels", "nki_window", "nki"])
+    def test_next_bucket_then_reuse(self, path, monkeypatch):
+        """8 sequences pass the bucket of 8: cu_seq pads to 16, and then 11 sequences reuse it."""
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        lengths = []
+        orig = decompositions._varlen_eager_cu
+
+        def spy(cu, fill):
+            padded = orig(cu, fill)
+            lengths.append((cu.shape[0], padded.shape[0]))
+            return padded
+
+        monkeypatch.setattr(decompositions, "_varlen_eager_cu", spy)
+        left = self._left(path)
+        self._run(self._PACK_7, left)
+        self._run(self._PACK_8, left)
+        torch.neuron.synchronize()
+        before = self._entries()
+        self._run(self._PACK_11, left)
+        torch.neuron.synchronize()
+        assert self._entries() == before
+        assert {(8, 9), (9, 17), (12, 17)} == set(lengths)
+
+    @pytest.mark.parametrize("doc_lens", ["_PACK_5", "_PACK_7", "_PACK_8"])
+    @pytest.mark.parametrize("path", ["window_kernels", "nki_window", "nki"])
+    def test_padded_cu_seq_matches_unpadded_bitwise(self, path, doc_lens, monkeypatch):
+        from torch_neuronx.neuron_dynamo_backend import decompositions
+
+        left, doc_lens = self._left(path), getattr(self, doc_lens)
+        padded = self._run(doc_lens, left)
+        monkeypatch.setattr(decompositions, "_varlen_eager_cu", lambda cu, fill: cu)
+        unpadded = self._run(doc_lens, left)
+        for name, a, e in zip(("out", "lse", "dq", "dk", "dv"), padded, unpadded, strict=True):
+            assert torch.equal(a, e), name

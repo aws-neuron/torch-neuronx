@@ -19,6 +19,35 @@ def run_different_dtype_test(rank, world_size, kwargs):
     assert torch.allclose(tensor_neuron.cpu(), expected * 2)  # * 2 because of 2 processes
 
 
+def run_fp8_sum_rounds_once_test(rank, world_size, kwargs):
+    """Test that all_reduce SUM rounds the exact sum to fp8 once."""
+    dtype = kwargs["dtype"]
+    values = torch.arange(256, dtype=torch.uint8).view(dtype)
+    values = values[torch.isfinite(values.float())]
+
+    def draw(r):
+        generator = torch.Generator().manual_seed(100 + r)
+        return values[torch.randint(0, len(values), (4096,), generator=generator)]
+
+    tensor_neuron = draw(rank).to("neuron")
+    dist.all_reduce(tensor_neuron, op=dist.ReduceOp.SUM)
+    exact = sum(draw(r).double() for r in range(world_size))
+    in_range = exact.abs() <= torch.finfo(dtype).max
+    expected = exact.float().to(dtype)
+    got = tensor_neuron.cpu().view(torch.uint8)
+    assert torch.equal(got[in_range], expected.view(torch.uint8)[in_range])
+
+
+def run_fp8_sum_test(rank, world_size, kwargs):
+    """Test that all_reduce keeps fp8 values that are not integers."""
+    dtype = kwargs["dtype"]
+    tensor = torch.tensor([0.375, 1.75, -2.5, 0.125, 3.0, -0.25]).to(dtype)
+    tensor_neuron = tensor.to("neuron")
+    dist.all_reduce(tensor_neuron, op=dist.ReduceOp.SUM)
+    expected = (tensor.float() * world_size).to(dtype)
+    assert torch.equal(tensor_neuron.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
 def run_different_shape_test(rank, world_size, kwargs):
     tensor = torch.ones(kwargs["shape"])
     expected = tensor.clone()
@@ -249,6 +278,16 @@ class TestAllReduce(BaseCollectiveOpTest):
     def test_different_dtypes(self, dtype):
         """Test all_reduce with different data types."""
         self.distributed_tester.run_test(run_different_dtype_test, dtype=dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_fp8_sum(self, dtype):
+        """Test all_reduce SUM with fp8 values that are not integers."""
+        self.distributed_tester.run_test(run_fp8_sum_test, dtype=dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_fp8_sum_rounds_once(self, dtype):
+        """Test all_reduce SUM of fp8 values rounds the exact sum once."""
+        self.distributed_tester.run_test(run_fp8_sum_rounds_once_test, dtype=dtype)
 
     @pytest.mark.parametrize("shape", [(10,), (10, 20), (5, 5, 5), (2, 3, 4, 5)])
     def test_different_shapes(self, shape):

@@ -172,27 +172,27 @@ def _get_dtype_name(dtype):
     return _DTYPE_NAMES[dtype]
 
 
-def _check_inplace_casting(tensors, scalar):
-    """Raise if inplace op would require dtype promotion, matching CPU behavior."""
-    if not tensors:
-        return
-    result_dtype = torch.result_type(tensors[0], scalar)
-    if result_dtype != tensors[0].dtype:
+def _check_inplace_casting(tensor, scalar):
+    """Raise an error if torch.can_cast rejects the result dtype for tensor, as on CPU."""
+    # The dispatcher can give the scalar as a 0-dim float32 tensor. Then result_type of a 0-dim
+    # bf16 tensor is float32, not bf16. can_cast compares only the dtype category, as ATen does.
+    result_dtype = torch.result_type(tensor, scalar)
+    if not torch.can_cast(result_dtype, tensor.dtype):
         raise RuntimeError(
             f"result type {_get_dtype_name(result_dtype)} "
             f"can't be cast to the desired output type "
-            f"{_get_dtype_name(tensors[0].dtype)}"
+            f"{_get_dtype_name(tensor.dtype)}"
         )
 
 
 def _check_inplace_dtype_casting(tensors, scalars):
-    """For inplace ops, raise if dtype promotion is required, matching CPU behavior."""
+    """Raise an error if tensors[0] cannot store the result dtype for each scalar."""
     if not tensors:
         return
     if not isinstance(scalars, list | tuple):
         scalars = [scalars]
     for s in scalars:
-        _check_inplace_casting(tensors, s)
+        _check_inplace_casting(tensors[0], s)
 
 
 def _replace_empty_promoted(tensors, dtype=None, scalars=None):
@@ -446,7 +446,8 @@ def _make_scalar_inplace_op(op):
         _check_tensors(tensors)
         _check_bool_sub(op, tensors, scalar)
         _check_div_inplace_dtype(op, tensors)
-        _check_inplace_dtype_casting(tensors, scalar)
+        for t in tensors:
+            _check_inplace_casting(t, scalar)
         # Keep the list full-length: replace each empty with a fresh empty
         # placeholder (same dtype/shape) instead of filtering it out. The NKI
         # wrapper returns empties unchanged, so they become FX passthrough nodes
@@ -464,6 +465,10 @@ def _make_scalar_inplace_op(op):
             Returns:
                 tuple[torch.Tensor, ...]: Replacement elementwise tensor values.
             """
+            # nki_fn computes and casts in the dtype of tensors[0]. Thus give a list with
+            # different dtypes to nki_fn one tensor at a time.
+            if any(t.dtype != tensors[0].dtype for t in tensors):
+                return tuple(nki_fn([t], scalar)[0] for t in tensors)
             return nki_fn(tensors, scalar)
 
         return compute_fn, (tensors, scalar), {"out": tuple(tensors)}, _void_postprocess
@@ -1068,7 +1073,10 @@ def _make_addcop_scalar_inplace(nki_fn, op):
         """
         _check_three_tensor_lists(self, tensor1, tensor2)
         _check_addcop_dtypes(op, self, tensor1, tensor2)
-        _check_inplace_dtype_casting(self, value)
+        # CPU casts a float value to an int self, but nki_fn computes in float and truncates.
+        # Thus reject a float value for each int tensor.
+        for s in self:
+            _check_inplace_casting(s, value)
         # Keep all three lists full-length (see _make_scalar_inplace_op): empties
         # become FX passthroughs that capture_backend drops, so self[i]/tensor1[i]/
         # tensor2[i] stay paired and no filtered-index remap is needed.
@@ -1086,6 +1094,12 @@ def _make_addcop_scalar_inplace(nki_fn, op):
             Returns:
                 tuple[torch.Tensor, ...]: Replacement addcmul or addcdiv tensor values.
             """
+            # See _make_scalar_inplace_op: nki_fn uses the dtype of self[0].
+            if any(s.dtype != self[0].dtype for s in self):
+                return tuple(
+                    nki_fn([s], [t1], [t2], value)[0]
+                    for s, t1, t2 in zip(self, tensor1, tensor2, strict=True)
+                )
             return nki_fn(self, tensor1, tensor2, value)
 
         return (

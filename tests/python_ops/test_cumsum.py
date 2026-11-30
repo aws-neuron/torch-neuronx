@@ -243,6 +243,129 @@ class TestCumsum:
             result.dtype == expected.dtype
         ), f"dtype mismatch: neuron={result.dtype}, cpu={expected.dtype}"
 
+    @pytest.mark.parametrize(
+        "n", [1, 2, 65, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025, 4095, 4097]
+    )
+    @pytest.mark.parametrize(
+        "dtype", [torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8]
+    )
+    def test_cumsum_integer_values_match_cpu(self, dtype, n):
+        """An integer value of 256 or more and a negative value give exact sums at each length."""
+        info = torch.iinfo(dtype)
+        values = (127, -128, 255, 256, -256, 32767, -32768, 65535, 65536)
+        with track_neuron_ops():
+            for v in [v for v in values if info.min <= v <= info.max]:
+                x = torch.ones(n, dtype=dtype)
+                x[n // 2] = v
+                torch.testing.assert_close(torch.cumsum(x.to("neuron"), dim=0).cpu(), x.cumsum(0))
+            assert_op_runs_on_neuron("aten::cumsum")
+
+    @pytest.mark.parametrize("n", [128, 129])
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+    @pytest.mark.parametrize("total", [(1 << 24) + 1, (1 << 31) - 1], ids=["2^24+1", "2^31-1"])
+    def test_cumsum_integer_sums_above_2_24(self, dtype, n, total):
+        """Partial sums above 2**24 and up to the int32 maximum stay exact."""
+        x = torch.full((n,), total // n, dtype=dtype)
+        x[-1] += total - int(x.sum())
+        result = torch.cumsum(x.to("neuron"), dim=0).cpu()
+        torch.testing.assert_close(result, x.cumsum(0))
+        assert result[-1] == total
+
+    @pytest.mark.parametrize(
+        "shape,dim",
+        [
+            ((3, 129), 1),
+            ((129, 3), 0),
+            ((2, 129, 3), -2),
+            ((4, 257), -1),
+            ((3, 256), 1),
+            ((2, 4096), 1),
+            ((16385,), 0),
+            ((0, 129), 1),
+            ((3, 0), 1),
+        ],
+        ids=[
+            "2d_dim1",
+            "2d_dim0",
+            "3d_negdim",
+            "2d_lastdim",
+            "2d_256",
+            "2d_4096",
+            "1d_16385",
+            "empty_rows",
+            "empty_dim",
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.float32])
+    def test_cumsum_integer_dims(self, dtype, shape, dim):
+        """Random values with a magnitude above 2**16 give exact integer sums on each dim."""
+        g = torch.Generator().manual_seed(0)
+        x = torch.randint(-70000, 70000, shape, generator=g).to(dtype)
+        with track_neuron_ops():
+            result = torch.cumsum(x.to("neuron"), dim=dim).cpu()
+            torch.testing.assert_close(result, x.cumsum(dim))
+            assert_op_runs_on_neuron("aten::cumsum")
+
+    @pytest.mark.parametrize(
+        "in_dtype,dtype,value",
+        [
+            (torch.int64, torch.int32, 70000),
+            (torch.int32, torch.int16, 300),
+            (torch.int64, torch.int8, -100),
+            (torch.int32, torch.uint8, 200),
+            (torch.float32, torch.int64, 70000.7),
+            (torch.bool, torch.int32, True),
+            (torch.int64, torch.float32, 70000),
+        ],
+        ids=[
+            "int64_to_int32",
+            "int32_to_int16",
+            "int64_to_int8",
+            "int32_to_uint8",
+            "float_to_int64",
+            "bool_to_int32",
+            "int64_to_float32",
+        ],
+    )
+    def test_cumsum_explicit_dtype_values(self, in_dtype, dtype, value):
+        """An explicit result dtype casts the input first, as on CPU, at a length of 129."""
+        x = torch.zeros(129, dtype=in_dtype)
+        x[0] = value
+        result = torch.cumsum(x.to("neuron"), dim=0, dtype=dtype).cpu()
+        assert result.dtype == dtype
+        torch.testing.assert_close(result, torch.cumsum(x, dim=0, dtype=dtype))
+
+    def test_cumsum_integer_out(self):
+        """cumsum.out writes the exact integer sums at a length of 129."""
+        x = torch.arange(129, dtype=torch.int64) * 1000
+        out = torch.empty(129, dtype=torch.int64, device="neuron")
+        with track_neuron_ops():
+            result = torch.cumsum(x.to("neuron"), dim=0, out=out)
+            assert result is out
+            torch.testing.assert_close(out.cpu(), x.cumsum(0))
+            assert_op_runs_on_neuron("aten::cumsum.out")
+
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_cumsum_integer_non_contiguous(self, dim):
+        """A transposed integer input gives exact sums on each dim."""
+        g = torch.Generator().manual_seed(0)
+        x = torch.randint(-70000, 70000, (129, 130), generator=g)
+        result = torch.cumsum(x.to("neuron").t(), dim=dim).cpu()
+        torch.testing.assert_close(result, x.t().cumsum(dim))
+
+    def test_cumsum_integer_scalar_tensor(self):
+        """A 0-d integer input returns its value as int64."""
+        x = torch.tensor(70000, dtype=torch.int32)
+        result = torch.cumsum(x.to("neuron"), dim=0).cpu()
+        assert result.dtype == torch.int64
+        torch.testing.assert_close(result, x.cumsum(0))
+
+    @pytest.mark.parametrize("dim", [2, -3], ids=["pos", "neg"])
+    @assert_raises(IndexError)
+    def test_cumsum_integer_invalid_dim(self, dim):
+        """An integer input with an out-of-range dim raises the CPU error."""
+        torch.cumsum(torch.ones(2, 3, dtype=torch.int64).to("neuron"), dim=dim)
+
 
 _CUMMAXMIN = [
     pytest.param(torch.cummax, "aten::cummax", id="cummax"),

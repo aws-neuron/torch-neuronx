@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,10 @@ class CompilationCache;
 struct CompileResult {
   std::vector<uint8_t> neff_bytes;
   std::vector<uint8_t> wrapped_neff_hlo;
+  // Time in the compilation service queue and in the compiler, from the service. -1 means that
+  // the backend does not report it.
+  int64_t service_queue_ns = -1;
+  int64_t compiler_ns = -1;
 };
 
 /**

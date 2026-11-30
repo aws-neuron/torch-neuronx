@@ -75,7 +75,7 @@ TEST_F(CompilationThreadPoolTest, ExecuteTasks) {
   constexpr int kNumTasks = 10;
 
   for (int i = 0; i < kNumTasks; ++i) {
-    pool.Submit([&counter]() { counter++; });
+    EXPECT_TRUE(pool.Submit([&counter]() { counter++; }));
   }
 
   pool.Shutdown();
@@ -128,14 +128,13 @@ TEST_F(CompilationThreadPoolTest, MultipleShutdownCallsAreSafe) {
   EXPECT_NO_THROW(pool.Shutdown());
 }
 
-TEST_F(CompilationThreadPoolTest, SubmitAfterShutdownIsNoOp) {
+TEST_F(CompilationThreadPoolTest, SubmitAfterShutdownReportsRejection) {
   CompilationThreadPool pool(1);
   pool.Shutdown();
 
   std::atomic<bool> executed{false};
-  pool.Submit([&executed]() { executed = true; });
+  EXPECT_FALSE(pool.Submit([&executed]() { executed = true; }));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   EXPECT_FALSE(executed);
 }
 

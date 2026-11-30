@@ -27,6 +27,22 @@ def run_all_gather_into_tensor_dtype_test(rank, world_size, kwargs):
     assert torch.allclose(output_tensor.cpu(), expected)
 
 
+def _fp8_rank_bytes(rank, n=64):
+    return torch.tensor([((rank * 7 + i) % 120) + 1 for i in range(n)], dtype=torch.uint8)
+
+
+def run_all_gather_into_tensor_fp8_test(rank, world_size, kwargs):
+    """Test that all_gather_into_tensor keeps fp8 values that are not integers."""
+    dtype = kwargs["dtype"]
+    input_tensor = _fp8_rank_bytes(rank).view(dtype).to("neuron")
+    output_tensor = torch.zeros(world_size * 64, dtype=dtype).to("neuron")
+
+    dist.all_gather_into_tensor(output_tensor, input_tensor)
+
+    expected = torch.cat([_fp8_rank_bytes(i) for i in range(world_size)])
+    assert torch.equal(output_tensor.cpu().view(torch.uint8), expected)
+
+
 def run_all_gather_into_tensor_shape_test(rank, world_size, kwargs):
     """Test all_gather_into_tensor with different shapes."""
     shape = kwargs["shape"]
@@ -252,6 +268,16 @@ def run_bucketing_memory_flat_2d_tensor_test(rank, world_size, kwargs):
         assert peak <= 1073741824, f"Memory {peak} exceeds 1GB"
 
 
+def run_all_gather_into_tensor_zero_dim_test(rank, world_size, kwargs):
+    """Test all_gather_into_tensor with a 0-d input."""
+    input_tensor = torch.tensor(float(rank + 1)).to("neuron")
+    output_tensor = torch.zeros(world_size).to("neuron")
+
+    dist.all_gather_into_tensor(output_tensor, input_tensor)
+
+    assert torch.equal(output_tensor.cpu(), torch.arange(1, world_size + 1, dtype=torch.float32))
+
+
 class TestAllGather(BaseCollectiveOpTest):
     @pytest.mark.parametrize(
         "dtype",
@@ -269,10 +295,19 @@ class TestAllGather(BaseCollectiveOpTest):
         """Test all_gather_into_tensor with different data types."""
         self.distributed_tester.run_test(run_all_gather_into_tensor_dtype_test, dtype=dtype)
 
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_all_gather_into_tensor_fp8(self, dtype):
+        """Test all_gather_into_tensor with fp8 values that are not integers."""
+        self.distributed_tester.run_test(run_all_gather_into_tensor_fp8_test, dtype=dtype)
+
     @pytest.mark.parametrize("shape", [(10,), (10, 20), (5, 5, 5), (2, 3, 4, 5)])
     def test_all_gather_into_tensor_shapes(self, shape):
         """Test all_gather_into_tensor with different tensor shapes."""
         self.distributed_tester.run_test(run_all_gather_into_tensor_shape_test, shape=shape)
+
+    def test_all_gather_into_tensor_zero_dim(self):
+        """Test all_gather_into_tensor with a 0-d input."""
+        self.distributed_tester.run_test(run_all_gather_into_tensor_zero_dim_test)
 
     def test_all_gather_into_tensor_async(self):
         """Test asynchronous all_gather_into_tensor operation."""

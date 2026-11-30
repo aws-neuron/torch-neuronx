@@ -131,7 +131,7 @@ An immediate behavior change can be acceptable for:
 - An API with a clear experimental stability statement.
 
 Prefer a migration period for other user-visible changes.
-Classify an ambiguous user-impact decision as `NEEDS_DISCUSSION`.
+Report an ambiguous user-impact decision as a `Question` for the human reviewer.
 
 ## Deprecation patterns
 
@@ -277,5 +277,5 @@ Verify old behavior in source, documentation, or a focused test.
 4. Does public documentation describe the change?
 5. Are public callers known and tested?
 
-Return `NEEDS_DISCUSSION` when evidence cannot settle an intentional compatibility decision.
+Report a `Question` when evidence cannot settle an intentional compatibility decision.
 State the decision, affected users, evidence, and migration choices.

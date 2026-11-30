@@ -3122,7 +3122,7 @@ public:
 // Applies a shrinkage function where:
 // - If x > lambda, returns x - lambda
 // - If x < -lambda, returns x + lambda
-// - Otherwise, returns 0
+// - Otherwise (except NaN), returns 0
 namespace {
 class DecomposeAtenSoftshrinkOp : public OpRewritePattern<AtenSoftshrinkOp> {
 public:
@@ -3139,10 +3139,14 @@ public:
                                          "result should have dtype and size");
     }
 
+    // lambd is a Scalar, so it can be an int constant too.
     double lambd;
-    if (!matchPattern(lambdValue, m_TorchConstantFloat(&lambd))) {
+    int64_t lambdInt;
+    if (matchPattern(lambdValue, m_TorchConstantInt(&lambdInt))) {
+      lambd = static_cast<double>(lambdInt);
+    } else if (!matchPattern(lambdValue, m_TorchConstantFloat(&lambd))) {
       return rewriter.notifyMatchFailure(
-          op, "expected lambd to be a constant float");
+          op, "expected lambd to be a constant number");
     }
 
     Value zero =
@@ -3158,20 +3162,30 @@ public:
     auto boolResType =
         resTy.getWithSizesAndDtype(resTy.getSizes(), rewriter.getI1Type());
 
+    // PyTorch: x > lambd ? x - lambd : (x < -lambd ? x + lambd : x * 0). Zero
+    // only the dead zone [-lambd, lambd]: a NaN fails both compares and takes
+    // the x + lambd branch, so it stays NaN. The previous form returned
+    // x - lambd for x < -lambd and sent NaN to 0.
+    // TODO: The dead-zone mask uses `le`, which neuronx-cc can miscompile for
+    // NaN (NCC-9739), as in DecomposeAtenHardshrinkOp below.
+    Value geNeg =
+        AtenGeScalarOp::create(rewriter, loc, boolResType, self, neglambd);
+    Value lePos =
+        AtenLeScalarOp::create(rewriter, loc, boolResType, self, poslambd);
+    Value inRange =
+        AtenLogicalAndOp::create(rewriter, loc, boolResType, geNeg, lePos);
     Value posMask =
         AtenGtScalarOp::create(rewriter, loc, boolResType, self, poslambd);
-    Value negMask =
-        AtenLtScalarOp::create(rewriter, loc, boolResType, self, neglambd);
 
     Value posValue = AtenSubScalarOp::create(rewriter, loc, resTy, self,
                                              poslambd, constOneFloat);
     Value negValue = AtenAddScalarOp::create(rewriter, loc, resTy, self,
-                                             neglambd, constOneFloat);
+                                             poslambd, constOneFloat);
 
-    Value result = AtenWhereScalarOtherOp::create(rewriter, loc, resTy, posMask,
-                                                  posValue, zero);
-    result = AtenWhereSelfOp::create(rewriter, loc, resTy, negMask, negValue,
-                                     result);
+    Value shrunk = AtenWhereSelfOp::create(rewriter, loc, resTy, posMask,
+                                           posValue, negValue);
+    Value result = AtenWhereScalarSelfOp::create(rewriter, loc, resTy, inRange,
+                                                 zero, shrunk);
 
     rewriter.replaceOp(op, result);
     return success();
@@ -3181,9 +3195,8 @@ public:
 
 // HardShrink(x, lambda) function:
 // Applies a shrinkage function where:
-// - If x > lambda, returns x
-// - If x < -lambda, returns x
-// - Otherwise, returns 0
+// - If -lambda <= x <= lambda, returns 0
+// - Otherwise (including NaN), returns x
 namespace {
 class DecomposeAtenHardshrinkOp : public OpRewritePattern<AtenHardshrinkOp> {
 public:
@@ -3216,15 +3229,22 @@ public:
     auto boolResType =
         resTy.getWithSizesAndDtype(resTy.getSizes(), rewriter.getI1Type());
 
-    Value posMask =
-        AtenGtScalarOp::create(rewriter, loc, boolResType, self, poslambd);
-    Value negMask =
-        AtenLtScalarOp::create(rewriter, loc, boolResType, self, neglambd);
+    // PyTorch: (x >= -lambd && x <= lambd) ? 0 : x. A NaN fails both
+    // compares, so it passes through unchanged. The previous form,
+    // where(x > lambd, x, where(x < -lambd, x, 0)), sent NaN to 0.
+    // TODO: This mask uses `le`, which neuronx-cc can miscompile for NaN
+    // (NCC-9739). It is correct now (see
+    // test_hardshrink_nan_inf_boundary_matches_cpu). Use the gt/lt/isnan form,
+    // as hardshrink_backward_decomposition does, if that test fails.
+    Value geNeg =
+        AtenGeScalarOp::create(rewriter, loc, boolResType, self, neglambd);
+    Value lePos =
+        AtenLeScalarOp::create(rewriter, loc, boolResType, self, poslambd);
+    Value inRange =
+        AtenLogicalAndOp::create(rewriter, loc, boolResType, geNeg, lePos);
 
-    Value result = AtenWhereScalarOtherOp::create(rewriter, loc, resTy, posMask,
-                                                  self, zero);
-    result =
-        AtenWhereSelfOp::create(rewriter, loc, resTy, negMask, self, result);
+    Value result = AtenWhereScalarSelfOp::create(rewriter, loc, resTy, inRange,
+                                                 zero, self);
 
     rewriter.replaceOp(op, result);
     return success();
@@ -4100,7 +4120,7 @@ public:
 };
 } // namespace
 
-// LeakyReluBackward = max(0,grad) + negative_slope * min(0,x)
+// LeakyReluBackward = grad_output * (self > 0 ? 1 : negative_slope)
 namespace {
 class DecomposeAtenLeakyReluBackwardOp
     : public OpRewritePattern<AtenLeakyReluBackwardOp> {
@@ -4112,32 +4132,55 @@ public:
     Value gradOutput = op.getGradOutput();
     Value input = op.getSelf();
     Value negativeSlope = op.getNegativeSlope();
-    auto resType = cast<BaseTensorType>(op.getType());
+
+    auto resType = dyn_cast<ValueTensorType>(op.getType());
+    if (!resType)
+      return rewriter.notifyMatchFailure(op, "result should be a value tensor");
     if (!resType.hasDtype()) {
       return rewriter.notifyMatchFailure(op, "result should have dtype");
     }
 
-    bool selfIsResult = false;
-    if (!matchPattern(op.getSelfIsResult(),
-                      m_TorchConstantBool(&selfIsResult)) ||
-        selfIsResult)
+    // With self_is_result, the mask on self is right only for slope >= 0.
+    bool selfIsResult;
+    if (!matchPattern(op.getSelfIsResult(), m_TorchConstantBool(&selfIsResult)))
+      return rewriter.notifyMatchFailure(op,
+                                         "self_is_result should be constant");
+    double constSlope;
+    if (selfIsResult &&
+        !(matchPattern(negativeSlope, m_TorchConstantFloat(&constSlope)) &&
+          constSlope >= 0.0))
       return rewriter.notifyMatchFailure(
-          op, "unimplemented: self_is_result should be false");
+          op, "self_is_result needs a constant negative_slope >= 0");
 
-    Value constantZero =
-        ConstantIntOp::create(rewriter, loc, rewriter.getI64IntegerAttr(0));
-    Value constantOne =
-        ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(1.0));
-    Value zeroTensor = createRank0Tensor(rewriter, loc, resType, constantZero);
-    Value positiveOutput =
-        AtenMaximumOp::create(rewriter, loc, resType, zeroTensor, gradOutput);
-    Value negativeOutput =
-        AtenMinimumOp::create(rewriter, loc, resType, zeroTensor, input);
-    Value scaledNegativeOutput = AtenMulScalarOp::create(
-        rewriter, loc, resType, negativeOutput, negativeSlope);
-    Value leakyReluBackwardOutput =
-        AtenAddTensorOp::create(rewriter, loc, resType, positiveOutput,
-                                scaledNegativeOutput, constantOne);
+    // The op broadcasts, so type each intermediate from its own operand.
+    auto inputType = cast<ValueTensorType>(input.getType());
+    auto gradType = cast<ValueTensorType>(gradOutput.getType());
+    auto boolTensorType = rewriter.getType<ValueTensorType>(
+        inputType.getOptionalSizes(), rewriter.getI1Type());
+    Value zero =
+        ConstantFloatOp::create(rewriter, loc, rewriter.getF64FloatAttr(0.0));
+    Value positiveMask =
+        AtenGtScalarOp::create(rewriter, loc, boolTensorType, input, zero);
+    // f16/bf16: compute in f32 and round once, as PyTorch does. This also
+    // avoids a neuronx-cc failure on a bf16 select with slope 0.
+    Type gradDtype = gradType.getOptionalDtype();
+    bool widen =
+        isa_and_nonnull<mlir::Float16Type, mlir::BFloat16Type>(gradDtype) &&
+        gradType.hasSizes() && resType.hasSizes();
+    Value grad = widen ? convertTensorToDtype(rewriter, loc, gradOutput,
+                                              rewriter.getF32Type())
+                       : gradOutput;
+    Value scaledGrad = AtenMulScalarOp::create(rewriter, loc, grad.getType(),
+                                               grad, negativeSlope);
+    Type outType =
+        widen ? resType.getWithSizesAndDtype(resType.getOptionalSizes(),
+                                             rewriter.getF32Type())
+              : Type(resType);
+    Value leakyReluBackwardOutput = AtenWhereSelfOp::create(
+        rewriter, loc, outType, positiveMask, grad, scaledGrad);
+    if (widen)
+      leakyReluBackwardOutput = convertTensorToDtype(
+          rewriter, loc, leakyReluBackwardOutput, resType.getDtype());
 
     rewriter.replaceOp(op, leakyReluBackwardOutput);
     return success();
@@ -4856,7 +4899,20 @@ public:
             op, "unimplemented: dim must be constant");
 
       cstDim = toPositiveDim(cstDim, rank);
-      output = imitateRoll(output, shifts[k], dim, cstDim);
+      // Normalize a constant shift into [0, dimSize). A shift with an
+      // absolute value of dimSize or more makes out-of-bound slices.
+      Value shift = shifts[k];
+      int64_t cstShift;
+      int64_t dimSize = selfTy.getSizes()[cstDim];
+      if (matchPattern(shift, m_TorchConstantInt(&cstShift)) &&
+          dimSize != kUnknownSize && dimSize > 0) {
+        cstShift = ((cstShift % dimSize) + dimSize) % dimSize;
+        if (cstShift == 0)
+          continue;
+        shift = Torch::ConstantIntOp::create(
+            rewriter, loc, rewriter.getI64IntegerAttr(cstShift));
+      }
+      output = imitateRoll(output, shift, dim, cstDim);
     }
     rewriter.replaceOp(op, output);
     return success();
@@ -12962,17 +13018,29 @@ public:
       return rewriter.notifyMatchFailure(op,
                                          "requires input is tensor with sizes");
     }
+    if (!selfType.hasDtype())
+      return rewriter.notifyMatchFailure(op, "requires input with a dtype");
 
     Value threshold = op.getThreshold();
     Value value = op.getValue();
 
-    auto comOp =
-        AtenGtScalarOp::create(rewriter, loc,
-                               selfType.getWithSizesAndDtype(
-                                   selfType.getSizes(), rewriter.getI1Type()),
-                               self, threshold);
+    auto boolType = selfType.getWithSizesAndDtype(selfType.getSizes(),
+                                                  rewriter.getI1Type());
 
-    rewriter.replaceOpWithNewOp<AtenWhereScalarOtherOp>(op, op.getType(), comOp,
+    // PyTorch: x <= threshold ? value : x, so a NaN keeps x. Comparing with
+    // `gt` alone is false for NaN and would replace it with `value`, so OR in
+    // an explicit isnan. The equivalent `le` form is not used: neuronx-cc
+    // miscompiles a NaN through `select(le(x, th), v, x)` (NCC-9739). The
+    // Python threshold_backward decomposition has the same workaround.
+    // TODO: Use the le form once the compiler is fixed (NCC-9739).
+    Value keep =
+        AtenGtScalarOp::create(rewriter, loc, boolType, self, threshold);
+    if (isa<mlir::FloatType>(selfType.getDtype())) {
+      Value isNan = AtenIsnanOp::create(rewriter, loc, boolType, self);
+      keep = AtenLogicalOrOp::create(rewriter, loc, boolType, isNan, keep);
+    }
+
+    rewriter.replaceOpWithNewOp<AtenWhereScalarOtherOp>(op, op.getType(), keep,
                                                         self, value);
     return success();
   }

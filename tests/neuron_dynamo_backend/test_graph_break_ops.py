@@ -237,6 +237,14 @@ class TestTensorMethodBreaks:
 class TestBackendScoping:
     """Nothing breaks unless the traced frame is bound for backend="neuron"."""
 
+    @pytest.mark.parametrize("as_callable", [False, True])
+    def test_break_for_the_neuron_backend(self, registry, as_callable):
+        backend = dynamo.lookup_backend("neuron") if as_callable else "neuron"
+        x = torch.randn(2, LIMIT + 1)
+        dynamo.reset()
+        with pytest.raises(dynamo.exc.Unsupported, match="Neuron"):
+            torch.compile(lambda t: torch.argsort(t) + 1, backend=backend, fullgraph=True)(x)
+
     def test_no_break_for_a_non_neuron_backend(self, registry):
         x = torch.randn(2, LIMIT + 1)
         out, backend = _run(lambda t: torch.sort(t)[0] * 2.0, x)
@@ -299,6 +307,80 @@ class TestShouldBreak:
         """A sorted dimension of exactly SORT_SIZE_LIMIT compiles."""
         assert gb._sort_dim_supported(torch.randn(2, LIMIT), -1)
         assert not gb._sort_dim_supported(torch.randn(2, LIMIT + 1), -1)
+
+
+class TestDeviceSortPredicates:
+    """The device sort keeps long sorts in the graph. These use the production entries."""
+
+    @pytest.fixture
+    def production(self, monkeypatch):
+        by_fn = dict(gb.CONDITIONAL_TARGET_OPS)
+        monkeypatch.setattr(gb, "_BY_FN", by_fn)
+        monkeypatch.setattr(gb, "_BY_METHOD", {op.name: op for op in by_fn.values()})
+        monkeypatch.setattr(gb, "_is_neuron_compile", lambda tx=None: True)
+
+    @pytest.mark.parametrize(
+        "n, k, fits",
+        [
+            (LIMIT, LIMIT - 1, True),
+            (LIMIT, LIMIT, False),
+            (4 * LIMIT, 4096, True),
+            (4 * LIMIT, 4097, False),
+            (151936, 1024, True),  # chunks of 9496 (a divisor of n), 16 parts
+            (151936, 1025, False),  # k rounds up to 1032
+            (16411, 8, False),  # prime n: no equal chunks
+            (131071, 8, False),  # 2**17 - 1 is prime too
+            (20000, 8, True),
+            (32 * LIMIT, 512, True),
+            (32 * LIMIT, 513, False),
+        ],
+    )
+    def test_compiler_topk_bound(self, n, k, fits):
+        assert gb.compiler_topk_fits(n, k) is fits
+
+    def test_topk_predicate(self):
+        from torch_neuronx.python_ops import device_sort
+
+        x = torch.empty(4 * LIMIT, device="meta")
+        assert gb._topk_k_supported(x, 4097)
+        assert gb._topk_k_supported(x.to(torch.int64), 4097)  # low words on the device sort
+        big = torch.empty(2, device_sort.max_numel(), dtype=torch.int64, device="meta")
+        assert not gb._topk_k_supported(big, 5)
+        assert gb._topk_k_supported(x.to(torch.int16), 4096)
+        assert not gb._topk_k_supported(torch.empty(2, 4 * LIMIT, device="meta"), 4097)
+        assert gb._topk_k_supported(None, LIMIT - 1)
+        assert not gb._topk_k_supported(None, LIMIT)
+
+    def test_long_float_sort_stays_in_graph(self, production):
+        _run(lambda t: torch.sort(t)[0] + 1, torch.randn(LIMIT + 1))
+        assert _breaks() == 0
+
+    def test_argsort_of_topk_indices_stays_in_graph(self, production):
+        logits = torch.randn(4096, 64)
+        _run(lambda lg: torch.argsort(torch.topk(lg, 8)[1].view(-1), stable=True) + 1, logits)
+        assert _breaks() == 0
+
+    def test_int64_sorts_stay_in_graph(self, production):
+        """int64 keys sort on their low words, whatever their source."""
+        x = torch.randint(0, 64, (4096, 8))
+        for fn in (
+            lambda t: torch.argsort(t.view(-1) + 1) + 1,
+            lambda t: torch.sort(t.view(-1))[1] + 1,
+            lambda t: torch.msort(t) + 1,
+        ):
+            _run(fn, x)
+            assert _breaks() == 0
+
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+    def test_msort_past_max_numel_breaks(self, production, dtype):
+        n = 1 << 20  # past max_numel() at LNC1 and LNC2
+        _run(lambda t: torch.msort(t) + 1, torch.randint(0, 64, (n, 2), dtype=dtype))
+        assert _breaks() >= 1
+
+    def test_kill_switch_restores_the_break(self, production, monkeypatch):
+        monkeypatch.setenv("TORCH_NEURONX_DEVICE_SORT", "0")
+        _run(lambda t: torch.sort(t)[0] + 1, torch.randn(LIMIT + 1))
+        assert _breaks() >= 1
 
 
 class TestRegistryMerge:

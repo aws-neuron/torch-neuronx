@@ -3,8 +3,11 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -29,6 +32,10 @@
 #include "torch_neuronx/csrc/core/rdma/RdmaManager.h"
 #include "torch_neuronx/csrc/core/runtime/NRTUtils.h"
 #include "torch_neuronx/csrc/core/streams/StreamConfig.h"
+#include "torch_neuronx/csrc/core/streams/StreamImpl.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
+#include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
+#include "torch_neuronx/csrc/core/utils/PackedInt64Utils.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
 #include "torch_neuronx/csrc/distributed/DistributedUtils.h"
 #include "torch_neuronx/csrc/distributed/DynamicCollectiveTiling.h"
@@ -66,8 +73,19 @@ NeuronBackend::NeuronBackend(const c10::intrusive_ptr<c10d::Store>& store,
     global_world_size_ = size;
   }
   // Cache global rank for RDMA P2P key indexing (rdma_ep_<global>,
-  // rdma_<src>_<dst>_<tag>_<seq>). See send/recv overrides.
+  // rdma_slot_<owner>_<writer>_<tag>). See send/recv overrides.
   global_rank_ = group_ranks_[rank];
+  // The watchdog fails the Work at the process group timeout, but only the stall
+  // detector fails the stream.
+  const auto stall_timeout =
+      at::neuron::NeuronResourceManager::Instance().GetOperationExecutionEngine().GetStallTimeout();
+  if (global_rank_ == 0 && stall_timeout > std::chrono::milliseconds::zero() &&
+      options->timeout > std::chrono::milliseconds::zero() && options->timeout < stall_timeout) {
+    TORCH_WARN_ONCE(
+        "The process group timeout is shorter than the stall timeout. A collective Work times out "
+        "first, but its stream fails only at the stall timeout. Set TORCH_NEURONX_STALL_TIMEOUT to "
+        "the process group timeout or less to fail the stream sooner.");
+  }
   watchdog_.start();
 }
 
@@ -194,6 +212,34 @@ bool UseNkiAllToAllV() {
   return env == nullptr || std::string(env) == "1";
 }
 
+// Neuron stores int64 at full width, as two int32 words. A collective that only moves data
+// can send both words, so all 64 bits arrive. A reduction still computes on the low 32 bits.
+bool MovesDataOnly(c10d::OpType op_type) {
+  return op_type == c10d::OpType::ALLGATHER || op_type == c10d::OpType::ALLTOALL;
+}
+
+// Replace each int64 device tensor with its int32 [..., 2] view of the same storage.
+// A 0-d tensor becomes [1, 2], so that dim 0 still counts elements. A non-contiguous tensor
+// moves through a contiguous copy, because the non-contiguous transforms keep only the low
+// words. Returns the (original, contiguous copy) pairs, so the caller can copy outputs back.
+std::vector<std::pair<at::Tensor, at::Tensor>> UseInt64Words(std::vector<at::Tensor>& tensors) {
+  std::vector<std::pair<at::Tensor, at::Tensor>> copies;
+  for (auto& t : tensors) {
+    if (!t.defined() || t.scalar_type() != c10::ScalarType::Long || t.numel() == 0 ||
+        !t.is_privateuseone()) {
+      continue;
+    }
+    at::Tensor dense = t;
+    if (!t.is_contiguous()) {
+      dense = t.contiguous();
+      copies.emplace_back(t, dense);
+    }
+    auto words = torch_neuronx::packed_int64::physical_view(dense);
+    t = dense.dim() == 0 ? words.reshape({1, 2}) : words;
+  }
+  return copies;
+}
+
 }  // namespace
 
 namespace torch_neuronx {
@@ -208,6 +254,11 @@ void NeuronBackend::SubmitInNeffCollective(c10d::OpType op_type,
   const std::vector<at::Tensor> original_outputs = outputs;
   std::vector<at::Tensor> working_inputs = inputs;
   std::vector<at::Tensor> working_outputs = outputs;
+  std::vector<std::pair<at::Tensor, at::Tensor>> int64_output_copies;
+  if (MovesDataOnly(op_type)) {
+    UseInt64Words(working_inputs);
+    int64_output_copies = UseInt64Words(working_outputs);
+  }
   const bool inputs_downcasted = dispatch::DowncastTensorList(working_inputs);
   const bool outputs_downcasted = dispatch::DowncastTensorList(working_outputs);
   (void)inputs_downcasted;  // Input downcast is permanent for this call; no copy-back.
@@ -255,6 +306,8 @@ void NeuronBackend::SubmitInNeffCollective(c10d::OpType op_type,
   auto [output_refs, output_contexts] =
       torch_neuronx::PrepareKernelTensors(output_transform_result.final_outputs);
 
+  // The kernel and its compile key read several settings. Compare environ one time for the op.
+  std::optional<at::neuron::utils::EnvironmentScope> environment_scope(std::in_place);
   auto xla_kernel = std::make_unique<at::neuron::XLACompilableKernelExecution>(
       op_str, std::move(input_refs), std::move(output_refs), input_contexts, output_contexts,
       entry->neff_cache_key, entry->stablehlo_bytes, /*has_collectives=*/true, device_id);
@@ -269,6 +322,7 @@ void NeuronBackend::SubmitInNeffCollective(c10d::OpType op_type,
   auto context = std::make_unique<at::neuron::OperationContext>(std::move(xla_kernel), "");
   auto stream = at::neuron::getCurrentNeuronStream();
   at::neuron::SubmitOperationContext(stream, std::move(context));
+  environment_scope.reset();
 
   // Epilogue-unsupported / kill-switch fallback: scatter the staged contiguous
   // output back into the caller's original (non-contiguous) tensor. Skipped when
@@ -295,10 +349,16 @@ void NeuronBackend::SubmitInNeffCollective(c10d::OpType op_type,
       if (!orig.defined()) continue;
       if (i >= working_outputs.size() || !working_outputs[i].defined()) continue;
       if (orig.scalar_type() == working_outputs[i].scalar_type()) continue;
+      // Narrow ints cast back through the host; see DowncastTensorList.
+      const auto& result = dispatch::IsNarrowInt(orig.scalar_type())
+                               ? dispatch::CastViaHost(working_outputs[i], orig.scalar_type())
+                               : working_outputs[i];
       dispatch::CopyBackToOriginal(
-          orig, working_outputs[i],
-          std::string("SubmitInNeffCollective upcast idx=") + std::to_string(i));
+          orig, result, std::string("SubmitInNeffCollective upcast idx=") + std::to_string(i));
     }
+  }
+  for (auto& [orig, dense] : int64_output_copies) {
+    dispatch::CopyBackToOriginal(orig, dense, "SubmitInNeffCollective int64 copy-back");
   }
 }
 
@@ -310,6 +370,11 @@ void NeuronBackend::SubmitHostCCCollective(c10d::OpType op_type,
   const std::vector<at::Tensor> original_outputs = outputs;
   std::vector<at::Tensor> working_inputs = inputs;
   std::vector<at::Tensor> working_outputs = outputs;
+  std::vector<std::pair<at::Tensor, at::Tensor>> int64_output_copies;
+  if (MovesDataOnly(op_type)) {
+    UseInt64Words(working_inputs);
+    int64_output_copies = UseInt64Words(working_outputs);
+  }
   const bool inputs_downcasted = dispatch::DowncastTensorList(working_inputs);
   const bool outputs_downcasted = dispatch::DowncastTensorList(working_outputs);
   (void)inputs_downcasted;
@@ -354,10 +419,16 @@ void NeuronBackend::SubmitHostCCCollective(c10d::OpType op_type,
       if (!orig.defined()) continue;
       if (i >= working_outputs.size() || !working_outputs[i].defined()) continue;
       if (orig.scalar_type() == working_outputs[i].scalar_type()) continue;
+      // Narrow ints cast back through the host; see DowncastTensorList.
+      const auto& result = dispatch::IsNarrowInt(orig.scalar_type())
+                               ? dispatch::CastViaHost(working_outputs[i], orig.scalar_type())
+                               : working_outputs[i];
       dispatch::CopyBackToOriginal(
-          orig, working_outputs[i],
-          std::string("SubmitHostCCCollective upcast idx=") + std::to_string(i));
+          orig, result, std::string("SubmitHostCCCollective upcast idx=") + std::to_string(i));
     }
+  }
+  for (auto& [orig, dense] : int64_output_copies) {
+    dispatch::CopyBackToOriginal(orig, dense, "SubmitHostCCCollective int64 copy-back");
   }
 }
 
@@ -389,80 +460,307 @@ c10::intrusive_ptr<c10d::Store> UnwrapToRootStore(c10::intrusive_ptr<c10d::Store
   return s;
 }
 
-// Submit an RDMA P2P batch as a kHost op. efa-direct has no usable CQ wait fd,
-// so completions are busy-polled; running the whole exchange (PrepareBatch plus
-// the DrainAndPending poll loop) on the HostWorkerPool keeps both the network
-// round-trip and the spin off the engine RuntimeWorker.
+// An RDMA P2P batch is submitted as a kHost op that only posts the transfers. efa-direct
+// has no usable CQ wait fd, so completions are busy-polled; running the whole exchange
+// (the descriptor exchange plus the completion poll) on the HostWorkerPool keeps both
+// the network round-trip and the spin off the engine RuntimeWorker. The batch
+// stays registered in RdmaManager and the HostWorkerPool's progress callback
+// (ProgressIdle) finishes and finalizes it. The post op deliberately does not block,
+// enabling device compute to overlap with inflight transfers and host ops to proceed
+// without being stuck behind a poll. As a result, no stream position marks completion:
+// nothing on the stream retires when the transfer lands. With streams, the Work arms its
+// end event at submit instead, and the batch's completion hook
+// (NeuronP2PWork::FinalizeBatchWork) signals it from the CQ. A consumer stream can then
+// wait on the event.
 //
 // A single host worker (static_assert below) is load-bearing: RdmaManager's
 // mutable state (av_cache_, seq_counters_, registered_memory_, send_contexts_,
-// completed_recv_ids_, libfabric handles) is then touched by one thread and
-// needs no lock. findTensor (in PrepareBatch) is safe off the engine because the
-// producing AllocBind is ordered before this op's enqueue (per-stream FIFO, or
-// the caller's event/wait cross-stream) and Submit→WorkerLoop is a
-// release/acquire edge, so the bind happens-before the read; NeuronWork holds
-// the tensor's ref until the op retires, so it stays alive across the transfer.
+// completed_recv_ids_, batches_, libfabric handles) is then touched by one thread
+// and needs no lock, including the progress callback which runs on that same
+// worker. findTensor (in AdmitBatch) is safe off the engine because the producing
+// AllocBind is ordered before this op's enqueue (per-stream FIFO, or the caller's
+// event/wait cross-stream) and Submit→WorkerLoop is a release/acquire edge, so the
+// bind happens-before the read. The batch keeps the tensors alive, not the Work: the
+// batch outlives the op that submitted it.
 static_assert(at::neuron::kHostWorkerThreads == 1,
               "RDMA P2P relies on a single-threaded host pool to serialize RdmaManager's "
               "unguarded state; add locking before allowing >1 host worker.");
-void SubmitP2POp(std::vector<::neuron::P2PEntry> entries, int device_idx, int64_t timeout_ms) {
-  auto entries_owned = std::make_shared<std::vector<::neuron::P2PEntry>>(std::move(entries));
-  const auto timeout = std::chrono::milliseconds(timeout_ms);
+// Work for one P2P batch. The submit path only post the transfers; they are
+// completed asynchronously by RdmaManager::ProgressIdle on the host worker.
+//
+// c10d requires a Work to finish without calling wait(), so isCompleted() reads
+// the BatchStatus that the progress pass publishes to determine completion.
+// As a result, no host op ever blocks waiting for a peer.
+//
+// With streams, the post op runs on a dedicated P2P stream, the end event is armed at
+// submit, and the completion hook signals it from the CQ. synchronize() then enqueues an
+// event_wait that parks only the consumer stream, so the CPU keeps its run-ahead. Without
+// streams there is no P2P stream, so wait() blocks the CPU instead.
+//
+// A failed batch completes the end event with its error. As for any failed producer, this
+// fails each stream that waits on the event, because the data never arrives.
+class NeuronP2PWork : public NeuronWork {
+ public:
+  NeuronP2PWork(std::shared_ptr<::neuron::RdmaManager::BatchStatus> status,
+                const std::string& pg_uid, const std::string& pg_desc, at::Device device, int rank,
+                const std::string& op_type, uint64_t seq_num, std::vector<at::Tensor> outputs,
+                bool enable_timing, int64_t timeout_ms, at::neuron::NeuronStream* stream)
+      // A stream wait orders the consumer and keeps the CPU run-ahead, so prefer it. It
+      // needs the transfer on a P2P stream: on the caller's own stream the event_wait sits
+      // at the head of one FIFO and blocks work that does not need the transfer.
+      //
+      // Without streams there is no P2P stream, so fall back to blocking_wait. wait() then
+      // spins on isCompleted(), and a device op the caller enqueues after wait() still
+      // cannot touch the buffers early.
+      : NeuronWork(pg_uid, pg_desc, device, rank, op_type, seq_num, std::move(outputs),
+                   enable_timing, timeout_ms, stream,
+                   /*blocking_wait=*/!at::neuron::config::AreStreamsEnabled()),
+        status_(std::move(status)) {}
 
-  // Host closure: PrepareBatch once (resolve VAs, exchange descriptors via the
-  // Store, post fi_writedata), then poll DrainAndPending until every entry
-  // completes. efa-direct gives the receiver no fabric event when a sender dies,
-  // so a per-batch deadline (armed on the first pending poll; timeout == 0
-  // disables it) bounds the poll. On expiry it throws: the WorkerLoop try/catch
-  // still fires AdvanceHostCompletion so a gated device op unblocks, and the
-  // error surfaces at the next Synchronize. In-flight SendContexts are left in
-  // the pool on throw — libfabric may still deliver their completions (carrying
-  // SendContext* as op_context), so freeing here would be a use-after-free; they
-  // are reclaimed in ~RdmaManager.
-  at::neuron::HostKernelExecution::HostFn drain_fn =
-      [entries_owned, timeout](const std::vector<at::neuron::TensorDataRef>&,
-                               const std::vector<at::neuron::TensorDataRef>&) {
-        auto& mgr = ::neuron::RdmaManager::Instance();
-        // Pass the batch timeout: the mailbox descriptor exchange inside
-        // PrepareBatch polls for peer writes and must be bounded too (a dead peer
-        // never writes its descriptor), not just the data-drain loop below.
-        mgr.PrepareBatch(*entries_owned,
-                         timeout.count());  // idempotent; early-returns once prepared
-        std::optional<std::chrono::steady_clock::time_point> deadline;
-        while (true) {
-          if (!mgr.DrainAndPending(*entries_owned)) return;  // all entries done
-          if (timeout.count() > 0) {
-            if (!deadline) deadline = std::chrono::steady_clock::now() + timeout;
-            if (std::chrono::steady_clock::now() > *deadline) {
-              // Name the unfinished transfers so a cross-rank hang is
-              // diagnosable without re-running with traces.
-              std::string stuck;
-              for (const auto& e : *entries_owned) {
-                bool unfinished = (e.kind == ::neuron::P2PEntry::Kind::kRecv)
-                                      ? !e.recv_consumed
-                                      : (e.send_ctx != nullptr);
-                if (!unfinished) continue;
-                if (!stuck.empty()) stuck += ", ";
-                stuck += (e.kind == ::neuron::P2PEntry::Kind::kRecv ? "recv<-" : "send->") +
-                         std::to_string(e.peer) + " tag=" + std::to_string(e.tag);
-              }
-              throw std::runtime_error("RDMA P2P timeout after " + std::to_string(timeout.count()) +
-                                       "ms; unfinished transfers [" + stuck +
-                                       "] (peer may have failed)");
-            }
-          }
-          // No CQ wait fd on efa-direct; yield to avoid a 100% hot spin.
-          std::this_thread::yield();
-        }
-      };
+  // wait() reports a failure: it throws, or the failed end event fails the stream that
+  // waits on it. So a later P2P sync does not report the failure again.
+  bool wait(std::chrono::milliseconds timeout = kNoTimeout) override {
+    reported_.store(true, std::memory_order_relaxed);
+    const bool result = NeuronWork::wait(timeout);
+    // A blocking wait() returns after FinalizeBatchWork stashed the batch tensors. Release
+    // them on this thread, so that a waited send frees its tensor.
+    unstashTensors();
+    return result;
+  }
 
-  auto kernel = std::make_unique<at::neuron::HostKernelExecution>(
-      "p2p::batch", std::vector<at::neuron::TensorDataRef>{},
-      std::vector<at::neuron::TensorDataRef>{}, std::move(drain_fn), device_idx);
+  // Poll like a blocking wait(). Stop early on a failed P2P stream: P2PPostGuard finalizes
+  // a dropped post op only when the engine releases it.
+  void WaitFinished() {
+    auto* impl = getStream().get_stream_impl();
+    while (!isCompleted() && !(impl != nullptr && impl->IsFailed())) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
 
-  auto context = std::make_unique<at::neuron::OperationContext>(std::move(kernel), "");
-  auto stream = at::neuron::getCurrentNeuronStream(device_idx);
-  at::neuron::SubmitOperationContext(stream, std::move(context));
+  // Return the failure once, and only if no wait() reported it.
+  std::exception_ptr ClaimUnreportedFailure() {
+    auto eptr = exception();
+    if (!eptr || reported_.exchange(true, std::memory_order_relaxed)) return nullptr;
+    return eptr;
+  }
+
+  // A sync has nothing left to wait for or to report.
+  bool IsSettled() {
+    return isCompleted() && (!exception() || reported_.load(std::memory_order_relaxed));
+  }
+
+  // Create the future and arm the end event. At submit the transfers are only posted, so
+  // no stream position marks their completion: arm_off_stream() enqueues no signal op, so
+  // query() reports pending and synchronize() enqueues an event_wait that the scheduler
+  // parks. FinalizeBatchWork signals it from the CQ.
+  //
+  // Arm only with a P2P stream. On the caller's own stream the wait would be a false
+  // dependency for everything behind it, and blocking_wait already orders that case.
+  void recordEndEvent(at::neuron::NeuronStream* stream = nullptr,
+                      bool /*async_op*/ = true) override {
+    auto& s = (stream != nullptr) ? *stream : const_cast<at::neuron::NeuronStream&>(getStream());
+    if (at::neuron::config::AreStreamsEnabled()) {
+      getEndEvent().arm_off_stream();
+    }
+    // Device-less, so completing it later records no stream event.
+    CreateFuture(s, /*device_aware=*/false);
+  }
+
+  // Completion callback for RdmaManager, run when the batch is finalized and before
+  // marked done: a deterministic point on the host worker, rather than
+  // whichever thread polls first.
+  //
+  // The watchdog completes the future in handleCompletion(), not this hook. The then()
+  // callbacks then run on the watchdog thread, so a slow callback or one that waits for the
+  // GIL does not stop RDMA progress and every host op. wait() and isCompleted() do not use
+  // the future.
+  void FinalizeBatchWork(const std::string& error, std::vector<at::Tensor> tensors) {
+    // Move the batch tensors to the stash before completion is visible. Then wait() or the
+    // watchdog releases them, not the host worker. A release can take the GIL, and that stops
+    // RDMA progress. If the watchdog timed out this Work, the host worker releases them.
+    // Clear the local refs now: after the publish below, they can be the last refs.
+    if (StashIfAttached(tensors)) tensors.clear();
+    std::exception_ptr eptr;
+    if (!error.empty()) {
+      eptr = std::make_exception_ptr(std::runtime_error(error));
+      setException(eptr);
+    }
+    // The event releases a parked event_wait, so the exception must be visible first. An
+    // error must signal too, or the consumer stream waits on this event forever and
+    // Drain() never returns.
+    CompleteEndEvent(eptr);
+    // Wake the runtime worker: a parked event_wait registers no completion.
+    at::neuron::NeuronResourceManager::Instance()
+        .GetOperationExecutionEngine()
+        .NotifyExecutionReady();
+  }
+
+  // Done when the batch finalizes, or when the watchdog fails the Work, as in the base
+  // class. The batch holds the tensors until it finalizes either way.
+  bool isCompleted() override {
+    return status_->done.load(std::memory_order_acquire) || exception() != nullptr;
+  }
+
+ protected:
+  // The watchdog can fire before RdmaManager's deadline when both use the process group
+  // timeout, because this Work is created before the batch is admitted. Fail the waiting
+  // streams before checkTimeout() releases the event.
+  void onTimeout() override { CompleteEndEvent(exception()); }
+
+ private:
+  // Only a stream wait parks on the armed event. Without streams, nothing waits on it,
+  // and wait() throws the failure itself.
+  void CompleteEndEvent(std::exception_ptr eptr) {
+    if (eptr && at::neuron::config::AreStreamsEnabled()) {
+      getEndEvent().complete_event_with_error(eptr);
+    } else {
+      getEndEvent().complete_event();
+    }
+  }
+
+  std::shared_ptr<::neuron::RdmaManager::BatchStatus> status_;
+  // Set when wait() or a P2P sync reports the failure.
+  std::atomic<bool> reported_{false};
+};
+
+// P2P Works that a stream sync does not wait for. A finished Work stays until a sync reports
+// its failure. Leaked, so that no Work is destroyed during static teardown.
+struct P2PWorkRegistry {
+  struct Entry {
+    c10::DeviceIndex device;
+    c10::intrusive_ptr<NeuronP2PWork> work;
+  };
+  std::mutex mutex;
+  std::vector<Entry> entries;
+
+  static P2PWorkRegistry& Instance() {
+    static auto* registry = new P2PWorkRegistry();
+    return *registry;
+  }
+
+  // Caller holds mutex.
+  void PruneSettled() {
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const Entry& entry) { return entry.work->IsSettled(); }),
+                  entries.end());
+  }
+};
+
+void TrackP2PWork(c10::DeviceIndex device, c10::intrusive_ptr<NeuronP2PWork> work) {
+  auto& registry = P2PWorkRegistry::Instance();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.PruneSettled();
+  registry.entries.push_back({device, std::move(work)});
+}
+
+// Wait for the tracked Works on one device, or on all devices. Return the first failure that
+// no other path reported.
+std::exception_ptr WaitP2PWorks(std::optional<c10::DeviceIndex> device) {
+  auto& registry = P2PWorkRegistry::Instance();
+  std::vector<c10::intrusive_ptr<NeuronP2PWork>> works;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (const auto& entry : registry.entries) {
+      if (!device || entry.device == *device) works.push_back(entry.work);
+    }
+  }
+  std::exception_ptr first;
+  for (auto& work : works) {
+    work->WaitFinished();
+    // Claim every failure, so that the next sync does not report it again.
+    auto eptr = work->ClaimUnreportedFailure();
+    if (!first) first = eptr;
+  }
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.PruneSettled();
+  return first;
+}
+
+// Finalizes the Work when the post op never runs. SubmitBatch is the only other path that
+// finalizes it. The engine drops a post op on a failed stream or at shutdown, and a throw
+// before the submit leaves no post op.
+struct P2PPostGuard {
+  std::shared_ptr<::neuron::RdmaManager::BatchStatus> status;
+  // Hold the batch tensors until the post op moves them to SubmitBatch.
+  std::vector<at::Tensor> tensors;
+  ::neuron::RdmaManager::CompletionCallback on_complete;
+  at::neuron::StreamImpl* stream = nullptr;
+  bool ran = false;
+
+  void Fail(const std::string& error) noexcept {
+    if (ran) return;
+    ran = true;
+    try {
+      if (on_complete) on_complete(error, std::move(tensors));
+    } catch (...) {
+    }
+    status->error = error;
+    status->done.store(true, std::memory_order_release);
+  }
+
+  ~P2PPostGuard() {
+    if (ran) return;
+    std::string error =
+        "RDMA P2P post op did not run. The P2P stream failed or the engine stopped.";
+    if (auto failure = stream != nullptr ? stream->GetFailure() : nullptr) {
+      try {
+        std::rethrow_exception(failure);
+      } catch (const std::exception& e) {
+        error = e.what();
+      } catch (...) {
+      }
+    }
+    Fail(error);
+  }
+};
+
+// Admit the batch, post whatever is already satisfiable, then return.
+// Anything still waiting on a peer stays registered in RdmaManager
+// and is finished by a later drain's global progress pass.
+void SubmitP2PPost(std::vector<::neuron::P2PEntry> entries, std::vector<at::Tensor> tensors,
+                   std::shared_ptr<::neuron::RdmaManager::BatchStatus> status,
+                   ::neuron::RdmaManager::CompletionCallback on_complete,
+                   const at::neuron::NeuronStream& work_stream, int device_idx,
+                   int64_t timeout_ms) {
+  // Cap the batch deadline at the stall timeout, so a stalled peer fails the batch.
+  const int64_t stall_timeout_ms = at::neuron::NeuronResourceManager::Instance()
+                                       .GetOperationExecutionEngine()
+                                       .GetStallTimeout()
+                                       .count();
+  if (stall_timeout_ms > 0 && (timeout_ms <= 0 || stall_timeout_ms < timeout_ms)) {
+    timeout_ms = stall_timeout_ms;
+  }
+
+  auto guard = std::make_shared<P2PPostGuard>();
+  guard->status = status;
+  guard->tensors = std::move(tensors);
+  guard->on_complete = std::move(on_complete);
+  guard->stream = work_stream.get_stream_impl();
+
+  try {
+    // Order the P2P stream after the caller's stream.
+    work_stream.wait_stream(at::neuron::getCurrentNeuronStream(device_idx));
+
+    at::neuron::HostKernelExecution::HostFn post_fn =
+        [entries = std::move(entries), status, guard, timeout_ms](
+            const std::vector<at::neuron::TensorDataRef>&,
+            const std::vector<at::neuron::TensorDataRef>&) mutable {
+          guard->ran = true;
+          ::neuron::RdmaManager::Instance().SubmitBatch(std::move(entries),
+                                                        std::move(guard->tensors), status,
+                                                        std::move(guard->on_complete), timeout_ms);
+        };
+
+    auto kernel = std::make_unique<at::neuron::HostKernelExecution>(
+        "p2p::post", std::vector<at::neuron::TensorDataRef>{},
+        std::vector<at::neuron::TensorDataRef>{}, std::move(post_fn), device_idx);
+    auto context = std::make_unique<at::neuron::OperationContext>(std::move(kernel), "");
+    at::neuron::SubmitOperationContext(const_cast<at::neuron::NeuronStream&>(work_stream),
+                                       std::move(context));
+  } catch (const std::exception& e) {
+    guard->Fail(e.what());
+    throw;
+  }
 }
 
 // Address a tensor for RDMA as storage base VA + byte offset.
@@ -476,16 +774,81 @@ void SubmitP2POp(std::vector<::neuron::P2PEntry> entries, int device_idx, int64_
           static_cast<size_t>(tensor.storage_offset() * tensor.element_size())};
 }
 
+// Reject a tag that RdmaManager cannot pack before any Work exists. Otherwise the batch
+// fails, and the failure fails each stream that waits on the Work. Check only a remote peer:
+// a same-rank pair in a batch is a local copy and does not use RDMA.
+void ValidateP2PTag(int tag, const char* op) {
+  constexpr int kMaxTag = ::neuron::RdmaManager::kMaxSeqField;
+  TORCH_CHECK(tag >= 0 && tag < kMaxTag, "NeuronBackend::", op, ": tag ", tag,
+              " does not fit in the 20-bit field. Use a tag from 0 to ", kMaxTag - 1, ".");
+}
+
 }  // namespace
+
+// CreateWork for a P2P batch: builds a NeuronP2PWork that will enqueue
+// completion from the BatchStatus that RdmaManager publishes, and whose completion
+// hook records its event when the batch finalizes.
+c10::intrusive_ptr<NeuronWork> NeuronBackend::CreateP2PWork(
+    std::shared_ptr<::neuron::RdmaManager::BatchStatus> status,
+    const std::vector<at::Tensor>& outputs, c10d::OpType op_type, int device_idx,
+    ::neuron::RdmaManager::CompletionCallback* on_complete) {
+  // Every P2P kHost post op runs on the P2P stream. With a separate P2P stream, the caller's
+  // stream does not have to wait for the post to complete on the host worker. Instead, it
+  // gets only the event signal from wait_stream(), which does not hold back later compute.
+  //
+  // One stream per device, not one per call: two batches on the same channel must keep their
+  // submission order, provided by per-stream FIFO.
+  auto stream = at::neuron::NeuronStream::getP2PStream(device_idx);
+  auto work = c10::make_intrusive<NeuronP2PWork>(
+      std::move(status), pg_uid_, getGroupDesc(),
+      at::Device(c10::DeviceType::PrivateUse1, device_idx), rank_, OpTypeToString(op_type),
+      seq_num_.fetch_add(1), outputs, enable_timing_, timeout_ms_, &stream);
+  // A sent tensor is not an output. Pipeline schedules expect a waited send to free its activation.
+  // The watchdog keeps an output alive after wait(). The batch, not the stash, holds the tensors
+  // during the transfer.
+  if (on_complete != nullptr) {
+    *on_complete = [work](const std::string& error, std::vector<at::Tensor> tensors) {
+      work->FinalizeBatchWork(error, std::move(tensors));
+    };
+  }
+  TrackP2PWork(static_cast<c10::DeviceIndex>(device_idx), work);
+  return work;
+}
+
+void SynchronizeP2PWorks(c10::DeviceIndex device_index) {
+  if (device_index < 0) device_index = static_cast<c10::DeviceIndex>(c10_neuron::current_device());
+  if (auto eptr = WaitP2PWorks(device_index)) std::rethrow_exception(eptr);
+}
+
+void DrainP2PWorks(const char* phase) noexcept {
+  try {
+    if (auto eptr = WaitP2PWorks(std::nullopt)) std::rethrow_exception(eptr);
+  } catch (const std::exception& e) {
+    std::cerr << "Warning: P2P drain failed (" << (phase ? phase : "unknown") << "): " << e.what()
+              << std::endl;
+  } catch (...) {
+    std::cerr << "Warning: P2P drain failed (" << (phase ? phase : "unknown") << ")" << std::endl;
+  }
+  // A Work that failed on the watchdog or on its stream can leave its batch registered.
+  // Stop the progress passes, so that none runs while the RdmaManager is destroyed.
+  at::neuron::SetHostProgressFn(nullptr);
+}
 
 void NeuronBackend::EnsureRdmaInit(at::Tensor& /*tensor*/, int /*peer_global*/) {
   // Caller holds p2p_mutex_. Just hand RdmaManager the root store + this PG's
   // global rank once; libfabric init, local-endpoint publish, and peer AV
-  // inserts all run on the host worker thread inside PrepareBatch where we have
+  // inserts all run on the host worker thread inside AdmitBatch where we have
   // a real HBM VA (resolved via findTensor + nrt_tensor_get_va) needed to query
   // NRT for the attached EFA BDF.
   if (rdma_setup_done_) return;
   auto& mgr = ::neuron::RdmaManager::Instance();
+  // Install the host-worker progress hook. P2P transfers are only posted by their
+  // submit op - this is what completes them, so a Work finishes without
+  // calling wait(). Runs on the host worker.
+  at::neuron::SetHostProgressFn(
+      +[]() -> bool { return ::neuron::RdmaManager::Instance().ProgressIdle(); });
+  // The user-facing device syncs wait for P2P Works through this hook.
+  at::neuron::SetOffStreamSyncFn(&SynchronizeP2PWorks);
   auto root = UnwrapToRootStore(store_);
   TORCH_NEURONX_RDMA_INFO("EnsureRdmaInit: pg_uid=", pg_uid_, " global_rank=", global_rank_,
                           " group_size=", group_ranks_.size(), " root_store=", root.get(), " (was ",
@@ -503,6 +866,7 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::send(std::vector<at::Tensor>& tens
   ValidateNeuronDevice(tensors, "send");
 
   const int dst_global = ToGlobal(dstRank);
+  if (dst_global != global_rank_) ValidateP2PTag(tag, "send");
   TORCH_NEURONX_RDMA_INFO(
       "send: pg_uid=", pg_uid_, " self_global=", global_rank_, " dst_group=", dstRank,
       " dst_global=", dst_global, " tag=", tag, " tensor.device=", tensor.device(),
@@ -529,10 +893,15 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::send(std::vector<at::Tensor>& tens
   std::vector<::neuron::P2PEntry> entries{
       MakeP2PEntry(::neuron::P2PEntry::Kind::kSend, tensor, dst_global, tag)};
 
-  auto work = CreateWork(/*outputs=*/{tensor}, /*inputs=*/{tensor}, c10d::OpType::SEND,
-                         /*async_op=*/true);
-  SubmitP2POp(std::move(entries), tensor.device().index(), timeout_ms_);
+  const int device_idx = tensor.device().index();
+  auto status = std::make_shared<::neuron::RdmaManager::BatchStatus>();
+  ::neuron::RdmaManager::CompletionCallback on_complete;
+  auto work = CreateP2PWork(status, /*outputs=*/{}, c10d::OpType::SEND, device_idx, &on_complete);
+  // Create the future before the post op is queued. The host worker can finalize the batch
+  // at once, and it must find the future.
   FinishWork(work, /*async_op=*/true);
+  SubmitP2PPost(std::move(entries), {tensor}, status, std::move(on_complete), work->getStream(),
+                device_idx, timeout_ms_);
   return work;
 }
 
@@ -544,6 +913,7 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::recv(std::vector<at::Tensor>& tens
   ValidateNeuronDevice(tensors, "recv");
 
   const int src_global = ToGlobal(srcRank);
+  if (src_global != global_rank_) ValidateP2PTag(tag, "recv");
   TORCH_NEURONX_RDMA_INFO(
       "recv: pg_uid=", pg_uid_, " self_global=", global_rank_, " src_group=", srcRank,
       " src_global=", src_global, " tag=", tag, " tensor.device=", tensor.device(),
@@ -568,10 +938,16 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::recv(std::vector<at::Tensor>& tens
   std::vector<::neuron::P2PEntry> entries{
       MakeP2PEntry(::neuron::P2PEntry::Kind::kRecv, tensor, src_global, tag)};
 
-  auto work = CreateWork(/*outputs=*/{tensor}, /*inputs=*/{tensor}, c10d::OpType::RECV,
-                         /*async_op=*/true);
-  SubmitP2POp(std::move(entries), tensor.device().index(), timeout_ms_);
+  const int device_idx = tensor.device().index();
+  auto status = std::make_shared<::neuron::RdmaManager::BatchStatus>();
+  ::neuron::RdmaManager::CompletionCallback on_complete;
+  auto work =
+      CreateP2PWork(status, /*outputs=*/{tensor}, c10d::OpType::RECV, device_idx, &on_complete);
+  // Create the future before the post op is queued. The host worker can finalize the batch
+  // at once, and it must find the future.
   FinishWork(work, /*async_op=*/true);
+  SubmitP2PPost(std::move(entries), {tensor}, status, std::move(on_complete), work->getStream(),
+                device_idx, timeout_ms_);
   return work;
 }
 
@@ -606,6 +982,8 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::endCoalescing() {
   std::vector<::neuron::P2PEntry> remote_entries;
   remote_entries.reserve(ops.size());
   std::vector<at::Tensor> remote_tensors;
+  // Only the received tensors are outputs. Sent tensors are only stashed, as for send().
+  std::vector<at::Tensor> recv_tensors;
 
   for (const auto& op : ops) {
     if (op.op == c10d::OpType::SEND && op.peer_global == global_rank_) {
@@ -643,6 +1021,7 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::endCoalescing() {
                                               : ::neuron::P2PEntry::Kind::kRecv,
                                           op.tensor, op.peer_global, op.tag));
     remote_tensors.push_back(op.tensor);
+    if (op.op == c10d::OpType::RECV) recv_tensors.push_back(op.tensor);
   }
 
   // Every same-rank send must have been consumed by a matching recv above; a
@@ -670,20 +1049,25 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::endCoalescing() {
   const int device_idx = remote_tensors.front().device().index();
   TORCH_NEURONX_RDMA_INFO("endCoalescing: submitting batched kP2P op (", remote_entries.size(),
                           " entries, device_idx=", device_idx, ")");
-  auto work = CreateWork(remote_tensors, remote_tensors, c10d::OpType::COALESCED,
-                         /*async_op=*/true);
-  SubmitP2POp(std::move(remote_entries), device_idx, timeout_ms_);
+  auto status = std::make_shared<::neuron::RdmaManager::BatchStatus>();
+  ::neuron::RdmaManager::CompletionCallback on_complete;
+  auto work =
+      CreateP2PWork(status, recv_tensors, c10d::OpType::COALESCED, device_idx, &on_complete);
+  // Create the future before the post op is queued. See send().
   FinishWork(work, /*async_op=*/true);
+  SubmitP2PPost(std::move(remote_entries), std::move(remote_tensors), status,
+                std::move(on_complete), work->getStream(), device_idx, timeout_ms_);
   return work;
 }
 
-std::vector<at::Tensor> NeuronBackend::ReduceScatterSubmit(
-    at::Tensor& output_tensor, at::Tensor& input_tensor,
-    const std::vector<std::vector<int>>& replica_groups, int red_op) {
+void NeuronBackend::ReduceScatterSubmit(at::Tensor& output_tensor, at::Tensor& input_tensor,
+                                        const std::vector<std::vector<int>>& replica_groups,
+                                        int red_op) {
   int64_t world_size = static_cast<int64_t>(replica_groups[0].size());
   int64_t input_bytes = input_tensor.numel() * input_tensor.element_size();
-  std::vector<at::Tensor> intermediates;
 
+  // A bucket copy needs no stash on the work. Its free is a kDealloc op on the
+  // current stream, and that op runs after the bucket collective.
   if (UseSplitReduceScatter() && input_bytes > CollectiveBucketSizeBytes() &&
       input_tensor.size(0) == output_tensor.size(0) * world_size) {
     int64_t element_size = input_tensor.element_size();
@@ -710,7 +1094,6 @@ std::vector<at::Tensor> NeuronBackend::ReduceScatterSubmit(
       auto bucket_out = output_flat.narrow(0, out_offset, chunk_elems);
       SubmitCollective(c10d::OpType::REDUCE_SCATTER, {bucket_in}, {bucket_out}, replica_groups,
                        red_op);
-      intermediates.push_back(bucket_in);
       out_offset += chunk_elems;
     };
 
@@ -728,13 +1111,11 @@ std::vector<at::Tensor> NeuronBackend::ReduceScatterSubmit(
       auto bucket_out = output_flat.narrow(0, out_offset, remainder);
       SubmitCollective(c10d::OpType::REDUCE_SCATTER, {bucket_in}, {bucket_out}, replica_groups,
                        red_op);
-      intermediates.push_back(bucket_in);
     }
   } else {
     SubmitCollective(c10d::OpType::REDUCE_SCATTER, {input_tensor}, {output_tensor}, replica_groups,
                      red_op);
   }
-  return intermediates;
 }
 
 void NeuronBackend::SubmitCollective(c10d::OpType op_type, const std::vector<at::Tensor>& inputs,
@@ -1029,8 +1410,7 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::_reduce_scatter_base(
 
   auto work = CreateWork({output_tensor}, {rs_input}, c10d::OpType::_REDUCE_SCATTER_BASE, async_op);
   try {
-    auto intermediates = ReduceScatterSubmit(output_tensor, rs_input, replica_groups, red_op);
-    if (!intermediates.empty()) work->stash(intermediates);
+    ReduceScatterSubmit(output_tensor, rs_input, replica_groups, red_op);
   } catch (...) {
     work->setException(std::current_exception());
     FinishWork(work, async_op);
@@ -1246,6 +1626,14 @@ void NeuronBackend::SubmitNkiAllToAllV(std::vector<at::Tensor>& output_tensors,
 c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall(std::vector<at::Tensor>& output_tensors,
                                                        std::vector<at::Tensor>& input_tensors,
                                                        const c10d::AllToAllOptions& opts) {
+  auto work = SubmitAllToAll(output_tensors, input_tensors, opts);
+  FinishWork(work, opts.asyncOp);
+  return work;
+}
+
+c10::intrusive_ptr<NeuronWork> NeuronBackend::SubmitAllToAll(
+    std::vector<at::Tensor>& output_tensors, std::vector<at::Tensor>& input_tensors,
+    const c10d::AllToAllOptions& opts) {
   ValidateNeuronDevice(input_tensors, "alltoall");
   TORCH_CHECK(static_cast<int>(input_tensors.size()) == size_, "number of input tensors (",
               input_tensors.size(), ") must equal world size (", size_, ")");
@@ -1287,9 +1675,7 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall(std::vector<at::Tensor>& 
     }
   }
   if (all_empty && !UseNkiAllToAllV()) {
-    auto work = CreateWork(output_tensors, {}, c10d::OpType::ALLTOALL, async_op);
-    FinishWork(work, async_op);
-    return work;
+    return CreateWork(output_tensors, {}, c10d::OpType::ALLTOALL, async_op);
   }
   // An empty local rank may still have peers exchanging data with each other. It must
   // enter the same variable-count collective rather than returning locally.
@@ -1328,7 +1714,6 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall(std::vector<at::Tensor>& 
       FinishWork(work, async_op);
       throw;
     }
-    FinishWork(work, async_op);
     return work;
   }
 
@@ -1363,7 +1748,6 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall(std::vector<at::Tensor>& 
     FinishWork(work, async_op);
     throw;
   }
-  FinishWork(work, async_op);
   return work;
 }
 
@@ -1449,10 +1833,10 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall_base(
                     "chunk has the same size, e.g. the permute_tensor pattern.");
   }
 
-  // Uneven splits: pad each sender's chunks to max_in_size, do an even alltoall via the
-  // existing alltoall() method, then unpad into output. The returned Work covers the
-  // inner collective; the unpad copies are enqueued on the same NeuronStream and rely
-  // on stream-ordering for correctness. HW capability checks live in alltoall() itself.
+  // Uneven splits: pad each sender's chunks to max_in_size, do an even alltoall via
+  // SubmitAllToAll(), then unpad into output. The returned Work also covers the unpad
+  // copies, so a consumer on another stream that waits for it reads the final output.
+  // HW capability checks live in SubmitAllToAll() itself.
   int64_t max_in_size = *std::max_element(in_sizes.begin(), in_sizes.end());
 
   // Build padded_input: single allocation, copy each non-empty chunk into its slot.
@@ -1476,20 +1860,26 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall_base(
   std::vector<at::Tensor> in_vec(padded_in_list.begin(), padded_in_list.end());
   std::vector<at::Tensor> out_vec(padded_out_list.begin(), padded_out_list.end());
 
-  auto work = alltoall(out_vec, in_vec, opts);
+  auto work = SubmitAllToAll(out_vec, in_vec, opts);
 
-  // Unpad: copy actual-size slices from padded_output into output_tensor. Enqueued on
-  // the same NeuronStream as the collective, so stream-ordering guarantees correctness
-  // for in-stream readers.
-  int64_t out_offset = 0;
-  for (int64_t i = 0; i < group_size; ++i) {
-    int64_t actual_size = out_sizes[i];
-    if (actual_size > 0) {
-      output_tensor.slice(0, out_offset, out_offset + actual_size)
-          .copy_(padded_output.slice(0, i * max_in_size, i * max_in_size + actual_size));
+  // Unpad: copy actual-size slices from padded_output into output_tensor. The end event
+  // is recorded after these copies, so waiting for the work also waits for them.
+  try {
+    int64_t out_offset = 0;
+    for (int64_t i = 0; i < group_size; ++i) {
+      int64_t actual_size = out_sizes[i];
+      if (actual_size > 0) {
+        output_tensor.slice(0, out_offset, out_offset + actual_size)
+            .copy_(padded_output.slice(0, i * max_in_size, i * max_in_size + actual_size));
+      }
+      out_offset += actual_size;
     }
-    out_offset += actual_size;
+  } catch (...) {
+    work->setException(std::current_exception());
+    FinishWork(work, opts.asyncOp);
+    throw;
   }
+  FinishWork(work, opts.asyncOp);
   return work;
 }
 
@@ -1727,13 +2117,9 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::reduce_scatter_tensor_coalesced(
     // Split path: route each tensor pair through ReduceScatterSubmit for sub-bucketing
     auto work = CreateWork(outputs, inputs, c10d::OpType::COALESCED, async_op);
     try {
-      std::vector<at::Tensor> all_intermediates;
       for (size_t i = 0; i < ne_in.size(); ++i) {
-        auto intermediates = ReduceScatterSubmit(ne_out[i], ne_in[i], replica_groups, red_op);
-        all_intermediates.insert(all_intermediates.end(), intermediates.begin(),
-                                 intermediates.end());
+        ReduceScatterSubmit(ne_out[i], ne_in[i], replica_groups, red_op);
       }
-      if (!all_intermediates.empty()) work->stash(all_intermediates);
     } catch (...) {
       work->setException(std::current_exception());
       FinishWork(work, async_op);

@@ -43,11 +43,13 @@ from torch_neuronx.packed_storage import (
     packed_physical_layout,
 )
 from torch_neuronx.python_ops import io_tensor
+from torch_neuronx.python_ops.compilation import hlo_cache
 from torch_neuronx.python_ops.compilation.hlo_cache import CACHE_DIR, CachedHLO
 from torch_neuronx.python_ops.nki_kernels.stride2_gather import packed_gather_nki
 from torch_neuronx.python_ops.schema_utils import is_inplace_op
 from torch_neuronx.python_ops.shared import (
     CompilationConfig,
+    EmptySentinelOps,
     ExecutionContext,
     IndexOps,
     ReductionOps,
@@ -140,7 +142,66 @@ def _capture_dispatch_state():
             yield
 
 
-def _wrap_torch_fn_for_packed_int64(fn, original_inputs, output_positions):
+def _broadcast_int64_base_shape(t):
+    """Return the base shape of a broadcast int64 Neuron tensor.
+
+    A broadcast tensor is non-contiguous and has a dim of size > 1 with stride 0. The base
+    shape sets each stride-0 dim to 1. C++ ``IsBroadcastInt64`` uses the same test.
+
+    Args:
+        t (Any): Value to check.
+
+    Returns:
+        tuple[int, ...] | None: The base shape, or ``None`` if ``t`` is not a broadcast
+            int64 Neuron tensor.
+    """
+    if not (
+        isinstance(t, torch.Tensor)
+        and t.dtype == torch.int64
+        and t.device.type == "neuron"
+        and t.numel() > 0
+        and not t.is_contiguous()
+    ):
+        return None
+    if not any(n > 1 and s == 0 for n, s in zip(t.shape, t.stride(), strict=True)):
+        return None
+    return tuple(1 if s == 0 else n for n, s in zip(t.shape, t.stride(), strict=True))
+
+
+def _broadcast_int64_positions(inputs):
+    """Return the flattened input positions that the lowering traces at their base shape.
+
+    The walk matches ``TorchMlirKernel._generate_fake_inputs``: tensors in order, with
+    lists and tuples expanded.
+
+    Args:
+        inputs (tuple): Positional operation inputs.
+
+    Returns:
+        list[int]: Flattened positions of the broadcast int64 tensors. Empty when the
+            prologue is off, because then the dispatcher makes every input contiguous.
+    """
+    if os.environ.get("TORCH_NEURONX_ENABLE_PROLOGUE", "1") in ("0", "false"):
+        return []
+    positions = []
+    count = 0
+
+    def walk(obj):
+        nonlocal count
+        if isinstance(obj, torch.Tensor):
+            if _broadcast_int64_base_shape(obj) is not None:
+                positions.append(count)
+            count += 1
+        elif isinstance(obj, list | tuple):
+            for item in obj:
+                walk(item)
+
+    for inp in inputs:
+        walk(inp)
+    return positions
+
+
+def _wrap_torch_fn_for_packed_int64(fn, original_inputs, output_positions, broadcast_int64=False):
     """Wrap ``fn`` to move packed int64 casting into the traced graph.
 
     Input side: each int64 input arrives as its packed ``int32[..., 2]`` physical
@@ -154,6 +215,9 @@ def _wrap_torch_fn_for_packed_int64(fn, original_inputs, output_positions):
     original was int64 and the downcast arg is int32 with a trailing packed lane
     of 2. Non-contiguous int64 inputs take a CPU round-trip in NeuronSafeCast and
     arrive already-gathered as int32[...] (no trailing 2), so they are skipped.
+
+    With ``broadcast_int64``, a broadcast int64 input is a graph parameter at its base
+    shape. The graph gathers the low words of the base and then broadcasts them.
 
     Output side (``output_positions``): each int64 output is emitted in packed
     form via sign-extend + interleave::
@@ -184,8 +248,10 @@ def _wrap_torch_fn_for_packed_int64(fn, original_inputs, output_positions):
             # shape, then gather the low words. Avoids the out-of-graph
             # physical_view set_ (no meta-cross-ref leak) and keeps the input
             # boundary i64 (prologue and op agree — no i64/i32x2 merge boundary).
+            base_shape = _broadcast_int64_base_shape(orig) if broadcast_int64 else None
+            shape = base_shape if base_shape is not None else tuple(orig.shape)
             phys_shape, _, _ = packed_physical_layout(
-                torch.int64, shape=tuple(orig.shape), stride=tuple(orig.stride())
+                torch.int64, shape=shape, stride=tuple(orig.stride())
             )
             # Add-dim bitcast: unsqueeze a trailing 1, then view(int32) scales that
             # last dim 1->2, giving int32[..., 2] directly (i64[*s,1]->i32[*s,2]).
@@ -195,7 +261,10 @@ def _wrap_torch_fn_for_packed_int64(fn, original_inputs, output_positions):
             packed = arg.unsqueeze(-1).view(torch.int32)
             if tuple(packed.shape) != tuple(phys_shape):
                 packed = packed.reshape(phys_shape)
-            return packed_gather_nki(packed).reshape(tuple(orig.shape))
+            low = packed_gather_nki(packed).reshape(shape)
+            if base_shape is not None:
+                low = low.expand(tuple(orig.shape)).contiguous()
+            return low
         if (
             isinstance(orig, list | tuple)
             and isinstance(arg, list | tuple)
@@ -362,7 +431,7 @@ class TorchMlirKernel(BaseNeuronKernel):
         return compilation_kwargs
 
     def _generate_fake_inputs(
-        self, inputs: tuple, compilation_kwargs: dict | None = None
+        self, inputs: tuple, compilation_kwargs: dict | None = None, broadcast_int64: bool = False
     ) -> tuple[list, dict]:
         """Generate fake inputs and mapping for flattened indices.
 
@@ -376,6 +445,7 @@ class TorchMlirKernel(BaseNeuronKernel):
                 int64 arg's physical view is bound to the NEFF at execution. The
                 dtype-inference path leaves this False so it sees the true int64
                 shapes.
+            broadcast_int64: Fake each broadcast int64 input at its base shape.
 
         Returns:
             Tuple of (fake_inputs, fake_to_flattened_idx)
@@ -400,7 +470,11 @@ class TorchMlirKernel(BaseNeuronKernel):
                 # int64 inputs stay i64 at the graph boundary; the in-graph
                 # reinterpret (view(int32).reshape(..., 2)) packs them inside the
                 # traced fn, so the fake input is a plain meta tensor of obj's dtype.
-                fake_tensor = torch.empty_like(obj, device="meta")
+                base_shape = _broadcast_int64_base_shape(obj) if broadcast_int64 else None
+                if base_shape is not None:
+                    fake_tensor = torch.empty(base_shape, dtype=obj.dtype, device="meta")
+                else:
+                    fake_tensor = torch.empty_like(obj, device="meta")
                 fake_to_flattened_idx[id(fake_tensor)] = flattened_idx
                 flattened_idx += 1
                 return fake_tensor
@@ -480,9 +554,18 @@ class TorchMlirKernel(BaseNeuronKernel):
                 for item in a:
                     if isinstance(item, torch.Tensor):
                         inner.append(item.dtype)
+                    elif isinstance(item, bool):
+                        # A mask such as the output_mask of linear_backward selects which
+                        # outputs exist, so its values change the result.
+                        inner.append(item)
                     else:
                         inner.append(type(item).__name__)
                 sig_parts.append(("list", tuple(inner)))
+            elif isinstance(a, torch.dtype):
+                # A positional dtype (e.g. out_dtype) selects the output dtype.
+                sig_parts.append(a)
+            elif isinstance(a, bool):
+                sig_parts.append(a)
             else:
                 sig_parts.append(type(a).__name__)
 
@@ -494,7 +577,8 @@ class TorchMlirKernel(BaseNeuronKernel):
             return v
 
         kw_parts = tuple(sorted((k, _hashable(v)) for k, v in kwargs.items()))
-        cache_key = (self.op_name, tuple(sig_parts), kw_parts)
+        # The default dtype sets the result dtype of some ops (int / int true division).
+        cache_key = (self.op_name, tuple(sig_parts), kw_parts, torch.get_default_dtype())
 
         if not hasattr(self, "_output_dtype_cache"):
             self._output_dtype_cache = {}
@@ -643,6 +727,7 @@ class TorchMlirKernel(BaseNeuronKernel):
         kwargs: dict,
         context: ExecutionContext | None = None,
         use_complex_decomposition: bool = False,
+        broadcast_int64: bool = False,
     ) -> "CachedHLO":
         """Generate HLO from PyTorch function.
 
@@ -650,6 +735,7 @@ class TorchMlirKernel(BaseNeuronKernel):
             inputs: Preprocessed inputs (potentially downcasted)
             kwargs: Keyword arguments
             context: Execution context with original inputs
+            broadcast_int64: Trace each broadcast int64 input at its base shape.
 
         Returns:
             A CachedHLO carrying the same fields the previous tuple did: HLO bytes,
@@ -661,7 +747,9 @@ class TorchMlirKernel(BaseNeuronKernel):
         # Create fake tensors and track flattened indices. int64 inputs are kept
         # as i64 graph parameters; the in-graph reinterpret packs them to the
         # int32[..., 2] view inside the traced fn (see _wrap_torch_fn_for_packed_int64).
-        fake_inputs, fake_to_flattened_idx = self._generate_fake_inputs(inputs, compilation_kwargs)
+        fake_inputs, fake_to_flattened_idx = self._generate_fake_inputs(
+            inputs, compilation_kwargs, broadcast_int64=broadcast_int64
+        )
 
         # Generate original_outputs by running meta eval
         original_outputs = self.infer_outputs_from_meta(
@@ -706,7 +794,7 @@ class TorchMlirKernel(BaseNeuronKernel):
                 ]
             if has_packed_input or packed_output_positions:
                 trace_fn = _wrap_torch_fn_for_packed_int64(
-                    self.torch_fn, inputs, set(packed_output_positions)
+                    self.torch_fn, inputs, set(packed_output_positions), broadcast_int64
                 )
 
         decomposed_gm = self._generate_fx_graph(
@@ -1199,7 +1287,11 @@ class TorchMlirKernel(BaseNeuronKernel):
 
         For list/tuple args (e.g. cat), only handle if ALL tensors in the list are empty.
         Mixed empty + non-empty lists are handled by the torch_fn which filters empties.
+        Ops in ``EmptySentinelOps`` opt out — an empty input is a sentinel to reconstruct,
+        not a signal that the output is empty.
         """
+        if EmptySentinelOps.contains(self.op_name):
+            return False
         # For index ops, only check the index argument position
         if IndexOps.is_index(self.op_name):
             for arg in args:
@@ -1354,6 +1446,20 @@ class TorchMlirKernel(BaseNeuronKernel):
                 flattened.append(value)
         return flattened
 
+    def _broadcast_int64_positions(self, inputs) -> list[int]:
+        """Return the flattened positions of the inputs to trace at their base shape.
+
+        Args:
+            inputs (tuple): Preprocessed positional inputs.
+
+        Returns:
+            list[int]: Positions from ``_broadcast_int64_positions``, or an empty list when
+                this op does not use the packed int64 view.
+        """
+        if not use_packed_int64_view_for_op(self.op_name):
+            return []
+        return _broadcast_int64_positions(inputs)
+
     def _get_or_compile_hlo(
         self,
         inputs: tuple,
@@ -1362,6 +1468,7 @@ class TorchMlirKernel(BaseNeuronKernel):
         *,
         dispatch_cache_key: str | None = None,
         use_complex_decomposition: bool = False,
+        broadcast_int64: bool = False,
     ) -> tuple[bytes, list[int], list[int], tuple, tuple, str]:
         """Get HLO from cache or compile if needed.
 
@@ -1373,6 +1480,8 @@ class TorchMlirKernel(BaseNeuronKernel):
                 When provided (from C++ dispatch path), used as the base key
                 with version hash appended. When None (Python __call__ path),
                 generates key via C++ pybind.
+            broadcast_int64: Trace each broadcast int64 input at its base shape. Only the
+                C++ dispatch path binds the base, so only ``lower`` sets it.
 
         Returns:
             Tuple of (hlo_bytes, kept_input_indices, kept_output_indices, downcasted_outputs,
@@ -1387,6 +1496,11 @@ class TorchMlirKernel(BaseNeuronKernel):
                 context.original_inputs if context and context.has_original_inputs() else inputs,
                 context.original_kwargs if context and context.has_original_kwargs() else kwargs,
             )
+
+        bcast_positions = self._broadcast_int64_positions(inputs) if broadcast_int64 else []
+        if bcast_positions:
+            # A process with the prologue off binds the full input, so it needs its own HLO.
+            cache_key += ":bi64=" + ",".join(map(str, bcast_positions))
 
         if cache_key in self.hlo_cache:
             entry = self.hlo_cache[cache_key]
@@ -1405,19 +1519,28 @@ class TorchMlirKernel(BaseNeuronKernel):
                         CACHE_DIR, hashlib.sha256(cache_key.encode()).hexdigest() + ".lock"
                     )
 
-                    with FileLock(lock_path, timeout=1800):
-                        entry = _hlo_cache_get(cache_key)
+                    lock = FileLock(lock_path, timeout=1800)
+                    entry = _hlo_cache_mod.acquire_or_get(
+                        lock, cache_key, _hlo_cache_mod.LOCK_POLL_S, lock.timeout
+                    )
+                    try:
+                        if entry is None:
+                            entry = _hlo_cache_get(cache_key)
                         if entry is None:
                             entry = self._generate_hlo(
                                 inputs,
                                 kwargs,
                                 context,
                                 use_complex_decomposition=use_complex_decomposition,
+                                broadcast_int64=bool(bcast_positions),
                             )
                             # Pure input passthrough has no HLO, only a trace, which the
                             # process-local hlo_cache below already covers.
                             if entry.hlo_bytes:
                                 _hlo_cache_put(cache_key, entry)
+                    finally:
+                        if lock.is_locked:
+                            lock.release()
                 else:
                     # Cache disabled — generate directly without coordination
                     entry = self._generate_hlo(
@@ -1425,6 +1548,7 @@ class TorchMlirKernel(BaseNeuronKernel):
                         kwargs,
                         context,
                         use_complex_decomposition=use_complex_decomposition,
+                        broadcast_int64=bool(bcast_positions),
                     )
 
             self.hlo_cache[cache_key] = entry
@@ -1703,6 +1827,7 @@ class TorchMlirKernel(BaseNeuronKernel):
         alias_out_tensors=None,
         alias_flat_inputs=None,
         reuse_dispatch_key=True,
+        broadcast_int64=True,
         **kwargs,
     ):
         """Produce lowering metadata for C++ dispatch without executing a NEFF.
@@ -1716,6 +1841,9 @@ class TorchMlirKernel(BaseNeuronKernel):
             alias_flat_inputs (list, optional): Donated-buffer inputs. Defaults to ``None``.
             reuse_dispatch_key (bool, optional): Whether to key the HLO/NEFF cache on raw
                 arguments. Defaults to ``True``.
+            broadcast_int64 (bool, optional): Trace each broadcast int64 input at its base
+                shape. The positional args must be the ATen args that C++ binds. Defaults to
+                ``True``.
             **kwargs: Downcasted or preprocessed keyword arguments.
 
         Returns:
@@ -1728,10 +1856,16 @@ class TorchMlirKernel(BaseNeuronKernel):
         """
         from torch_neuronx.python_ops.lowering_result import LoweringResult
 
+        from .operation_registry import _LOGICAL_ARGS
+
         # Explicitly disable dynamo tracing — the @torch._dynamo.disable decorator
         # may not take effect when this method is called from C++ via pybind11,
         # because pybind11 may resolve the underlying unwrapped function.
         prior = torch._dynamo.eval_frame.set_eval_frame(None)
+        # The implementation reads the caller's args (before the downcast) through logical_arg.
+        logical_token = _LOGICAL_ARGS.set(
+            tuple(original_args) if original_args is not None else None
+        )
         try:
             import torch_neuronx as _tnx
 
@@ -1791,6 +1925,7 @@ class TorchMlirKernel(BaseNeuronKernel):
                 context,
                 dispatch_cache_key=dispatch_cache_key,
                 use_complex_decomposition=use_complex_decomposition,
+                broadcast_int64=broadcast_int64,
             )
 
             # ── Early exit for zero-sized outputs ──
@@ -1839,11 +1974,21 @@ class TorchMlirKernel(BaseNeuronKernel):
                 ctx_orig_kwargs,
             )
 
+            bcast_flat = (
+                set(self._broadcast_int64_positions(processed_inputs)) if broadcast_int64 else set()
+            )
+            kept = list(kept_input_indices) if kept_input_indices else []
             return LoweringResult(
                 stablehlo_bytes=hlo_bytes,
                 cache_key=cache_key,
-                kept_input_indices=list(kept_input_indices) if kept_input_indices else [],
+                hlo_cache_key=(
+                    hlo_cache.hlo_blob_key(cache_key)
+                    if hlo_cache.cache_enabled(compile_mode=False)
+                    else ""
+                ),
+                kept_input_indices=kept,
                 ir_input_count=len(io_spec.inputs) if io_spec else -1,
+                broadcast_int64_inputs=[i for i, f in enumerate(kept) if f in bcast_flat],
                 kept_output_indices=list(kept_output_indices) if kept_output_indices else [],
                 output_specs=self._build_output_specs_from_io(io_spec),
                 original_output_specs=self._build_original_output_specs(original_outputs),
@@ -1863,6 +2008,7 @@ class TorchMlirKernel(BaseNeuronKernel):
                 inferred_output_dtypes=inferred_output_dtypes,
             )
         finally:
+            _LOGICAL_ARGS.reset(logical_token)
             torch._dynamo.eval_frame.set_eval_frame(prior)
 
     # ═══════════════════════════════════════════════════════════════

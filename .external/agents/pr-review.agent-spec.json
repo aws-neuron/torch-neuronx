@@ -4,14 +4,14 @@
     "fs_read",
     "grep",
     "glob",
-    "execute_bash"
+    "execute_bash",
+    "subagent"
   ],
-  "description": "Reviewer agent that judges a torch-neuronx draft PR (or local branch) by following the /pr-review runbook: design quality, test adequacy, backward compatibility of the public surface, security, and correct use of project infrastructure. Publishes a COMMENT review. Feedback-only: no file-editing tool by design; never pushes, marks a PR ready, or merges. Spawned per-PR by aten-lowering-orchestrator and upstream-debugger-orchestrator, and usable standalone.",
+  "description": "Runs the /pr-review skill on one torch-neuronx pull request or local branch. Starts one pr-review-perspective subagent per review perspective, resumes them to vote on every consolidated finding, and reports or publishes one COMMENT review. Feedback-only: no file-editing tool; never pushes, marks a pull request ready, or merges. Started per pull request by aten-lowering-orchestrator and upstream-debugger-orchestrator.",
   "model": "claude-opus-4.8",
   "name": "pr-review",
-  "prompt": "file://./.external/agents/pr-review.md",
+  "prompt": "file://./.external/skills/pr-review/SKILL.md",
   "resources": [
-    "skill://.external/skills/pr-review/SKILL.md",
     "skill://.external/skills/torch-neuronx-docs/SKILL.md"
   ],
   "tools": [

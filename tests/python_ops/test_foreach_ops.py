@@ -786,6 +786,156 @@ def test_foreach_scalar_tensor_input(op_name):
         torch.testing.assert_close(r_neuron.cpu(), r_cpu)
 
 
+@pytest.mark.parametrize("op_name", ["add", "sub", "mul", "div"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_foreach_scalar_inplace_0dim_half_first(op_name, dtype):
+    """In-place foreach ops accept a float scalar when the first tensor is 0-dim bf16 or f16."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    tensors_cpu = [torch.randn((), dtype=dtype), torch.randn(8, dtype=dtype)]
+    tensors_neuron = [t.clone().to("neuron") for t in tensors_cpu]
+
+    op_(tensors_cpu, 1.5)
+    with track_neuron_ops():
+        op_(tensors_neuron, 1.5)
+        assert_op_runs_on_neuron(f"_foreach_{op_name}_")
+
+    for t_cpu, t_neuron in zip(tensors_cpu, tensors_neuron, strict=True):
+        assert t_neuron.dtype == dtype
+        torch.testing.assert_close(t_neuron.cpu(), t_cpu)
+
+
+@pytest.mark.parametrize("op_name", ["add", "mul"])
+@pytest.mark.parametrize(
+    "dtype,scalar,out_name", [(torch.int32, 1.5, "Int"), (torch.bool, 1, "Bool")]
+)
+def test_foreach_scalar_inplace_0dim_first_rejects_cast(op_name, dtype, scalar, out_name):
+    """The ops reject a scalar of a higher dtype category for a 0-dim first tensor, as on CPU."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    tensors = [torch.ones((), dtype=dtype), torch.ones(8, dtype=dtype)]
+    match = f"can't be cast to the desired output type {out_name}"
+
+    with pytest.raises(RuntimeError, match=match):
+        op_(tensors, scalar)
+    with pytest.raises(RuntimeError, match=match):
+        op_([t.to("neuron") for t in tensors], scalar)
+
+
+@pytest.mark.parametrize("op_name", ["add", "mul"])
+@pytest.mark.parametrize(
+    "first,second",
+    [(torch.float16, torch.bfloat16), (torch.bfloat16, torch.float32)],
+    ids=["f16_bf16", "bf16_f32"],
+)
+def test_foreach_scalar_inplace_0dim_first_mixed_float(op_name, first, second):
+    """In-place ops keep the values and dtype of each tensor in a mixed float list, as on CPU."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    tensors_cpu = [torch.randn((), dtype=first), torch.randn(8, dtype=second) * 1e5]
+    tensors_neuron = [t.clone().to("neuron") for t in tensors_cpu]
+
+    op_(tensors_cpu, 1.5)
+    with track_neuron_ops():
+        op_(tensors_neuron, 1.5)
+        assert_op_runs_on_neuron(f"_foreach_{op_name}_")
+
+    for t_cpu, t_neuron in zip(tensors_cpu, tensors_neuron, strict=True):
+        torch.testing.assert_close(t_neuron.cpu(), t_cpu)
+
+
+@pytest.mark.parametrize("op_name", ["add", "mul"])
+def test_foreach_scalar_inplace_mixed_dtype_rejects_cast(op_name):
+    """In-place ops check each tensor with the scalar, not only tensors[0], as on CPU."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    tensors = [torch.ones((), dtype=torch.bfloat16), torch.ones(8, dtype=torch.int32)]
+    match = "can't be cast to the desired output type Int"
+
+    with pytest.raises(RuntimeError, match=match):
+        op_([t.clone() for t in tensors], 1.5)
+    with pytest.raises(RuntimeError, match=match):
+        op_([t.to("neuron") for t in tensors], 1.5)
+
+
+@pytest.mark.parametrize("op_name", ["addcmul", "addcdiv"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_foreach_addcop_inplace_0dim_half_first(op_name, dtype):
+    """In-place addcmul_ and addcdiv_ accept a float value when self[0] is 0-dim bf16 or f16."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    shapes = [(), (8,)]
+    self_cpu = [torch.randn(s, dtype=dtype) for s in shapes]
+    t1_cpu = [torch.randn(s, dtype=dtype) for s in shapes]
+    t2_cpu = [torch.rand(s, dtype=dtype) + 1.0 for s in shapes]
+    self_neuron = [t.clone().to("neuron") for t in self_cpu]
+    t1_neuron = [t.to("neuron") for t in t1_cpu]
+    t2_neuron = [t.to("neuron") for t in t2_cpu]
+
+    op_(self_cpu, t1_cpu, t2_cpu, value=0.5)
+    with track_neuron_ops():
+        op_(self_neuron, t1_neuron, t2_neuron, value=0.5)
+        assert_op_runs_on_neuron(f"_foreach_{op_name}_")
+
+    for t_cpu, t_neuron in zip(self_cpu, self_neuron, strict=True):
+        assert t_neuron.dtype == dtype
+        torch.testing.assert_close(t_neuron.cpu(), t_cpu)
+
+
+@pytest.mark.parametrize("op_name", ["addcmul", "addcdiv"])
+@pytest.mark.parametrize(
+    "first,second",
+    [(torch.float16, torch.bfloat16), (torch.bfloat16, torch.float32)],
+    ids=["f16_bf16", "bf16_f32"],
+)
+def test_foreach_addcop_inplace_0dim_first_mixed_float(op_name, first, second):
+    """In-place addcmul_ and addcdiv_ keep the values and dtype of each tensor of a mixed list."""
+    op_ = getattr(torch, f"_foreach_{op_name}_")
+    self_cpu = [torch.randn((), dtype=first), torch.randn(8, dtype=second) * 1e5]
+    t1_cpu = [torch.randn(t.shape, dtype=t.dtype) for t in self_cpu]
+    t2_cpu = [torch.rand(t.shape, dtype=t.dtype) + 1.0 for t in self_cpu]
+    self_neuron = [t.clone().to("neuron") for t in self_cpu]
+    t1_neuron = [t.to("neuron") for t in t1_cpu]
+    t2_neuron = [t.to("neuron") for t in t2_cpu]
+
+    op_(self_cpu, t1_cpu, t2_cpu, value=0.5)
+    with track_neuron_ops():
+        op_(self_neuron, t1_neuron, t2_neuron, value=0.5)
+        assert_op_runs_on_neuron(f"_foreach_{op_name}_")
+
+    for t_cpu, t_neuron in zip(self_cpu, self_neuron, strict=True):
+        torch.testing.assert_close(t_neuron.cpu(), t_cpu)
+
+
+def test_foreach_addcmul_inplace_mixed_dtype_rejects_float_value():
+    """In-place addcmul_ rejects a float value for an int tensor after tensors[0].
+
+    CPU casts the value to int and accepts the call. The Neuron wrapper computes in float, thus
+    the op gives an error and not an incorrect value.
+    """
+    tensors = [torch.ones((), dtype=torch.bfloat16), torch.ones(8, dtype=torch.int32)]
+    t1 = [torch.full(t.shape, 3, dtype=t.dtype).to("neuron") for t in tensors]
+    t2 = [torch.ones(t.shape, dtype=t.dtype).to("neuron") for t in tensors]
+
+    with pytest.raises(RuntimeError, match="can't be cast to the desired output type Int"):
+        torch._foreach_addcmul_([t.to("neuron") for t in tensors], t1, t2, value=0.5)
+
+
+def test_adamw_foreach_step_0dim_bf16_first_param():
+    """A foreach AdamW step gives the same result as CPU when the first bf16 param is 0-dim."""
+    params_cpu = [
+        torch.nn.Parameter(torch.randn((), dtype=torch.bfloat16)),
+        torch.nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16)),
+    ]
+    params_neuron = [torch.nn.Parameter(p.detach().to("neuron")) for p in params_cpu]
+    for p_cpu, p_neuron in zip(params_cpu, params_neuron, strict=True):
+        p_cpu.grad = torch.randn_like(p_cpu)
+        p_neuron.grad = p_cpu.grad.to("neuron")
+
+    torch.optim.AdamW(params_cpu, lr=0.1, foreach=True).step()
+    with track_neuron_ops():
+        torch.optim.AdamW(params_neuron, lr=0.1, foreach=True).step()
+        assert_op_runs_on_neuron("_foreach_mul_")
+
+    for p_cpu, p_neuron in zip(params_cpu, params_neuron, strict=True):
+        torch.testing.assert_close(p_neuron.detach().cpu(), p_cpu.detach())
+
+
 @pytest.mark.parametrize("ord", [1, 2, float("inf")])
 def test_foreach_norm_scalar_tensor_input(ord):
     """Test foreach norm with 0-dim scalar tensor input (numel=1, ndim=0)."""
@@ -1600,3 +1750,208 @@ def test_foreach_norm_error_order_matches_cpu(case):
     with pytest.raises(RuntimeError, match=expected):
         torch._foreach_norm(tensors_neuron, ord_)
         torch.neuron.synchronize()
+
+
+def _mixed_device_lists():
+    """Lists whose element-wise pairs are each on one device: (neuron, neuron)
+    and (cpu, cpu). The lists as a whole span two devices."""
+    tensors1 = [torch.randn(4, device="neuron"), torch.randn(5)]
+    tensors2 = [torch.randn(4, device="neuron"), torch.randn(5)]
+    return tensors1, tensors2
+
+
+@pytest.mark.parametrize("op_name", ["add", "sub", "mul", "div"])
+def test_foreach_list_mixed_device_lists_run_per_tensor(op_name):
+    """A mixed-device list runs PyTorch's per-tensor slow path (the op's
+    CompositeExplicitAutograd kernel), as CUDA does."""
+    foreach_op = getattr(torch, f"_foreach_{op_name}")
+    native_op = getattr(torch, op_name)
+    tensors1, tensors2 = _mixed_device_lists()
+
+    results = foreach_op(tensors1, tensors2)
+
+    for result, t1, t2 in zip(results, tensors1, tensors2, strict=True):
+        assert result.device == t1.device
+        torch.testing.assert_close(result.cpu(), native_op(t1, t2).cpu())
+
+
+@pytest.mark.parametrize("op_name", ["add", "sub", "mul", "div"])
+def test_foreach_list_inplace_mixed_device_lists_run_per_tensor(op_name):
+    """The in-place variant updates each tensor on its own device."""
+    tensors1, tensors2 = _mixed_device_lists()
+    expected = [
+        getattr(torch, op_name)(t1, t2).cpu() for t1, t2 in zip(tensors1, tensors2, strict=False)
+    ]
+
+    getattr(torch, f"_foreach_{op_name}_")(tensors1, tensors2)
+
+    assert [t.device.type for t in tensors1] == ["neuron", "cpu"]
+    for actual, exp in zip(tensors1, expected, strict=True):
+        torch.testing.assert_close(actual.cpu(), exp)
+
+
+def test_foreach_addcmul_mixed_device_lists_run_per_tensor():
+    tensors1, tensors2 = _mixed_device_lists()
+    tensors3, _ = _mixed_device_lists()
+
+    results = torch._foreach_addcmul(tensors1, tensors2, tensors3, value=0.5)
+
+    for result, t1, t2, t3 in zip(results, tensors1, tensors2, tensors3, strict=True):
+        torch.testing.assert_close(result.cpu(), torch.addcmul(t1, t2, t3, value=0.5).cpu())
+
+
+@pytest.mark.parametrize("op_name", ["addcmul", "addcdiv"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_foreach_pointwise_tensor_scalars_mixed_device_lists(op_name, inplace):
+    """scalars as a Tensor (_foreach_addcmul.Tensor / addcdiv.Tensor) holds one value
+    per element, so each per-tensor call gets its own value."""
+    self_list, tensors1 = _mixed_device_lists()
+    tensors2 = [torch.rand(4, device="neuron") + 0.5, torch.rand(5) + 0.5]
+    scalars = torch.tensor([0.5, 2.0])
+    native = getattr(torch, op_name)
+    expected = [
+        native(s, t1, t2, value=v).cpu()
+        for s, t1, t2, v in zip(self_list, tensors1, tensors2, scalars.tolist(), strict=True)
+    ]
+    if inplace:
+        getattr(torch, f"_foreach_{op_name}_")(self_list, tensors1, tensors2, scalars)
+        results = self_list
+    else:
+        results = getattr(torch, f"_foreach_{op_name}")(self_list, tensors1, tensors2, scalars)
+    assert [r.device.type for r in results] == ["neuron", "cpu"]
+    for got, exp in zip(results, expected, strict=True):
+        torch.testing.assert_close(got.cpu(), exp)
+
+
+def test_foreach_cross_device_pair_raises_same_device_error():
+    """A pair that itself spans devices raises the error of the per-element op, as
+    CUDA's per-tensor slow path does."""
+    neuron_t, cpu_t = torch.randn(4, device="neuron"), torch.randn(4)
+    with pytest.raises(RuntimeError) as native_error:
+        torch.add(neuron_t, cpu_t)
+    with pytest.raises(RuntimeError, match=re.escape(str(native_error.value).splitlines()[0])):
+        torch._foreach_add([neuron_t], [cpu_t])
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        pytest.param(torch.cat, id="cat"),
+        pytest.param(torch.stack, id="stack"),
+    ],
+)
+def test_non_foreach_mixed_device_list_raises_device_error(op):
+    """cat has no per-tensor slow path, and stack's composite kernel calls cat, so a
+    mixed-device list raises the device error a cross-device native op raises."""
+    neuron_t, cpu_t = torch.randn(4, device="neuron"), torch.randn(4)
+    with pytest.raises(RuntimeError) as native_error:
+        torch.add(neuron_t, cpu_t)
+    with pytest.raises(RuntimeError, match=re.escape(str(native_error.value).splitlines()[0])):
+        op([neuron_t, cpu_t])
+
+
+def test_inplace_foreach_writes_a_cpu_0dim_element():
+    """A CPU 0-dim tensor in a list the op writes is a destination, not a scalar
+    operand: the slow path updates it on CPU, as on CUDA."""
+    neuron_t, cpu_t = torch.ones(3, device="neuron"), torch.tensor(3.0)
+    torch._foreach_mul_([neuron_t, cpu_t], 2.0)
+    assert cpu_t.device.type == "cpu" and cpu_t.item() == 6.0
+    torch.testing.assert_close(neuron_t.cpu(), torch.full((3,), 2.0))
+
+
+def test_cpu_0dim_operands_keep_the_single_device_path():
+    """CPU 0-dim tensors in a list the op only reads are scalar operands: the call
+    stays on the single-device Neuron path."""
+    tensors = [torch.randn(4, device="neuron"), torch.randn(5, device="neuron")]
+    scalars = [torch.tensor(2.0), torch.tensor(3.0)]
+    with track_neuron_ops():
+        results = torch._foreach_add(tensors, scalars)
+        assert_op_runs_on_neuron("_foreach_add")
+    for result, t, c in zip(results, tensors, scalars, strict=True):
+        assert result.device.type == "neuron"
+        torch.testing.assert_close(result.cpu(), t.cpu() + c)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(
+            lambda n: torch._foreach_add([n, torch.tensor(1.0)], [n, torch.tensor(2.0)]),
+            id="add-cpu-0dim-pair",
+        ),
+        pytest.param(lambda n: torch._foreach_mul([n, torch.tensor(3.0)], 2.0), id="mul-scalar"),
+    ],
+)
+def test_functional_foreach_keeps_a_cpu_0dim_element_on_cpu(call):
+    """A CPU 0-dim element whose partners are also on CPU (or that has none) is a CPU
+    input, not a scalar operand: the call takes the slow path and that result stays on
+    CPU, as on CPU/CUDA, like the in-place form of the same call."""
+    neuron_t = torch.ones(3, device="neuron")
+    expected = call(neuron_t.cpu())
+    with track_neuron_ops():
+        results = call(neuron_t)
+        torch.neuron.synchronize()
+        assert any("[mixed_device_slow_path]" in op for op in torch_neuronx.get_executed_ops())
+    assert [r.device.type for r in results] == ["neuron", "cpu"]
+    for result, ref in zip(results, expected, strict=True):
+        torch.testing.assert_close(result.cpu(), ref)
+
+
+def test_stack_with_a_cpu_0dim_element_raises_device_error():
+    """In a list without partner lists, a CPU 0-dim tensor is a real input: stack raises
+    the same device error as for a CPU element of any shape, instead of moving it."""
+    with pytest.raises(RuntimeError) as nonscalar_error:
+        torch.stack([torch.randn(4, device="neuron"), torch.randn(4)])
+    message = re.escape(str(nonscalar_error.value).splitlines()[0])
+    with pytest.raises(RuntimeError, match=message):
+        torch.stack([torch.tensor(1.0, device="neuron"), torch.tensor(2.0)])
+
+
+@pytest.mark.parametrize(
+    "call,out_size,message",
+    [
+        pytest.param(
+            lambda a, out: torch.ops.aten._foreach_add.List_out(a, a, out=out),
+            4,
+            "Expected all tensors to be on the same device, but the output tensor is on cpu",
+            id="foreach-out",
+        ),
+        pytest.param(
+            lambda a, out: torch.ops.aten.unsafe_split.Tensor_out(a[0], 2, 0, out=out),
+            2,
+            "Expected out tensor to have device neuron:0, but got cpu instead",
+            id="unsafe_split-out",
+        ),
+    ],
+)
+def test_out_list_spanning_devices_raises(call, out_size, message):
+    """An out= list that spans devices raises instead of taking the slow path, which
+    would copy into each out tensor without a device check."""
+    a = [torch.arange(4.0, device="neuron"), torch.arange(4.0, device="neuron")]
+    out = [torch.empty(out_size, device="neuron"), torch.empty(out_size)]
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        call(a, out)
+
+
+def test_fused_adam_mixed_device_lists_raise():
+    """_fused_adam_ has no per-tensor slow path, and CUDA's fused kernel raises for a
+    mixed-device list too (optimizers group tensors by device before calling it)."""
+    params = [torch.randn(4, device="neuron"), torch.randn(4)]
+    lists = [[p.clone() for p in params] for _ in range(3)]
+    steps = [torch.tensor(1.0), torch.tensor(1.0)]
+    with pytest.raises(RuntimeError, match="Expected all tensors to be on the same device"):
+        torch._fused_adam_(
+            params,
+            lists[0],
+            lists[1],
+            [v.abs() for v in lists[2]],
+            [],
+            steps,
+            lr=0.1,
+            beta1=0.9,
+            beta2=0.999,
+            weight_decay=0.0,
+            eps=1e-8,
+            amsgrad=False,
+            maximize=False,
+        )

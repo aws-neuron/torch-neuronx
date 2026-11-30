@@ -15,7 +15,9 @@ kernel is needed. Covers:
 import pytest
 import torch
 
+import torch_neuronx
 import torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.dispatch_entry as de
+import torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry as registry
 from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.registry import (
     DynamicNkiEntry,
     get_dynamic_nki_entry,
@@ -39,7 +41,82 @@ def _entry(counter):
     )
 
 
+@pytest.fixture(autouse=True)
+def _all_kernels(monkeypatch):
+    monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "0")
+
+
 class TestDynamicNkiRegistry:
+    def test_enabled_by_default(self, monkeypatch):
+        monkeypatch.delenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", raising=False)
+        e = _entry([])
+        register_dynamic_nki("test_op_default_on", e)
+        assert get_dynamic_nki_entry("test_op_default_on") is e
+
+    def test_allow_list_on_by_default(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1")
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST")
+        e = _entry([])
+        register_dynamic_nki("test_op_not_allow_listed", e)
+        assert get_dynamic_nki_entry("test_op_not_allow_listed") is None
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", "0")
+        assert get_dynamic_nki_entry("test_op_not_allow_listed") is e
+
+    @pytest.mark.parametrize("allow_list", ["1", "0"])
+    def test_beta_list_off_drops_beta_kernels(self, monkeypatch, allow_list):
+        monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1")
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST", allow_list)
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_BETA_LIST", raising=False)
+        assert "_fused_adamw_" in registry.BETA_LIST
+        beta, other = _entry([]), _entry([])
+        monkeypatch.setitem(registry._registry, "_fused_adamw_", beta)
+        monkeypatch.setitem(registry._registry, "gather", other)
+        assert get_dynamic_nki_entry("_fused_adamw_") is beta
+        monkeypatch.setenv("TORCH_NEURONX_DYNAMIC_NKI_BETA_LIST", "0")
+        assert get_dynamic_nki_entry("_fused_adamw_") is None
+        assert get_dynamic_nki_entry("gather") is other
+        with registry.unrestricted_dynamic_kernels():
+            assert get_dynamic_nki_entry("_fused_adamw_") is None
+
+    def test_allow_list_is_the_cpp_list(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1")
+        monkeypatch.delenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST")
+        names = torch_neuronx._C._dynamic_nki_allow_list()
+        assert {"index", "gather", "_index_put_impl_"} <= set(names)
+        for name in names:
+            e = _entry([])
+            monkeypatch.setitem(registry._registry, name, e)
+            assert get_dynamic_nki_entry(name) is e
+        monkeypatch.setitem(registry._registry, "add", _entry([]))
+        assert get_dynamic_nki_entry("add") is None
+
+    def test_shape_gates_match_the_cpp_pre_check(self):
+        from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.adapters import (
+            row_split,
+            strided_lane,
+        )
+
+        gates = torch_neuronx._C._dynamic_nki_shape_gates()
+        assert set(gates["row_split_ops"]) == set(de._ROW_SPLIT_OPS)
+        assert set(gates["lane_ops"]) == set(strided_lane.LANE_OPS)
+        for name, value in gates["thresholds"].items():
+            module = strided_lane if name.startswith("LANE_") else row_split
+            assert getattr(module, name) == value, name
+        assert gates["thresholds"]["POW2_SPLIT_MIN"] == 1 << 27
+        assert gates["thresholds"]["LANE_CLAMP_MIN_NUMEL"] == 1 << 24
+        keys = set(de._ROW_SPLIT_OPS.values()) | {f"{op}_lane" for op in strided_lane.LANE_OPS}
+        assert keys <= set(torch_neuronx._C._dynamic_nki_allow_list())
+        assert not set(de._ROW_SPLIT_OPS) & set(torch_neuronx._C._dynamic_nki_allow_list())
+
+    def test_unrestricted_sets_the_cpp_flag(self):
+        set_flag = torch_neuronx._C._set_dynamic_nki_unrestricted
+        assert set_flag(False) is False
+        with registry.unrestricted_dynamic_kernels():
+            with registry.unrestricted_dynamic_kernels():
+                pass
+            assert set_flag(True) is True
+        assert set_flag(False) is False
+
     def test_register_and_get_when_enabled(self, monkeypatch):
         monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "1")
         e = _entry([])
@@ -48,7 +125,7 @@ class TestDynamicNkiRegistry:
 
     def test_get_returns_none_when_disabled(self, monkeypatch):
         # Even a registered op is invisible when the feature flag is off, so the
-        # dispatch fast path stays inert on the default (feature-off) build.
+        # dispatch fast path stays inert.
         monkeypatch.setenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS", "0")
         register_dynamic_nki("test_op_disabled", _entry([]))
         assert get_dynamic_nki_entry("test_op_disabled") is None

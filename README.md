@@ -11,21 +11,21 @@ torch-neuronx is the native PyTorch backend for AWS Trainium. It adds a `neuron`
 
 ## Installation
 
-You need a Trn2 or Trn3 instance, and Python 3.12, 3.13, or 3.14.
+You need a Trn2 or Trn3 instance, and Python 3.12 or later. For the Python versions and operating systems that each release supports, see the [release notes](https://github.com/aws-neuron/torch-neuronx/releases/latest).
 
 **Neuron DLAMI or Deep Learning Container (recommended).** torch-neuronx is already installed. Activate the Python environment that comes with it.
 
 **Other Linux instance.** Install the Neuron driver and runtime for your OS, and then install torch-neuronx:
 
 <details>
-<summary>Ubuntu 22.04, 24.04, or 26.04</summary>
+<summary>Ubuntu</summary>
 
 ```bash
 . /etc/os-release
 wget -qO - https://apt.repos.neuron.amazonaws.com/GPG-PUB-KEY-AMAZON-AWS-NEURON.PUB | sudo gpg --dearmor -o /usr/share/keyrings/neuron.gpg
 echo "deb [signed-by=/usr/share/keyrings/neuron.gpg] https://apt.repos.neuron.amazonaws.com ${VERSION_CODENAME} main" | sudo tee /etc/apt/sources.list.d/neuron.list
 sudo apt-get update -y
-sudo apt-get install -y linux-headers-$(uname -r) aws-neuronx-dkms aws-neuronx-collectives aws-neuronx-runtime-lib aws-neuronx-tools
+sudo apt-get install -y linux-headers-$(uname -r) aws-neuronx-dkms aws-neuronx-collectives aws-neuronx-runtime-lib aws-neuronx-tools libarchive-dev
 export PATH=/opt/aws/neuron/bin:$PATH
 ```
 
@@ -43,7 +43,7 @@ enabled=1
 metadata_expire=0
 EOT
 sudo rpm --import https://yum.repos.neuron.amazonaws.com/GPG-PUB-KEY-AMAZON-AWS-NEURON.PUB
-sudo dnf install -y "kernel-devel-uname-r = $(uname -r)" aws-neuronx-dkms aws-neuronx-collectives aws-neuronx-runtime-lib aws-neuronx-tools
+sudo dnf install -y "kernel-devel-uname-r = $(uname -r)" aws-neuronx-dkms aws-neuronx-collectives aws-neuronx-runtime-lib aws-neuronx-tools libarchive
 export PATH=/opt/aws/neuron/bin:$PATH
 ```
 
@@ -62,11 +62,10 @@ cd aws-efa-installer && sudo bash efa_installer.sh --yes
 
 ```bash
 python3 -m venv ~/neuron_venv && source ~/neuron_venv/bin/activate
-pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
-pip install "torch-neuronx==2.14.*" "neuronx-cc==2.*" "nki>=0.6" --extra-index-url https://pip.repos.neuron.amazonaws.com
+pip install "torch-neuronx>=2.13" "neuronx-cc==2.*" "nki>=0.6" \
+  --extra-index-url https://pip.repos.neuron.amazonaws.com \
+  --extra-index-url https://download.pytorch.org/whl/cpu
 ```
-
-Keep the version pins. Earlier `torch-neuronx` versions are the XLA-based product.
 
 To check the installation, run `python -m torch_neuronx.collect_env`. The `device usable from torch` line must show `yes`.
 
@@ -111,7 +110,7 @@ The [API compatibility guide](docs/torch_api_compatibility.md) lists each PyTorc
 | `fullgraph` | Supported | `True` gives the best performance |
 | `dynamic` | `False` only | Dynamic shapes and symbolic integers are not supported |
 | `mode` | `"default"` only | Other modes log a warning and run as `"default"` |
-| `options` | Limited | The backend reads a small set of Neuron-specific keys. Inductor options have no effect. Pass compiler flags in `NEURON_CC_FLAGS` |
+| `options` | Limited | The backend reads a small set of Neuron-specific keys. Inductor options have no effect. To set neuronx-cc flags for one graph, pass `options={"compiler_args": "..."}`. To set flags for every compile in the process, use `NEURON_CC_FLAGS` |
 | `disable` | Supported | Turns off compilation, for testing |
 
 **Experimental:** adaptive eager execution fuses eligible eager operations into one compiled unit. It is off by default. To try it, set `TORCH_NEURONX_ENABLE_CONCATENATION=1` before you start Python.
@@ -121,9 +120,9 @@ The [API compatibility guide](docs/torch_api_compatibility.md) lists each PyTorc
 - The first call of an operation or a compiled graph includes compilation time. This can be significant for a large model. The persistent cache reuses compiled NEFFs in later runs.
 - `torch.compile` needs static shapes. Pass `dynamic=False`. Each new input shape compiles again. Pad or bucket the inputs to limit the number of shapes.
 - `torch.compile` supports only contiguous tensors. The backend copies a non-contiguous input to a contiguous tensor on each call.
-- FlexAttention support is limited.
+- FlexAttention runs on NKI kernels for some masks and shapes. Under `torch.compile`, it can also generate an NKI kernel from `score_mod` and `mask_mod`. Other calls run on ATen ops, which are slower. For the limits, see the `flex_attention` row of the [API compatibility guide](docs/torch_api_compatibility.md).
 - float64 runs as float32. This can change the result when a value needs 64-bit precision. int64 support depends on the operation. Use `float32` and `int32` when possible.
-- TorchAO integration, for MXFP8 and other composite data types, is not available in this release.
+- MXFP8 matrix multiplication (`F.scaled_mm`, and `torch._scaled_mm` with `float8_e8m0fnu` scales) runs only on Trn3. For MXFP8 quantization and training, install the separate TorchAO Neuron package (`pip install torchao-neuron`, beta).
 
 ## Using NKI kernels
 
@@ -212,11 +211,8 @@ The full documentation for torch-neuronx is in the [AWS Neuron documentation](ht
 
 The torch-neuronx version has the format `<PyTorch major.minor>.<torch-neuronx major.minor>.<build>`. For example, `2.14.3.0.4527` is torch-neuronx 3.0, build 4527, for PyTorch 2.14.
 
-| torch-neuronx | PyTorch | Python | Neuron SDK | Instance Support | Status |
-|---|---|---|---|---|---|
-| 2.14.3.0.x (latest) | 2.14.0 | 3.12, 3.13, 3.14 | 2.33 | Trn2, Trn3 | Beta |
-
-For the features and known gaps of this release, see [release-notes/2.33.0.md](release-notes/2.33.0.md).
+For the supported PyTorch, Python, and Neuron SDK versions, and the known issues of each release, see the [release notes](https://github.com/aws-neuron/torch-neuronx/releases/latest).
+For the exact source of a Neuron SDK release, use its `vN.M.P` tag.
 
 ## Issues
 

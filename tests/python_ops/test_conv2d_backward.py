@@ -300,6 +300,38 @@ class TestConv2dBackwardRegistration:
         assert conv.weight.grad is not None
         assert conv.bias.grad is not None
 
+    def test_conv2d_backward_stride_with_dilation(self):
+        """OpInfo conv2d sample with stride and dilation above 1.
+
+        grad_input runs a transposed conv whose StableHLO window has
+        lhs_dilate and rhs_dilate at the same time.
+        """
+
+        def run(device):
+            torch.manual_seed(0)
+            input = torch.randn(2, 4, 8, 8).to(device)
+            weight = torch.randn(2, 2, 3, 3).to(device)
+            grad_output = torch.randn(2, 2, 2, 1).to(device)
+            return torch.ops.aten.convolution_backward(
+                grad_output,
+                input,
+                weight,
+                bias_sizes=[2],
+                stride=(3, 2),
+                padding=(2, 1),
+                dilation=(4, 4),
+                transposed=False,
+                output_padding=(0, 0),
+                groups=2,
+                output_mask=[True, True, True],
+            )
+
+        with track_neuron_ops():
+            neuron_grads = run("neuron")
+            assert_op_runs_on_neuron("convolution_backward")
+        for neuron_grad, cpu_grad in zip(neuron_grads, run("cpu"), strict=True):
+            torch.testing.assert_close(neuron_grad.cpu(), cpu_grad, atol=1e-4, rtol=1e-4)
+
     @pytest.mark.parametrize("config,input_shape,op_name", TEST_CONFIGS)
     @pytest.mark.parametrize("dtype,atol,rtol", DTYPE_TOLERANCE_CONFIGS)
     def test_conv2d_cpu_match(self, config, input_shape, op_name, dtype, atol, rtol):

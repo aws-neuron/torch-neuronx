@@ -1,21 +1,22 @@
 """GitHub Actions step-summary panel for the aggregator.
 
-Renders a three-section markdown panel onto ``$GITHUB_STEP_SUMMARY``:
+Renders a four-section markdown panel onto ``$GITHUB_STEP_SUMMARY``:
 
   1. Headline + status breakdown — the high-level health number plus a
      semantic grouping (Passed / Passed-on-retry / Failed / Known issues
      (xfailed) / Skipped) so the wide raw-status set isn't dumped at the
      reader.
-  2. Failures — failed/error rows from ``test_rows``, capped at
+  2. Per-suite breakdown with the exact matrix labels.
+  3. Failures — failed/error rows from ``test_rows``, capped at
      :data:`_MAX_AGGREGATED_FAILURES_IN_PANEL`. Full failures live in the
      failures CSV.
-  3. Per-group breakdown — file-level stats collapsed by top-level
+  4. Per-group breakdown — file-level stats collapsed by top-level
      directory (``dynamo/``, ``distributed/``, etc.) so the table stays
      readable on the full suite.
 
 Lives as its own module (alongside ``step_summary.py`` for the per-node
 panel) so the aggregator file stays focused on parsing and CSV output.
-The canonical per-class summary CSV is unchanged — this is panel-only.
+Canonical test IDs remain unchanged.
 """
 
 from __future__ import annotations
@@ -107,8 +108,7 @@ def _aggregated_failures(test_rows: list[dict]) -> list[dict]:
 def write_github_summary(result: dict) -> None:
     """Write the aggregator's GitHub Actions step summary panel.
 
-    Three sections, top-to-bottom: headline + status breakdown, failures
-    table (capped), per-group breakdown. See module docstring.
+    Show overall status, suites, failures, and groups. See module docstring.
     """
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_file:
@@ -157,7 +157,27 @@ def write_github_summary(result: dict) -> None:
                 f.write(f"| **{label}** | {count} | {breakdown} |\n")
             f.write("\n")
 
-        # ---------- Section 2: failures ----------
+        suite_stats = result.get("suite_stats", {})
+        suite_durations = result.get("suite_durations", {})
+        if suite_stats:
+            f.write("## Per-suite breakdown\n\n")
+            f.write(
+                f"| suite | {' | '.join(sorted_statuses)} "
+                "| total | pass_rate(%) | duration(sec) |\n"
+            )
+            f.write("|---" * (len(sorted_statuses) + 4) + "|\n")
+            for label in sorted(suite_stats):
+                counts = [suite_stats[label].get(s, 0) for s in sorted_statuses]
+                suite_pass_rate = _calc_pass_rate(suite_stats[label])
+                suite_duration = round(suite_durations.get(label, 0), 3)
+                display_label = label.replace("|", "\\|")
+                f.write(
+                    f"| {display_label} | {' | '.join(str(c) for c in counts)} | "
+                    f"{sum(counts)} | {suite_pass_rate} | {suite_duration} |\n"
+                )
+            f.write("\n")
+
+        # ---------- Section 3: failures ----------
         failures = _aggregated_failures(test_rows)
         if failures:
             f.write(f"## Failures ({len(failures)} total)\n\n")
@@ -168,8 +188,8 @@ def write_github_summary(result: dict) -> None:
                     "full list in the failures CSV._\n\n"
                 )
                 shown = failures[:_MAX_AGGREGATED_FAILURES_IN_PANEL]
-            f.write("| test_id | status | error |\n")
-            f.write("|---|---|---|\n")
+            f.write("| suite | test_id | status | error |\n")
+            f.write("|---|---|---|---|\n")
             for row in shown:
                 # First line of the error only — markdown tables can't
                 # span newlines without breaking the grid.
@@ -177,11 +197,12 @@ def write_github_summary(result: dict) -> None:
                 err = reason.splitlines()[0] if reason else ""
                 err = err.replace("|", "\\|")
                 test_id = (row.get("test_id") or row.get("nodeid", "")).replace("|", "\\|")
+                label = (row.get("artifact_label") or "unknown").replace("|", "\\|")
                 status = row.get("status", "")
-                f.write(f"| `{test_id}` | {status} | {err} |\n")
+                f.write(f"| {label} | `{test_id}` | {status} | {err} |\n")
             f.write("\n")
 
-        # ---------- Section 3: per-group breakdown ----------
+        # ---------- Section 4: per-group breakdown ----------
         visible_units = [u for u in sorted(panel_stats) if not _is_all_skipped(panel_stats[u])]
         hidden_count = len(panel_stats) - len(visible_units)
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <exception>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -42,6 +43,12 @@ class ExecutionRuntimeException : public std::runtime_error {
   uint64_t GetSeqId() const { return seq_id_.value(); }
 };
 
+// Thrown before any queue when no runtime worker runs the operation's device.
+class UnscheduledDeviceError : public std::runtime_error {
+ public:
+  explicit UnscheduledDeviceError(const std::string& message) : std::runtime_error(message) {}
+};
+
 // Type trait to check if a type is a Neuron runtime exception
 template <typename T>
 struct is_neuron_runtime_exception : std::false_type {};
@@ -54,6 +61,16 @@ struct is_neuron_runtime_exception<ExecutionRuntimeException> : std::true_type {
 
 template <typename T>
 inline constexpr bool is_neuron_runtime_exception_v = is_neuron_runtime_exception<T>::value;
+
+inline std::string ExceptionMessage(const std::exception_ptr& error) {
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::exception& e) {
+    return e.what();
+  } catch (...) {
+    return "The Neuron operation failed with an unknown error.";
+  }
+}
 
 }  // namespace torch_neuronx
 

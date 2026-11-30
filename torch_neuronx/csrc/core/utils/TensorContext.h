@@ -18,6 +18,8 @@ struct TensorContext {
   std::vector<int64_t> shape;  // Tensor shape/dimensions
   size_t storage_offset;       // Offset within storage
   c10::TensorOptions options;  // Tensor options (dtype, device, layout, requires_grad)
+  // Synthesized and noncontiguous contexts need an explicit physical binding contract.
+  bool raw_linear_binding = false;
 
   // Factory method to create TensorContext from a PyTorch tensor
   static TensorContext FromTensor(const at::Tensor& tensor) {
@@ -26,7 +28,8 @@ struct TensorContext {
                          static_cast<size_t>(tensor.element_size()),
                          tensor.sizes().vec(),
                          static_cast<size_t>(tensor.storage_offset()),
-                         tensor.options().requires_grad(tensor.requires_grad())};
+                         tensor.options().requires_grad(tensor.requires_grad()),
+                         tensor.is_contiguous() && !tensor.is_conj() && !tensor.is_neg()};
   }
 
   // Getter methods for convenient access

@@ -272,11 +272,7 @@ class TestMaskedScatter:
             x.masked_scatter(mask, source)
 
     def test_source_too_small_raises(self, device):
-        """source must hold at least as many elements as the True mask count.
-
-        CPU raises here. The Neuron gather clamps an out-of-range rank instead of
-        a fault, so the eager path checks the count on the host and raises.
-        """
+        """source must hold at least as many elements as the True mask count."""
         x = torch.arange(10, dtype=torch.float32, device=device)
         mask = torch.tensor(
             [0, 0, 0, 0, 1, 0, 1, 0, 1, 0], dtype=torch.bool, device=device
@@ -285,12 +281,52 @@ class TestMaskedScatter:
 
         with pytest.raises(RuntimeError, match=r"needs 3"):
             x.masked_scatter(mask, short)
+            torch.neuron.synchronize()
         with pytest.raises(RuntimeError, match=r"needs 3"):
             x.clone().masked_scatter_(mask, short)
+            torch.neuron.synchronize()
 
         # An exact-size source must not raise.
         exact = torch.zeros(3, dtype=torch.float32, device=device)
         x.masked_scatter(mask, exact)
+        torch.neuron.synchronize()
+
+    def test_source_too_small_raises_on_cached_shape(self, device):
+        x = torch.zeros(4, 8, device=device)
+        src = torch.randn(16, device=device)
+        ok = torch.tensor([1, 0, 1, 0], dtype=torch.bool, device=device).unsqueeze(-1)
+        x.masked_scatter(ok, src)
+        torch.neuron.synchronize()
+
+        too_many = torch.tensor([1, 1, 1, 0], dtype=torch.bool, device=device).unsqueeze(-1)
+        with pytest.raises(RuntimeError, match=r"needs 24"):
+            x.masked_scatter(too_many, src)
+            torch.neuron.synchronize()
+
+    def test_source_too_small_raises_on_expanded_mask(self, device):
+        ok_rows = torch.tensor([1, 0, 1, 0], dtype=torch.bool)
+        bad_rows = torch.tensor([1, 1, 1, 0], dtype=torch.bool)
+        src_cpu = torch.randn(16)
+        x = torch.zeros(4, 8, device=device)
+        src = src_cpu.to(device)
+
+        ok = ok_rows.to(device).unsqueeze(-1).expand(4, 8)
+        with track_neuron_ops():
+            got = x.masked_scatter(ok, src)
+            torch.neuron.synchronize()
+            assert_op_runs_on_neuron("aten::masked_scatter")
+        want = torch.zeros(4, 8).masked_scatter(ok_rows.unsqueeze(-1).expand(4, 8), src_cpu)
+        torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+
+        with pytest.raises(RuntimeError):
+            torch.zeros(4, 8).masked_scatter(bad_rows.unsqueeze(-1).expand(4, 8), src_cpu)
+        too_many = bad_rows.to(device).unsqueeze(-1).expand(4, 8)
+        with pytest.raises(RuntimeError, match=r"source has 16 elements"):
+            x.masked_scatter(too_many, src)
+            torch.neuron.synchronize()
+        with pytest.raises(RuntimeError, match=r"source has 16 elements"):
+            x.clone().masked_scatter_(too_many, src)
+            torch.neuron.synchronize()
 
     # ── autograd : aten::masked_scatter_backward ─────────────────────────────
 
@@ -318,3 +354,58 @@ class TestMaskedScatter:
         gx_cpu, gs_cpu = run(torch.device("cpu"))
         torch.testing.assert_close(gx.cpu(), gx_cpu)
         torch.testing.assert_close(gs.cpu(), gs_cpu)
+
+    @pytest.mark.parametrize("expand", [False, True], ids=["unsqueeze", "expand"])
+    @pytest.mark.parametrize(
+        "shape,row_pattern",
+        [
+            ((1, 64, 32), "block"),
+            ((2, 48, 16), "random"),
+            ((3, 16), "random"),
+        ],
+    )
+    def test_row_mask(self, device, shape, row_pattern, expand):
+        g = torch.Generator().manual_seed(0)
+        rows = shape[:-1]
+        if row_pattern == "block":
+            ids = torch.zeros(rows, dtype=torch.bool)
+            ids[..., 8:24] = True
+        else:
+            ids = torch.rand(rows, generator=g) > 0.6
+        n = int(ids.sum()) * shape[-1]
+        x_cpu = torch.randn(shape, generator=g)
+        s_cpu = torch.randn(n + 3, generator=g)
+        go_cpu = torch.randn(shape, generator=g)
+
+        def run(dev):
+            mask = ids.to(dev).unsqueeze(-1)
+            if expand:
+                mask = mask.expand(shape)
+            x = x_cpu.to(dev).clone().requires_grad_(True)
+            s = s_cpu.to(dev).clone().requires_grad_(True)
+            out = x.masked_scatter(mask, s)
+            out.backward(go_cpu.to(dev))
+            inplace = x_cpu.to(dev).clone().masked_scatter_(mask, s_cpu.to(dev))
+            return out.detach(), inplace, x.grad, s.grad
+
+        with track_neuron_ops():
+            got = run(device)
+            assert_op_runs_on_neuron("aten::masked_scatter")
+            assert_op_runs_on_neuron("aten::masked_scatter_backward")
+        for g_n, g_c in zip(got, run(torch.device("cpu")), strict=True):
+            torch.testing.assert_close(g_n.cpu(), g_c, rtol=0, atol=0)
+
+    def test_expanded_mask_selects_row_path(self, device):
+        from torch_neuronx.python_ops.torch_mlir.ops import indexing
+
+        x = torch.randn(2, 4, 8, device=device)
+        rows = torch.rand(2, 4, device=device) > 0.5
+        src = torch.randn(64, device=device)
+        expanded = rows.unsqueeze(-1).expand(2, 4, 8)
+
+        fn, _, _ = indexing.torch_masked_scatter(x, expanded, src)
+        assert fn is indexing._masked_scatter_row_mask_fn
+        fn, _, _ = indexing.torch_masked_scatter(x, expanded.contiguous(), src)
+        assert fn is indexing._masked_scatter_fn
+        fn, _, _ = indexing.torch_masked_scatter_backward(x, expanded, [64])
+        assert fn is indexing._masked_scatter_backward_row_mask_fn

@@ -311,6 +311,23 @@ class TestRandomFrom:
         assert vals.min() >= 5
         assert vals.max() <= 7  # exclusive upper bound
 
+    @pytest.mark.parametrize(
+        "dtype,lo,hi",
+        [(torch.int8, -100, 100), (torch.int16, -1000, 1000), (torch.uint8, 0, 250)],
+    )
+    def test_random_from_narrow_int_large(self, dtype, lo, hi):
+        """random_.from on a narrow int at a size where the int32 -> narrow convert
+        used to fail to compile (NCC-9649)."""
+        t = torch.empty(4096, dtype=dtype, device="neuron")
+        with track_neuron_ops():
+            t.random_(lo, hi)
+            assert_op_runs_on_neuron("aten::random_.from")
+        vals = t.cpu()
+        assert vals.dtype == dtype
+        assert vals.min() >= lo
+        assert vals.max() < hi
+        assert vals.unique().numel() > 1
+
     def test_random_from_single_value_range(self):
         """Test random_.from with a range holding exactly one value."""
         t = torch.empty(512, dtype=torch.int32, device="neuron")

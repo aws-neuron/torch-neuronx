@@ -7,6 +7,7 @@
 #include "torch_neuronx/csrc/core/NeuronOpsApi.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/dispatch/DispatchUtils.h"
+#include "torch_neuronx/csrc/core/dispatch/DtypeUtils.h"
 #include "torch_neuronx/csrc/core/dispatch/Int64Policy.h"
 
 namespace torch_neuronx {
@@ -21,7 +22,7 @@ namespace dispatch {
 // Returns true if the tensor was modified (caller must write it back).
 static bool PreprocessSingleTensor(at::Tensor& t, const torch::Device& target_device,
                                    bool skip_contiguous, bool is_write_output,
-                                   const char* debug_label) {
+                                   const char* debug_label, bool keep_broadcast_int64 = false) {
   if (!t.defined()) return false;
   bool changed = false;
 
@@ -104,7 +105,10 @@ static bool PreprocessSingleTensor(at::Tensor& t, const torch::Device& target_de
   // i64↔i32x2 boundary mismatch). So always contiguify non-contiguous int64 —
   // DispatchContiguousImpl's CPU-roundtrip yields a clean contiguous int64 that
   // the packed view binds correctly.
-  const bool force_contig = (t.scalar_type() == c10::ScalarType::Long);
+  // A read-only broadcast int64 stays strided: DispatchCore binds its base, and
+  // the lowering extracts the low words at the base shape before the broadcast.
+  const bool force_contig = (t.scalar_type() == c10::ScalarType::Long) &&
+                            !(keep_broadcast_int64 && !is_write_output && IsBroadcastInt64(t));
   if ((!skip_contiguous || force_contig) && !t.is_contiguous()) {
     TORCH_NEURONX_DISPATCH_DEBUG("[PreprocessSingleTensor] ", debug_label, " making contiguous");
     t = t.contiguous();
@@ -142,6 +146,8 @@ void PreprocessArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& s
   // ProcessInputTransformations. When the caller sets skip_contiguous (e.g.
   // aten::contiguous), the kernel handles it itself. Either way, skip here.
   skip_contiguous = skip_contiguous || torch_neuronx::IsPrologueEnabled();
+  const bool keep_broadcast_int64 =
+      torch_neuronx::IsPrologueEnabled() && UsePackedInt64ViewForOp(op_name);
 
   const auto& schema_args = schema.arguments();
 
@@ -281,7 +287,7 @@ void PreprocessArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& s
       const auto& alias_info = schema_args[i].alias_info();
       const bool is_write_output = alias_info != nullptr && alias_info->isWrite();
       if (PreprocessSingleTensor(t, target_device, skip_contiguous, is_write_output,
-                                 debug_label.c_str())) {
+                                 debug_label.c_str(), keep_broadcast_int64 && !is_kwarg)) {
         args[i] = c10::IValue(std::move(t));
       }
       continue;
@@ -299,7 +305,7 @@ void PreprocessArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& s
         at::Tensor t = tl[j];
         std::string elem_label = debug_label + "[" + std::to_string(j) + "]";
         if (PreprocessSingleTensor(t, target_device, skip_contiguous, tl_is_write,
-                                   elem_label.c_str())) {
+                                   elem_label.c_str(), keep_broadcast_int64 && !is_kwarg)) {
           tl[j] = std::move(t);
           list_changed = true;
         }
@@ -337,7 +343,7 @@ void PreprocessArgs(std::vector<c10::IValue>& args, const c10::FunctionSchema& s
             changed = true;
           }
           if (PreprocessSingleTensor(t, target_device, skip_contiguous, list_is_write,
-                                     elem_label.c_str())) {
+                                     elem_label.c_str(), keep_broadcast_int64 && !is_kwarg)) {
             changed = true;
           }
           if (changed) {

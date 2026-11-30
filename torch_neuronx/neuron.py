@@ -198,11 +198,11 @@ def _set_device_rng_seed(seed: int) -> None:
         # Both stacks must be off: _disable_current_modes() pops TorchDispatchMode
         # only, and Tensor.to is intercepted through __torch_function__.
         with _disable_current_modes(), torch._C.DisableTorchFunction():
-            # Cast to int32 until torch-mlir uint32 is there
+            # The kernel loads a uint32 tile; a copy from any other dtype converts by value.
             state = torch.zeros(1, NUM_RNG_SEEDS, dtype=torch.uint32, device="cpu")
             state[0][0] = seed & 0xFFFFFFFF
-            state = state.view(torch.int32).to("neuron")
-            set_rng_state(state)
+            state[0][1] = (seed >> 32) & 0xFFFFFFFF
+            set_rng_state(state.to("neuron"))
     # If nki rng is not available, no-op
 
 
@@ -391,6 +391,22 @@ def stream(stream):
     import torch_neuronx
 
     return torch_neuronx.stream(stream)
+
+
+def StreamContext(stream):  # noqa: N802
+    """Create a context manager that selects a Neuron stream, as ``torch.cuda.StreamContext`` does.
+
+    Args:
+        stream (torch_neuronx.Stream or None): Stream to select. ``None``
+            creates a no-op context.
+
+    Returns:
+        torch_neuronx.StreamContext: Context manager that restores prior streams
+        on exit.
+    """
+    import torch_neuronx
+
+    return torch_neuronx.StreamContext(stream)
 
 
 def current_stream(device=None):
@@ -737,6 +753,29 @@ def empty_cache():
     import torch_neuronx
 
     torch_neuronx.empty_cache()
+
+
+def mem_get_info(device=None):
+    """Return the free and the total device memory in bytes.
+
+    Args:
+        device (int, str, or torch.device, optional): Device to query. Defaults
+            to ``None`` (the current Neuron device).
+
+    Returns:
+        tuple[int, int]: ``(free, total)`` HBM bytes from the Neuron runtime.
+
+    Raises:
+        ValueError: If ``device`` is not a valid Neuron device specification.
+        RuntimeError: If the device index is not valid or the runtime memory query
+            fails.
+
+    Note:
+        This starts the Neuron runtime when needed.
+    """
+    import torch_neuronx
+
+    return torch_neuronx.mem_get_info(device)
 
 
 def peak_memory_stats(device=None):

@@ -472,7 +472,9 @@ def collect_memory_stats(device_name):
     return memory_stats
 
 
-def print_performance_metrics(timings, total_flops, device_name, forward_only=True):
+def print_performance_metrics(
+    timings, total_flops, device_name, forward_only=True, mfu_statistic="third-fastest"
+):
     """
     Calculate and print performance metrics.
 
@@ -482,6 +484,11 @@ def print_performance_metrics(timings, total_flops, device_name, forward_only=Tr
         device_name: Device name for MFU calculation
         forward_only: Whether metrics are for forward-only or forward+backward
     """
+    if len(timings) < 5:
+        raise ValueError("MFU needs at least five measured iterations. Increase benchmark_runs.")
+    if mfu_statistic not in ("median", "third-fastest"):
+        raise ValueError(f"Unknown MFU statistic: {mfu_statistic}")
+
     printf("\n" + "=" * 40)
     printf("PERFORMANCE METRICS")
     printf("=" * 40)
@@ -492,6 +499,7 @@ def print_performance_metrics(timings, total_flops, device_name, forward_only=Tr
     std_time = np.std(timings)
     min_time = np.min(timings)
     max_time = np.max(timings)
+    mfu_time = median_time if mfu_statistic == "median" else np.sort(timings)[2]
 
     printf("\nExecution Time Statistics:")
     printf(f"  Median: {median_time:.2f} ms")
@@ -499,11 +507,9 @@ def print_performance_metrics(timings, total_flops, device_name, forward_only=Tr
     printf(f"  Std Dev: {std_time:.2f} ms")
     printf(f"  Min: {min_time:.2f} ms")
     printf(f"  Max: {max_time:.2f} ms")
+    printf(f"  MFU time ({mfu_statistic}): {mfu_time:.2f} ms")
 
-    # Use the median iteration time: robust to rare host-side scheduling stalls
-    # that spike a single iteration, unlike the mean. Iterations are host-timed
-    # around a device sync, so a descheduled host thread inflates that sample.
-    flops_per_sec = total_flops / (median_time / 1000)
+    flops_per_sec = total_flops / (mfu_time / 1000)
     tflops = flops_per_sec / 1e12
 
     operation_type = "forward pass" if forward_only else "forward+loss+backward"
@@ -528,6 +534,8 @@ def print_performance_metrics(timings, total_flops, device_name, forward_only=Tr
     return {
         "avg_time_ms": avg_time,
         "median_time_ms": median_time,
+        "mfu_time_ms": mfu_time,
+        "mfu_statistic": mfu_statistic,
         "std_time_ms": std_time,
         "min_time_ms": min_time,
         "max_time_ms": max_time,
@@ -557,6 +565,7 @@ def benchmark_block(
     neuron_profile=False,
     with_stack=False,
     exec_mode="eager",
+    mfu_statistic="third-fastest",
 ):
     """
     Generic benchmark function for transformer blocks.
@@ -742,7 +751,9 @@ def benchmark_block(
         total_flops = total_flops * dp_size  ## Total system FLOPS
 
     # Print metrics
-    metrics = print_performance_metrics(benchmark_timings, total_flops, device_name, forward_only)
+    metrics = print_performance_metrics(
+        benchmark_timings, total_flops, device_name, forward_only, mfu_statistic
+    )
 
     # Collect memory stats
     memory_stats = collect_memory_stats(device_name)
@@ -826,7 +837,7 @@ def main():
         "--warmup_runs", type=int, default=1, help="Number of warmup runs (default: 1)"
     )
     parser.add_argument(
-        "--benchmark_runs", type=int, default=3, help="Number of benchmark runs K (default: 3)"
+        "--benchmark_runs", type=int, default=5, help="Number of benchmark runs K (default: 5)"
     )
     parser.add_argument(
         "--device",
@@ -905,6 +916,14 @@ def main():
         help="Enable Neuron/NRT profiling (default: PyTorch profiler only)",
     )
     parser.add_argument(
+        "--mfu-statistic",
+        choices=("median", "third-fastest"),
+        default="median"
+        if os.environ.get("TORCH_NEURONX_ENABLE_HOST_CC") == "1"
+        else "third-fastest",
+        help="Timing statistic for MFU. HostCC uses median; streams uses third-fastest.",
+    )
+    parser.add_argument(
         "--mfu-threshold",
         type=float,
         default=None,
@@ -925,8 +944,22 @@ def main():
 
     parser.add_argument(
         "--metrics",
-        action="store_true",
-        help="Enable NeuronMetrics collection and print full metrics/op-tracking report",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable framework metrics and concat collection. Defaults to environment settings.",
+    )
+
+    parser.add_argument(
+        "--concat-metrics",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable concat counters and bounded records.",
+    )
+    parser.add_argument(
+        "--concat-profile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable bounded concat timing collection.",
     )
 
     parser.add_argument(
@@ -939,19 +972,20 @@ def main():
 
     # Parse all arguments
     args = parser.parse_args()
+    if args.benchmark_runs < 5:
+        parser.error("--benchmark_runs must be at least 5")
     setup_distributed(args.device)
 
-    # Enable metrics collection if requested
-    if args.metrics:
+    collect_metrics = args.metrics or args.concat_metrics or args.concat_profile
+    if args.device == "neuron":
+        from block_perf.metrics_config import configure_metrics
+
         import torch_neuronx.metrics as met
 
-        met.set_enabled(True)
+        collect_metrics = configure_metrics(args.metrics, args.concat_metrics, args.concat_profile)
         met.clear_all()
-        import torch_neuronx
-
-        torch_neuronx.clear_op_tracking()
-        # Enable detailed per-type concatenation profiling via centralized metrics toggle
-        met.set_concatenation_profiling_enabled(True)
+    elif collect_metrics:
+        parser.error("Neuron metrics require --device neuron.")
 
     # Re-import the module (already imported above but we do it again for clarity)
     block_module = importlib.import_module(f"block_perf.{args.block}")
@@ -994,7 +1028,16 @@ def main():
         neuron_profile=args.neuron_profile,
         with_stack=args.with_stack,
         exec_mode=args.exec_mode,
+        mfu_statistic=args.mfu_statistic,
     )
+
+    if collect_metrics:
+        if args.device == "neuron":
+            torch.neuron.synchronize()
+        concat_metrics = met.get_concatenation_group_metrics()
+        concat_metrics.update(met.get_concatenation_metrics())
+        concat_metrics["aggregate"] = met.get_metrics_dict("Concatenation")
+        concat_metrics["profiling"] = met.get_concatenation_profiling_status()
 
     # Save results if requested
     if args.save_results and (
@@ -1013,6 +1056,8 @@ def main():
                 "memory_stats": results.get("memory_stats"),
             },
         }
+        if collect_metrics:
+            output_data["concatenation_metrics"] = concat_metrics
 
         with open(args.output_file, "w") as f:
             json.dump(output_data, f, indent=2, default=str)
@@ -1042,7 +1087,7 @@ def main():
                 printf("PASSED")
 
     # Print metrics report if enabled
-    if args.metrics:
+    if collect_metrics:
         import torch_neuronx
         import torch_neuronx.metrics as met
 
@@ -1087,10 +1132,22 @@ def main():
             printf(f"\nConcatenated op groups ({len(concatenated_ops)}):")
             for concat_name, original_ops in concatenated_ops.items():
                 count = execution_counts.get(concat_name, 0)
-                cache_hits = max(0, count - 1)
-                printf(f"  {concat_name}  (executions={count}, cache_hits={cache_hits})")
+                printf(f"  {concat_name}  (group_creations={count})")
                 for orig in original_ops:
                     printf(f"    <- {orig}")
+
+        printf("\nGroup lifecycle records:")
+        for group in concat_metrics["groups"]:
+            printf(
+                f"  group={group['group_id']} ops={group['original_op_count']} "
+                f"state={group['state']}"
+            )
+        for fallback in concat_metrics["fallbacks"]:
+            printf(
+                f"  fallback={fallback['fallback_id']} ops={fallback['original_op_count']} "
+                f"reason={fallback['reason']}"
+            )
+        printf(f"  Dropped records: {concat_metrics['dropped_records']}")
 
         # Per-type concatenation profiles
         profiles = torch_neuronx.get_concatenation_profiles()

@@ -278,8 +278,8 @@ contract.
 
 **Phase 2.NN starts as soon as its PR opens**  -  don't wait for the rest of the
 batch. For each op with an open PR, spawn a **Reviewer** subagent
-(`subagent_type: pr-review`, read-only on source) that runs
-`/pr-review` in PR mode and **publishes** the review via the GitHub Reviews API
+(`subagent_type: general-purpose`, read-only on source) that runs the
+`/pr-review` skill in PR mode with the instruction `auto post comments`, and **publishes** the review via the GitHub Reviews API
 (`event: "COMMENT"`  -  agent-raised PRs are self-reviews; `APPROVE` /
 `REQUEST_CHANGES` will 422). Keep hardware-bound Implementer spawns and
 read-only Reviewer spawns in **separate** parallel-Agent calls.

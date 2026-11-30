@@ -120,8 +120,8 @@ class NeuronWatchdog {
   std::mutex work_mutex_;
   std::condition_variable work_cv_;
 
-  // Tensor shelves from completed work, to be cleaned up on main thread.
-  // Shelves for deferred tensor cleanup
+  // Tensor shelves for deferred cleanup by cleanupCompletedShelves(): shelves of
+  // timed-out work, and of work that completes during stop().
   // Stores unique_ptr<TensorShelf> moved from completed work.
   // Ownership transfers from work -> watchdog via detachStashedTensorShelf().
   std::vector<std::unique_ptr<TensorShelf>> shelvesToUnstash_;

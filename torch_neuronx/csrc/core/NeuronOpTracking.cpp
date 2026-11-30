@@ -1,9 +1,14 @@
 #include "NeuronOpTracking.h"
 
+#include <algorithm>
 #include <atomic>
-#include <cstdlib>
+#include <iterator>
+#include <stdexcept>
 
 #include "NeuronLogging.h"
+#include "OperationContext.h"
+#include "concatenation/ConcatenationMetrics.h"
+#include "metrics/NeuronMetrics.h"
 
 namespace torch_neuronx {
 
@@ -72,51 +77,55 @@ ConcatenatedOpTracker& ConcatenatedOpTracker::getInstance() {
   return instance;
 }
 
-void ConcatenatedOpTracker::record(const std::string& concat_op_name,
-                                   const std::vector<std::string>& original_ops) {
-  std::lock_guard<std::mutex> lock(tracker_mutex_);
-  // Only insert on first occurrence to avoid redundant vector copies in
-  // steady-state (same concatenated group executed many times; constituent
-  // ops don't change).
-  if (concatenated_ops_.find(concat_op_name) == concatenated_ops_.end()) {
-    concatenated_ops_.emplace(concat_op_name, original_ops);
+void ConcatenatedOpTracker::configure(bool enabled, size_t max_records) {
+  if (max_records == 0) {
+    throw std::invalid_argument("The definition limit is zero. Set a positive limit.");
   }
-  // Always increment execution count (tracks first-time vs cached executions)
-  execution_counts_[concat_op_name]++;
+  std::lock_guard<std::mutex> lock(tracker_mutex_);
+  if (enabled) definitions_.resize(max_records);
+  enabled_ = enabled;
+}
+
+void ConcatenatedOpTracker::record_cached(
+    uint64_t& id, const std::string& name,
+    const std::vector<at::neuron::OperationContext*>& operations) {
+  std::lock_guard<std::mutex> lock(tracker_mutex_);
+  if (!enabled_) return;
+  if (auto* record = definitions_.find(id)) {
+    ++record->formations;
+    return;
+  }
+  ConcatDefinitionRecord record;
+  record.name = name;
+  record.formations = 1;
+  record.original_ops.reserve(operations.size());
+  for (auto* operation : operations) record.original_ops.push_back(operation->GetOpName());
+  id = definitions_.push(std::move(record));
 }
 
 std::unordered_map<std::string, std::vector<std::string>>
 ConcatenatedOpTracker::get_concatenated_ops() const {
   std::lock_guard<std::mutex> lock(tracker_mutex_);
-  return concatenated_ops_;
+  std::unordered_map<std::string, std::vector<std::string>> result;
+  definitions_.for_each([&](const auto& record) { result[record.name] = record.original_ops; });
+  return result;
 }
 
 std::unordered_map<std::string, int64_t> ConcatenatedOpTracker::get_execution_counts() const {
   std::lock_guard<std::mutex> lock(tracker_mutex_);
-  return execution_counts_;
+  std::unordered_map<std::string, int64_t> result;
+  definitions_.for_each([&](const auto& record) { result[record.name] += record.formations; });
+  return result;
+}
+
+uint64_t ConcatenatedOpTracker::dropped_records() const {
+  std::lock_guard<std::mutex> lock(tracker_mutex_);
+  return definitions_.dropped();
 }
 
 void ConcatenatedOpTracker::clear() {
   std::lock_guard<std::mutex> lock(tracker_mutex_);
-  concatenated_ops_.clear();
-  execution_counts_.clear();
-}
-
-void logConcatenatedOpExecuted(const std::string& concat_op_name,
-                               const std::vector<std::string>& original_op_names) {
-  ConcatenatedOpTracker::getInstance().record(concat_op_name, original_op_names);
-}
-
-// ConcatenationProfiler singleton implementation
-// Default disabled. Enable via TORCH_NEURONX_CONCATENATION_PROFILING=1 or set_enabled(true).
-static std::atomic<bool> g_concatenation_profiling_enabled{false};
-
-ConcatenationProfiler::ConcatenationProfiler() {
-  // Check env var on construction
-  const char* env = std::getenv("TORCH_NEURONX_CONCATENATION_PROFILING");
-  if (env && std::string(env) == "1") {
-    g_concatenation_profiling_enabled.store(true, std::memory_order_relaxed);
-  }
+  definitions_.clear();
 }
 
 ConcatenationProfiler& ConcatenationProfiler::getInstance() {
@@ -125,31 +134,73 @@ ConcatenationProfiler& ConcatenationProfiler::getInstance() {
 }
 
 bool ConcatenationProfiler::is_enabled() const {
-  return g_concatenation_profiling_enabled.load(std::memory_order_relaxed);
+  return ConcatenationMetrics::getInstance().profiling_enabled();
 }
 
-void ConcatenationProfiler::set_enabled(bool enabled) {
-  g_concatenation_profiling_enabled.store(enabled, std::memory_order_relaxed);
+void ConcatenationProfiler::set_enabled(bool enabled, size_t max_samples, size_t max_types) {
+  if (max_samples == 0 || max_types == 0) {
+    throw std::invalid_argument("A profile limit is zero. Set positive sample and type limits.");
+  }
+  std::lock_guard<std::mutex> lock(profiler_mutex_);
+  if (enabled) {
+    for (auto& [name, profile] : profiles_) profile.samples.resize(max_samples);
+    while (profiles_.size() > max_types) {
+      auto last = std::prev(profiles_.end());
+      dropped_types_ += last->second.invocation_count;
+      profiles_.erase(last);
+    }
+    max_samples_ = max_samples;
+    max_types_ = max_types;
+  }
+  ConcatenationMetrics::getInstance().set_profiling_enabled(enabled);
+}
+
+std::map<std::string, uint64_t> ConcatenationProfiler::status() const {
+  std::lock_guard<std::mutex> lock(profiler_mutex_);
+  return {{"enabled", is_enabled()},
+          {"max_samples", max_samples_},
+          {"max_types", max_types_},
+          {"retained_types", profiles_.size()},
+          {"dropped_types", dropped_types_}};
 }
 
 void ConcatenationProfiler::record(const std::string& concat_op_name, double merge_time_ns,
                                    int64_t group_size) {
   if (!is_enabled()) return;
   std::lock_guard<std::mutex> lock(profiler_mutex_);
-  auto& profile = profiles_[concat_op_name];
-  profile.merge_times_ns.push_back(merge_time_ns);
-  profile.group_sizes.push_back(group_size);
-  profile.invocation_count++;
+  auto it = profiles_.find(concat_op_name);
+  if (it == profiles_.end()) {
+    if (profiles_.size() == max_types_) {
+      ++dropped_types_;
+      return;
+    }
+    ProfileHistory history;
+    history.samples.resize(max_samples_);
+    it = profiles_.emplace(concat_op_name, std::move(history)).first;
+  }
+  auto& profile = it->second;
+  profile.samples.push({merge_time_ns, group_size});
+  ++profile.invocation_count;
 }
 
 std::unordered_map<std::string, ConcatTypeProfile> ConcatenationProfiler::get_profiles() const {
   std::lock_guard<std::mutex> lock(profiler_mutex_);
-  return profiles_;
+  std::unordered_map<std::string, ConcatTypeProfile> result;
+  for (const auto& [name, history] : profiles_) {
+    auto& profile = result[name];
+    profile.invocation_count = history.invocation_count;
+    history.samples.for_each([&](const auto& sample) {
+      profile.merge_times_ns.push_back(sample.merge_time_ns);
+      profile.group_sizes.push_back(sample.group_size);
+    });
+  }
+  return result;
 }
 
 void ConcatenationProfiler::clear() {
   std::lock_guard<std::mutex> lock(profiler_mutex_);
   profiles_.clear();
+  dropped_types_ = 0;
 }
 
 void logConcatenationProfile(const std::string& concat_op_name, double merge_time_ns,
@@ -182,6 +233,7 @@ void clearOpTracking() {
   ExecutedOpTracker::getInstance().clear();
   ConcatenatedOpTracker::getInstance().clear();
   ConcatenationProfiler::getInstance().clear();
+  ConcatenationGroupTracker::getInstance().clear();
 }
 
 }  // namespace torch_neuronx

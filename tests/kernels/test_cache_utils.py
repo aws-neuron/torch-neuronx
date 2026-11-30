@@ -57,10 +57,8 @@ class TestCleanupCompilationArtifacts:
             },
         ):
             job = CompilationJob("test_op")
-            # Create job directory by saving something
-            mock_gm = MagicMock()
-            mock_gm.print_readable.return_value = "graph content"
-            job.save_fx_graph("test", mock_gm)
+            # Create the job directory (the save_* dumps need preservation)
+            job.get_err_mlir_path("test")
 
             assert job._job_dir.exists()
             job.cleanup()
@@ -79,10 +77,8 @@ class TestCleanupCompilationArtifacts:
             },
         ):
             job = CompilationJob("test_op")
-            # Create job directory by saving something
-            mock_gm = MagicMock()
-            mock_gm.print_readable.return_value = "graph content"
-            job.save_fx_graph("test", mock_gm)
+            # Create the job directory (the save_* dumps need preservation)
+            job.get_err_mlir_path("test")
 
             # Get the neuronx-cc working directory path (C++ creates it, we mock here)
             cc_workdir = job.get_neuronx_cc_workdir()
@@ -111,10 +107,8 @@ class TestCleanupCompilationArtifacts:
             },
         ):
             job = CompilationJob("test_op")
-            # Create job directory by saving something
-            mock_gm = MagicMock()
-            mock_gm.print_readable.return_value = "graph content"
-            job.save_fx_graph("test", mock_gm)
+            # Create the job directory (the save_* dumps need preservation)
+            job.get_err_mlir_path("test")
 
             with patch("shutil.rmtree") as mock_rmtree:
                 mock_rmtree.side_effect = OSError("Permission denied")
@@ -178,7 +172,13 @@ class TestCompilationJob:
 
     def test_save_fx_graph(self, mock_rank):
         """Test FX graph save"""
-        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir)}):
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
             mock_gm = MagicMock()
             mock_gm.print_readable.return_value = "graph content"
 
@@ -191,7 +191,13 @@ class TestCompilationJob:
 
     def test_save_transformed_fx(self, mock_rank):
         """Test transformed FX graph save"""
-        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir)}):
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
             mock_gm = MagicMock()
             mock_gm.print_readable.return_value = "graph content"
 
@@ -204,7 +210,13 @@ class TestCompilationJob:
 
     def test_save_raw_torch(self, mock_rank):
         """Test RAW Torch IR save"""
-        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir)}):
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
             mock_mlir = MagicMock()
             mock_mlir.operation.get_asm.return_value = "raw torch mlir content"
 
@@ -219,7 +231,13 @@ class TestCompilationJob:
 
     def test_save_stablehlo(self, mock_rank):
         """Test StableHLO save"""
-        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir)}):
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
             mock_mlir = MagicMock()
             mock_mlir.operation.get_asm.return_value = "stablehlo mlir content"
 
@@ -251,7 +269,13 @@ class TestCompilationJob:
 
     def test_model_name_lowercased_in_paths(self, mock_rank):
         """Test that model names are lowercased in file paths"""
-        with patch.dict(os.environ, {"TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir)}):
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
             mock_gm = MagicMock()
             mock_gm.print_readable.return_value = "graph content"
 
@@ -282,6 +306,79 @@ class TestCompilationJob:
         ):
             job_no_preserve = CompilationJob("test_op")
         assert job_no_preserve.preserve is False
+
+
+@patch("torch_neuronx.utils.get_rank", return_value=0)
+class TestDebugDumpsNeedPreservation:
+    """The save_* dumps need TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1."""
+
+    def setup_method(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+
+    def teardown_method(self):
+        if self.temp_dir.exists():
+            shutil.rmtree(self.temp_dir)
+
+    @staticmethod
+    def _save_all(job):
+        gm = MagicMock()
+        gm.print_readable.return_value = "graph content"
+        mlir = MagicMock()
+        mlir.operation.get_asm.return_value = "mlir content"
+        paths = [
+            job.save_fx_graph("MyModel", gm),
+            job.save_pass_fx("MyModel", gm, "SomePass"),
+            job.save_transformed_fx("MyModel", gm),
+            job.save_raw_torch("MyModel", mlir),
+            job.save_stablehlo("MyModel", mlir),
+        ]
+        return paths, gm, mlir
+
+    def test_without_preservation_nothing_is_written(self, mock_rank):
+        """With the variable unset, each save returns None, renders nothing, makes no folder."""
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS"
+        }
+        env["TORCH_NEURONX_DEBUG_DIR"] = str(self.temp_dir)
+        with patch.dict(os.environ, env, clear=True):
+            job = CompilationJob("test_op")
+            paths, gm, mlir = self._save_all(job)
+
+        assert paths == [None] * 5
+        gm.print_readable.assert_not_called()
+        mlir.operation.get_asm.assert_not_called()
+        assert not (self.temp_dir / "torch_neuronx").exists()
+
+    def test_preservation_off_writes_nothing(self, mock_rank):
+        """TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=0 writes nothing either."""
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "0",
+            },
+        ):
+            job = CompilationJob("test_op")
+            paths, _, _ = self._save_all(job)
+
+        assert paths == [None] * 5
+        assert not (self.temp_dir / "torch_neuronx").exists()
+
+    def test_with_preservation_every_dump_is_written(self, mock_rank):
+        """With the variable set to 1, all five dumps go into the job directory."""
+        with patch.dict(
+            os.environ,
+            {
+                "TORCH_NEURONX_DEBUG_DIR": str(self.temp_dir),
+                "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1",
+            },
+        ):
+            job = CompilationJob("test_op")
+            paths, _, _ = self._save_all(job)
+
+        assert all(p is not None and p.exists() and p.parent.parent == job._job_dir for p in paths)
 
 
 @patch("torch_neuronx.utils.get_rank", return_value=0)
@@ -386,10 +483,8 @@ class TestCompilationJobContextManager:
             ),
             compilation_job("test_op") as job,
         ):
-            # Create some artifacts
-            mock_gm = MagicMock()
-            mock_gm.print_readable.return_value = "graph content"
-            job.save_fx_graph("test", mock_gm)
+            # Create the job directory (the save_* dumps need preservation)
+            job.get_err_mlir_path("test")
             job_dir = job._job_dir
             assert job_dir.exists()
 
@@ -430,9 +525,8 @@ class TestCompilationJobContextManager:
             job_dir = None
             try:
                 with compilation_job("test_op") as job:
-                    mock_gm = MagicMock()
-                    mock_gm.print_readable.return_value = "graph content"
-                    job.save_fx_graph("test", mock_gm)
+                    # Create the job directory (the save_* dumps need preservation)
+                    job.get_err_mlir_path("test")
                     job_dir = job._job_dir
                     assert job_dir.exists()
                     raise ValueError("Test exception")
@@ -491,3 +585,29 @@ class TestCompilationJobContextManager:
             assert fx_path.exists()
             assert transformed_path.exists()
             assert "graph content" in fx_path.read_text()
+
+
+class TestPassFxDumpSwitch:
+    """TORCH_NEURONX_DUMP_PASS_FX gates the per-pass FX dumps separately from the other dumps."""
+
+    def test_off_by_default(self):
+        from torch_neuronx.kernels.cache_utils import is_pass_fx_dump_enabled
+
+        with patch.dict(
+            os.environ, {"TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS": "1"}, clear=False
+        ):
+            os.environ.pop("TORCH_NEURONX_DUMP_PASS_FX", None)
+            assert not is_pass_fx_dump_enabled()
+
+    def test_values(self):
+        from torch_neuronx.kernels.cache_utils import is_pass_fx_dump_enabled
+
+        for value, expected in (
+            ("1", True),
+            ("true", True),
+            ("YES", True),
+            ("0", False),
+            ("", False),
+        ):
+            with patch.dict(os.environ, {"TORCH_NEURONX_DUMP_PASS_FX": value}):
+                assert is_pass_fx_dump_enabled() is expected

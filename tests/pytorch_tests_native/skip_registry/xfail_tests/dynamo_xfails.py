@@ -22,7 +22,6 @@ DYNAMO_SCALAR_TENSOR_TYPE_MISMATCH = [
     "DynamicShapesReproTests::test_issue111522_dynamic_shapes",
     "DynamicShapesReproTests::test_omegaconf_listconfig_iter_dynamic_shapes",
     "NestedGraphBreakLoggingTests::test_try_block_with_graph_break_suppression",
-    "TestBytecodeDebugger::test_stack_variable_access",
     "AOTAutogradCacheTests::test_pre_grad_passes_timing_late_with_uuid",
     "DynamicShapesAotAutogradFallbackTests::test_mutation_dynamic_shapes",
     "DynamicShapesFunctionTests::test_itemgetter_dynamic_shapes",
@@ -58,7 +57,6 @@ DYNAMO_UNRESOLVED_MATERIALIZATION_I64 = [
     "DynamicShapesMiscTests::test_item_changes_dynamic_shapes",
     "DynamicShapesMiscTests::test_item_changes_new_shape_dynamic_shapes",
     "DynamicShapesReproTests::test_trace_functional_tensor_with_dynamic_shapes",
-    "TestBytecodeDebugger::test_stack_command",
     "DynamicShapesFunctionTests::test_methodcaller_dynamic_shapes",
     "HOPCacheTests::test_checkpoint_with_dropout_caches_correctly",
     "*ReproTests::test_torch_compile_in_compile_frame*",
@@ -77,13 +75,8 @@ DYNAMO_GRADIENT_DEVICE_MISMATCH = [
     "AotAutogradFallbackTests::test_eager_sequence_nr",
     "AotAutogradFallbackTests::test_grad_inputs_alias_inputs",
     "AotAutogradFallbackTests::test_joint_custom_pass",
-    "AutogradFunctionTests::test_nullified_ctx_manager_side_effect_in_backward",
-    "AutogradFunctionTests::test_nullified_dict_attr_side_effect_in_backward",
-    "AutogradFunctionTests::test_nullified_integer_counter_in_backward",
-    "AutogradFunctionTests::test_read_after_mutate_in_backward",
     "BackwardHigherOrderOpTests::test_invoke_in_pt2_compiled_autograd",
     "DynamicShapesReproTests::test_mem_leak_guards_dynamic_shapes",
-    "*FunctionTests::test_elipsis*",
     "FxGraphRunnableTest::test_dynamic_shapes_run",
     "*MiscTests::test_compile_with_userland_fake_tensor_mode*",
     "OptimizedModuleTest::test_dunder_call_explicitly",
@@ -106,7 +99,6 @@ DYNAMO_GRADIENT_DEVICE_MISMATCH = [
 
 DYNAMO_DEVICE_MISMATCH_MIXED = [
     "DynamicShapesReproTests::test_guard_fail_tensor_bool_dynamic_shapes",
-    "*ReproTests::test_guard_fail_tensor_bool*",
     "TestDynamoTimed::test_dynamo_timed",
     "TestPackage::test_classmethod_qualname_device_cpu",
     "TestUtils::test_graph_break_counting",
@@ -154,9 +146,9 @@ DYNAMO_FAILED_TO_LEGALIZE_OPERATOR = [
     "*MiscTests::test_storage_return*",
     "*ReproTests::test_amp_foreach_fake_impl*",
     "TestNestedTensor::test_subclass_with_mutation_in_graph",
-    "TestStreams::test_event_record_before_input_mutation_no_error",
-    "TestStreams::test_event_record_on_different_stream_no_error",
-    "TestStreams::test_record_stream_inductor_output_code",
+    "TestStreams*::test_event_record_before_input_mutation_no_error*",
+    "TestStreams*::test_event_record_on_different_stream_no_error*",
+    "TestStreams*::test_record_stream_inductor_output_code*",
     "AOTAutogradCacheTests::test_basic",
     "AOTAutogradCacheTests::test_unsafe_mark_cacheable",
     "AotAutogradFallbackTests::test_alias_inputs",
@@ -216,7 +208,6 @@ DYNAMO_FAILED_TO_LEGALIZE_TENSOR_DIM = [
     "DynamicShapesMiscTests::test_item_dynamic_shapes",
     "DynamicShapesReproTests::test_compile_copy__int_overload_dynamic_shapes",
     "DynamicShapesReproTests::test_negative_floor_div_solve_dynamic_shapes",
-    "SubclassTests::test_subclass_with_disabled_torch_function",
     "AOTAutogradCacheBundledTests::test_autograd_lazy_backward",
     "AOTAutogradCacheBundledTests::test_view_replay",
     "DynamicShapesMiscTests::test_builtin_abs_dynamic_shapes",
@@ -248,8 +239,6 @@ DYNAMO_FAILED_TO_LEGALIZE_CONSTANT_INT = [
     "DynamicShapesMiscTests::test_user_defined_data_descriptor_dynamic_shapes",
     "DynamicShapesReproTests::test_randint_out_dynamic_dynamic_shapes",
     "DynamicShapesReproTests::test_unbind_copy_out_dynamic_shapes",
-    "*ReproTests::test_distributions_subclass*",
-    "*ReproTests::test_unbind_copy_out*",
     "TestCustomBackendAPI::test_backend_recompilation",
     "AOTAutogradCacheTests::test_pre_grad_passes_timing_default_without_uuid",
     "DynamicShapesFunctionTests::test_unary_fold_op_seq_dynamic_shapes",
@@ -277,10 +266,8 @@ DYNAMO_LOWERING_FAILURE_ATEN_GATHER = [
     "AOTAutogradCacheTests::test_cache_hit_logs_aot_graphs",
     "DynamicShapesReproTests::test_many_views_with_mutation_dynamic_shapes",
     "DynamoProfilerTests::test_nested_compilation_events_in_profiler",
-    "HigherOrderOpVmapGuardTests::test_linearize_recompiles",
     "*MiscTests::test_map_with_quantization*",
     "*ReproTests::test_batchnorm_e2e*",
-    "SubclassTests::test_tensor_subclass_with_non_classmethod_torch_function",
     "TestPackage::test_automatic_dynamo_lazy_backward_device_cpu",
     "FxGraphRunnableTest::test_metrics_context",
     "FxGraphRunnableTest::test_toy_model_batch_processing",
@@ -291,7 +278,6 @@ DYNAMO_LOWERING_FAILURE_ATEN_GATHER = [
 DYNAMO_LOWERING_FAILURE_ATEN_ADD = [
     "AOTAutogradCacheBundledTests::test_dynamic_shapes_different_sizes",
     "AOTAutogradCacheTests::test_dynamic_shapes_different_sizes",
-    "*CtxManagerTests::test_autocast_graph_break_method*",
     "DynamicShapesMiscTests::test_overridden_getattribute_dynamic_shapes",
     "*MiscTests::test_tensor_setattr_getset_descriptor*",
     "DynamicShapesMiscTests::test_ordered_dict_alias_reconstruct_dynamic_shapes",
@@ -310,10 +296,8 @@ DYNAMO_LOWERING_FAILURE_ATEN_ZEROS = [
 DYNAMO_LOWERING_FAILURE_ATEN_SCATTER_ADD = [
     "*HooksTests::test_no_recompile_on_hook_identity_change*",
     "TestPackage::test_automatic_dynamo_recompiles_device_cpu",
-    "TestStreams::test_local_stream_return",
     "DynamicShapesAotAutogradFallbackTests::test_alias_inputs_dynamic_shapes",
     "DynamicShapesMiscTests::test_sourceless_namedtuple_dynamic_shapes",
-    "HigherOrderOpVmapGuardTests::test_emit_functorch_guard_if_active",
 ]
 
 DYNAMO_LOWERING_FAILURE_ATEN_CUMSUM = [
@@ -321,7 +305,6 @@ DYNAMO_LOWERING_FAILURE_ATEN_CUMSUM = [
     "DynamicShapesCtxManagerTests::test_autocast_device_dynamic_shapes",
     "DynamicShapesMiscTests::test_defaultdict_dynamic_shapes",
     "AOTAutogradCacheBundledTests::test_pre_grad_passes_timing_early_with_uuid",
-    "AOTAutogradCacheTests::test_invoke_subgraph",
     "AOTAutogradCacheTests::test_pre_grad_passes_timing_early_with_uuid",
     "DynamicShapesMiscTests::test_aot_autograd_propagate_unbacked_symints_shape_dynamic_shapes",
     "DynamicShapesMiscTests::test_new_tensor_break_dynamic_shapes",
@@ -329,7 +312,6 @@ DYNAMO_LOWERING_FAILURE_ATEN_CUMSUM = [
 
 DYNAMO_LOWERING_FAILURE_ATEN_XLOGY = [
     "AOTAutogradCacheTests::test_dtensor_cache_hit",
-    "GraphDededuplicationTests::test_tuple_return",
 ]
 
 DYNAMO_AOT_AUTOGRAD_CACHE_HIT_MISS = [
@@ -350,31 +332,16 @@ DYNAMO_NUMERICAL_PRECISION_INPLACE_OPS = [
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_div_no_rounding_mode_neuron_float16",
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_mul_neuron_bfloat16",
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_mul_neuron_float16",
-    "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_pow_neuron_float16",
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_remainder_neuron_bfloat16",
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_true_divide_neuron_bfloat16",
     "TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_true_divide_neuron_float16",
 ]
 
 DYNAMO_TO_COPY_DISPATCH_FAILURE = [
-    "GetItemTests::test_tensor_getitem_torch_function_subclass",
-    "SubclassTests::test_base_torch_function_tracing",
-    "SubclassTests::test_no_call_to_new",
     "SubclassTests::test_overridden_method_guarding",
-    "SubclassTests::test_subclass_method_override",
-    "SubclassTests::test_tensor_subclass_unpack",
-    "SubclassTests::test_torch_function_call_on_method",
-    "SubclassTests::test_torch_function_call_on_method_arg",
-    "SubclassTests::test_torch_function_reentrant_dispatch",
-    "SubclassTests::test_torch_function_subclass_with_mode",
-    "SubclassTests::test_user_overridden_property_unsupported",
-    "TorchFunctionModeTests::test_torch_function_mode_disable",
-    "*DefaultsTests::test_full_with_tensor_subclass_fill_value*",
-    "NestedGraphBreaksDefaultsTests::test_full_with_tensor_subclass_fill_value_nested_graph_breaks",
 ]
 
 DYNAMO_ERROR_LOG_FORMAT_MISMATCH = [
-    "ErrorMessagesTest::test_assert_failure_in_generic_ctx_mgr",
     "NestedGraphBreakLoggingTests::test_nested_graph_break_different_call_sites_not_suppressed",
     "NestedGraphBreakLoggingTests::test_skipped_frame_with_verbose_traceback_nested",
 ]
@@ -389,13 +356,10 @@ DYNAMO_NUMERICAL_PRECISION_NON_INPLACE = [
     "*MiscTests::test_torch_generator_set_state*",
     "*ReproTests::test_dont_dce_rand*",
     "*ReproTests::test_output_aliases_intermediate*",
-    "TestDefaultBackend::test_set_default_backend",
     "*ReproTests::test_clone_not_memory_dense*",
     "*CtxManagerTests::test_functorch_low_level_jvp_gb_True*",
-    "CtxManagerTestsDeviceNEURON::test_stream_compared_with_stream_neuron",
     "*ReproTests::test_interpolate_nearest_5d_channels_last_stride_backend_aot_eager*",
     "*ReproTests::test_interpolate_nearest_5d_channels_last_stride_backend_inductor*",
-    "NestedGraphBreaksCtxManagerTests::test_functorch_low_level_jvp_gb_True_nested_graph_breaks",
     "NestedGraphBreaksReproTests::test_interpolate_nearest_5d_channels_last_stride_backend_aot_eager_nested_graph_breaks",
     "NestedGraphBreaksReproTests::test_interpolate_nearest_5d_channels_last_stride_backend_inductor_nested_graph_breaks",
 ]
@@ -404,9 +368,6 @@ DYNAMO_VMAP_RECOMPILE_GUARD = [
     "DynamicShapesFuncTorchHigherOrderOpTests::test_vmap_recompile_different_config_dynamic_shapes",
     "DynamicShapesFuncTorchHigherOrderOpTests::test_vmap_recompile_same_config_dynamic_shapes",
     "DynamicShapesFuncTorchHigherOrderOpTests::test_vmap_recompile_with_randomness_dynamic_shapes",
-    "FuncTorchHigherOrderOpTests::test_vmap_recompile_different_config",
-    "FuncTorchHigherOrderOpTests::test_vmap_recompile_same_config",
-    "FuncTorchHigherOrderOpTests::test_vmap_recompile_with_randomness",
 ]
 
 DYNAMO_STREAM_EVENT_TYPE_MISMATCH = [
@@ -416,7 +377,6 @@ DYNAMO_STREAM_EVENT_TYPE_MISMATCH = [
 ]
 
 DYNAMO_GRADIENT_NEURON_TO_CPU = [
-    "BackwardHigherOrderOpTests::test_invoke_in_pt2_compiled_autograd_side_effect",
     "*MiscTests::test_requires_grad_intermediate_chunked_loss_backward*",
 ]
 
@@ -433,20 +393,6 @@ DYNAMO_INPLACE_METADATA_PROPAGATION = [
 ]
 
 DYNAMO_NCC_EMOD023_COMPILATION_FAILURE = [
-    "dynamo/test_dicts.py::DictTests::test_canonical_graph_overlapping_unsqueeze_with_mutation",
-    "dynamo/test_misc.py::MiscTests::test_check_compiles_when_predicate_true_and_message_module_level_fn",
-    "dynamo/test_misc.py::MiscTests::test_check_compiles_when_predicate_true_and_message_non_str_constant",
-    "dynamo/test_misc.py::MiscTests::test_check_compiles_when_predicate_true_and_message_string",
-    "dynamo/test_modules.py::NNModuleTests::test_lazy_module_symbolic_shapes",
-    "dynamo/test_nb_power.py::TestNbPower::test_pow_symnode_and_int",
-    "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_functools_partial_graph_break_preserves_structure",
-    "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_no_grad_nested_fn_graph_break_preserves_structure",
-    "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_no_grad_wrapped_graph_break_preserves_structure",
-    "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_only_graph_break_preserves_structure",
-    "dynamo/test_unspec.py::UnspecTests::test_module_random_random_fullgraph",
-    "dynamo/test_unspec.py::UnspecTests::test_random_module_seed_shuffle",
-    "dynamo/test_unspec.py::UnspecTests::test_random_module_shuffle_sample",
-    "dynamo/test_unspec.py::UnspecTests::test_random_object_sample",
     "dynamo/test_unspec.py::UnspecTests::test_random_object_shuffle",
 ]
 
@@ -456,48 +402,31 @@ DYNAMO_GRAPH_STRUCTURE_ASSERTION_MISMATCH = [
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_autograd_grad_with_ingraph_nn_parameter",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_autograd_grad_with_kwargs",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_autograd_grad_with_unrelated_requires_grad_output",
-    "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_backward_dict_inputs",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_tensor_backward_accumulates_grads",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_tensor_backward_basic",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_tensor_backward_with_gradient",
     "dynamo/test_fwd_loss_bwd.py::TestForwardLossBackward::test_tensor_backward_without_inputs",
-    "dynamo/test_str_protocol.py::TpStrUserDefinedTests::test_structseq_str_with_tensor_graph_breaks",
 ]
 
 DYNAMO_MISC_FAILURES = [
-    "dynamo/test_autograd_function.py::AutogradFunctionTests::test_duplicate_input_accumulates_grad",
     "dynamo/test_deviceguard.py::TestDeviceGuardWithInterfaceNEURON::test_device_guard_no_index_neuron",
-    "dynamo/test_functions.py::FunctionTests::test_itertools_compress_tensors",
-    "dynamo/test_hooks.py::HooksTests::test_input_hooks_same",
     "dynamo/test_logging.py::PartitionedScatterLoggingTests::test_partitioned_scatter",
     "dynamo/test_misc.py::MiscTests::test_fstring_dynamic_symint_across_graph_break",
-    "dynamo/test_misc.py::MiscTests::test_module_hooks_dict_reconstructed_as_ordered_dict",
     "dynamo/test_misc.py::MiscTestsDeviceNEURON::test_legacy_cuda_tensor_neuron",
-    "dynamo/test_modules.py::OptimizedModuleTest::test_celu_matches_eager",
-    "dynamo/test_nb_power.py::TestNbPower::test_pow_inplace_tensor",
     "dynamo/test_nb_unary.py::NbUnaryTests::test_double_apply_tensor_integer_dtype_inv",
     "dynamo/test_nb_unary.py::NbUnaryTests::test_double_apply_tensor_integer_dtype_neg",
-    "dynamo/test_reorder_logs.py::ReorderLogsTests::test_reorder_logger_method",
-    "dynamo/test_subclasses.py::SubclassTests::test_tensor_subclass_tensor_metadata_requires_custom_guard",
 ]
 
 DYNAMO_NESTED_GRAPH_BREAKS_WRAPPED = [
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksCtxManagerTests::test__enter__exit_autocast_graph_break_explicit_dtype_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksDictTests::test_canonical_graph_overlapping_unsqueeze_with_mutation_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksFunctionTests::test_itertools_compress_tensors_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksHooksTests::test_input_hooks_same_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_check_compiles_when_predicate_true_and_message_module_level_fn_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_check_compiles_when_predicate_true_and_message_non_str_constant_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_check_compiles_when_predicate_true_and_message_string_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_fstring_dynamic_symint_across_graph_break_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_module_hooks_dict_reconstructed_as_ordered_dict_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksMiscTests::test_tensor_share_memory_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksNNModuleTests::test_lazy_module_symbolic_shapes_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_gather_out_dynamic_shapes_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_grid_sampler_2d_cpu_fallback_backward_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_grid_sampler_2d_cpu_fallback_inductor_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_intermediate_leaf_requires_grad_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_metaclass_descriptor_nested_graph_breaks",
     "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_out_overload_channels_last_nested_graph_breaks",
-    "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_preserve_stride_with_clone_nested_graph_breaks",
 ]

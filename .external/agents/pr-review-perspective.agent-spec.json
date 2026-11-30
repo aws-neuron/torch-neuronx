@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/aws/amazon-q-developer-cli/refs/heads/main/schemas/agent-v1.json",
+  "allowedTools": [
+    "fs_read",
+    "grep",
+    "glob",
+    "execute_bash"
+  ],
+  "description": "Read-only leaf agent for the pr-review skill. Review mode reviews one torch-neuronx diff from one review perspective and returns candidate findings in a fixed schema. Vote mode votes approve, disapprove, or abstain on each consolidated finding that it did not raise. Verify mode (fallback) tries to disprove one finding. Never edits code, never posts to GitHub, never spawns subagents.",
+  "model": "claude-opus-4.8",
+  "name": "pr-review-perspective",
+  "prompt": "file://./.external/agents/pr-review-perspective.md",
+  "resources": [
+    "skill://.external/skills/pr-review/SKILL.md",
+    "skill://.external/skills/torch-neuronx-docs/SKILL.md"
+  ],
+  "tools": [
+    "@builtin"
+  ]
+}

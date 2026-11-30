@@ -22,21 +22,29 @@ class MockOperationExecutionEngine : public OperationExecutionEngine {
                                ModelHandleCache* model_handle_cache)
       : OperationExecutionEngine(compilation_cache, model_handle_cache) {}
 
+  using OperationExecutionEngine::CollectStallOwners;
   using OperationExecutionEngine::DecrementExecutionQueueDepth;
   using OperationExecutionEngine::dispatch_mutex_;
   using OperationExecutionEngine::dispatch_queue_;
   using OperationExecutionEngine::DispatchAsyncExecutionTask;
   using OperationExecutionEngine::execution_queue_depth_;
+  using OperationExecutionEngine::GetStallPollInterval;
   using OperationExecutionEngine::HandleCompilationComplete;
   using OperationExecutionEngine::max_inflight_per_xu_;
   using OperationExecutionEngine::MoveToRuntimeQueueInOrder;
+  using OperationExecutionEngine::ObserveStallOwners;
   using OperationExecutionEngine::pending_async_ops_count_;
   using OperationExecutionEngine::ProcessCompletions;
   using OperationExecutionEngine::ProcessPrepareTask;
+  using OperationExecutionEngine::ReadCompletionState;
+  using OperationExecutionEngine::ReadStallTimeoutFromEnv;
+  using OperationExecutionEngine::RecheckStallOwner;
   using OperationExecutionEngine::RouteCompilationFailure;
   using OperationExecutionEngine::ScheduleOperation;
+  using OperationExecutionEngine::SelectDeviceOwners;
   using OperationExecutionEngine::SnapshotConcatenationQueueDepth;
   using OperationExecutionEngine::xu_inflight_counts_;
+  using OperationExecutionEngine::xu_slot_bitmask_;
 
   // Test-only: push directly onto stream->runtime_queue_, bypassing the worker.
   void InjectIntoRuntimeQueue(StreamImpl* stream, std::shared_ptr<OperationContext> op) {
@@ -71,6 +79,32 @@ class MockOperationExecutionEngine : public OperationExecutionEngine {
   std::vector<OperationContext*> RuntimeQueueSnapshot(StreamImpl* stream) const {
     return TestRuntimeQueueSnapshot(stream);
   }
+
+  void HandleErrorWithExceptionPtr(StreamImpl* stream, OperationContext* operation,
+                                   std::exception_ptr eptr) {
+    TestHandleErrorWithExceptionPtr(stream, operation, std::move(eptr));
+  }
+
+  bool DrainSequencePublishTasks() { return TestDrainSequencePublishTasks(); }
+
+  void DrainHostCompletions() { TestDrainHostCompletions(); }
+
+  void OnHostJobComplete(OperationContext* op, std::exception_ptr eptr) {
+    TestOnHostJobComplete(op, std::move(eptr));
+  }
+
+  bool HasPendingAsyncOperations() const { return TestHasPendingAsyncOperations(); }
+
+  void SetHealthyPublishAllowance(std::chrono::milliseconds allowance) {
+    TestSetHealthyPublishAllowance(allowance);
+  }
+
+  std::vector<StallOwner> DetectStalledOwners(const std::vector<c10::DeviceIndex>& devices,
+                                              std::chrono::steady_clock::time_point now) {
+    return OperationExecutionEngine::DetectStalledOwners(devices, now);
+  }
+
+  void HandleConfirmedStall(const StallOwner& owner) { TestHandleConfirmedStall(owner); }
 };
 
 // RAII: swap in a MockOperationExecutionEngine as the global engine for the

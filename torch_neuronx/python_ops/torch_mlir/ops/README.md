@@ -48,6 +48,8 @@ Linear algebra operations:
 - addmm, addmv
 - linalg_vector_norm
 - _foreach_norm
+- _weight_int8pack_mm, _convert_weight_to_int4pack, _weight_int4pack_mm
+- _dyn_quant_pack_4bit_weight, _dyn_quant_matmul_4bit
 
 ### indexing.py
 Indexing, slicing, and selection operations:

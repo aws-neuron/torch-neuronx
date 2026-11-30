@@ -11,13 +11,12 @@ import nki.language as nl
 
 
 @nki.jit()
-def silu_kernel(input_tensor, num_m_tiles):
+def silu_kernel(input_tensor, num_rows):
     """Apply SiLU over dynamic row tiles.
 
     Args:
         input_tensor (nki.language.ndarray): HBM input shaped ``[m_static, hidden]``.
-        num_m_tiles (nki.language.ndarray): ``[1, 1]`` int32 tile count, with 128 rows
-            per tile.
+        num_rows (nki.language.ndarray): ``[1, 1]`` int32 count of rows to process.
 
     Returns:
         nki.language.ndarray: Same-shape and same-dtype shared-HBM output whose processed
@@ -31,7 +30,7 @@ def silu_kernel(input_tensor, num_m_tiles):
     # bandwidth while minimizing descriptor count. H is compile-time constant, so
     # this + the free-dim tiling below resolve at trace time: tile_size_h-wide tiles
     # plus a final short tile of width `hidden % tile_size_h` — arbitrary H, no
-    # padding. (Contrast M: runtime-dynamic via num_m_tiles + dynamic_range.)
+    # padding. M is runtime-dynamic via a full-tile loop and a short tail.
     _dtype_bytes = {"bfloat16": 2, "float16": 2, "float32": 4}.get(str(input_tensor.dtype), 2)
     tile_size_h = min(hidden, 4096 // _dtype_bytes)
     h_starts, h_widths = [], []
@@ -44,14 +43,23 @@ def silu_kernel(input_tensor, num_m_tiles):
 
     result = nl.ndarray((m_static, hidden), input_tensor.dtype, nl.shared_hbm)
 
-    # Load num_m_tiles
-    num_m_tiles_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=num_m_tiles_sbuf, src=num_m_tiles[0])
-    num_m_tiles_reg = nisa.register_alloc()
-    nisa.register_load(num_m_tiles_reg, num_m_tiles_sbuf)
+    num_rows_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=num_rows_sbuf, src=num_rows[0])
+
+    # Leave one nonempty tail tile for the straight-line dynamic-count path.
+    num_full_sbuf = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=num_full_sbuf, data=num_rows_sbuf, op0=nl.add, operand0=-1)
+    nisa.tensor_scalar(
+        dst=num_full_sbuf,
+        data=num_full_sbuf,
+        op0=nl.right_shift,
+        operand0=7,
+    )
+    num_full_reg = nisa.register_alloc()
+    nisa.register_load(dst=num_full_reg, src=num_full_sbuf)
 
     m_tile_start = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
-    nisa.memset(m_tile_start, 0.0)
+    nisa.memset(dst=m_tile_start, value=0.0)
 
     def body(_i):
         """Apply SiLU to one 128-row tile.
@@ -62,7 +70,6 @@ def silu_kernel(input_tensor, num_m_tiles):
         for seg in range(len(h_starts)):
             h_start = h_starts[seg]
             h_width = h_widths[seg]
-            # Load input tile
             in_tile = nl.ndarray((tile_size_m, h_width), input_tensor.dtype, nl.sbuf)
             nisa.dma_copy(
                 dst=in_tile[0:tile_size_m, 0:h_width],
@@ -74,15 +81,12 @@ def silu_kernel(input_tensor, num_m_tiles):
                 ),
             )
 
-            # Apply SiLU activation
             out_tile = nl.ndarray((tile_size_m, h_width), input_tensor.dtype, nl.sbuf)
             nisa.activation(
                 dst=out_tile[0:tile_size_m, 0:h_width],
                 data=in_tile[0:tile_size_m, 0:h_width],
                 op=nl.silu,
             )
-
-            # Store result
             nisa.dma_copy(
                 dst=result.ap(
                     pattern=[[hidden, tile_size_m], [1, h_width]],
@@ -95,6 +99,53 @@ def silu_kernel(input_tensor, num_m_tiles):
 
         nisa.tensor_scalar(m_tile_start, m_tile_start, nl.add, tile_size_m)
 
-    nl.fori_loop(0, num_m_tiles_reg, body)
+    nl.fori_loop(0, num_full_reg, body)
+
+    full_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=full_rows,
+        data=num_full_sbuf,
+        op0=nl.multiply,
+        operand0=tile_size_m,
+    )
+    tail_rows = nl.ndarray((1, 1), nl.int32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=tail_rows,
+        data1=num_rows_sbuf,
+        data2=full_rows,
+        op=nl.subtract,
+    )
+    tail_rows_reg = nisa.register_alloc()
+    nisa.register_load(dst=tail_rows_reg, src=tail_rows)
+
+    for seg in range(len(h_starts)):
+        h_start = h_starts[seg]
+        h_width = h_widths[seg]
+        in_tile = nl.ndarray((tile_size_m, h_width), input_tensor.dtype, nl.sbuf)
+        nisa.memset(dst=in_tile, value=0.0)
+        nisa.dma_copy(
+            dst=in_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+            src=input_tensor.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+        )
+        out_tile = nl.ndarray((tile_size_m, h_width), input_tensor.dtype, nl.sbuf)
+        nisa.activation(
+            dst=out_tile[0:tile_size_m, 0:h_width],
+            data=in_tile[0:tile_size_m, 0:h_width],
+            op=nl.silu,
+        )
+        nisa.dma_copy(
+            dst=result.ap(
+                pattern=[[hidden, tail_rows_reg], [1, h_width]],
+                offset=h_start,
+                scalar_offset=m_tile_start,
+                indirect_dim=0,
+            ),
+            src=out_tile.ap(pattern=[[h_width, tail_rows_reg], [1, h_width]]),
+        )
 
     return result

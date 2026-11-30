@@ -186,11 +186,22 @@ class RdmaManagerTest : public ::testing::Test {
   // --- private-member seams (friendship-gated) ---
   uint32_t nextSeq(int src, int dst, int tag) { return mgr().NextSeq(src, dst, tag); }
   static uint64_t tagChannelKey(int peer, int tag) { return RdmaManager::TagChannelKey(peer, tag); }
-  static uint32_t ringDepth(uint32_t s, uint32_t r) { return RdmaManager::RingDepth(s, r); }
+  static bool recvSlotFree(const std::set<uint32_t>& open_seqs, uint32_t seq) {
+    return RdmaManager::RecvSlotFree(open_seqs, seq);
+  }
   static void* resolveEntryVAs(std::vector<P2PEntry>& entries, void* (*resolve)(void*)) {
     return RdmaManager::ResolveEntryVAs(entries, resolve);
   }
-  static constexpr uint32_t kMailboxSlots = RdmaManager::kMailboxSlots;
+  static constexpr uint32_t kRingDepth = RdmaManager::kRingDepth;
+
+  using Status = std::shared_ptr<RdmaManager::BatchStatus>;
+  // Returns the status into which the manager publishes completion (same handle c10d::Work holds).
+  Status submitBatch(std::vector<P2PEntry> entries) {
+    auto status = std::make_shared<RdmaManager::BatchStatus>();
+    mgr().SubmitBatch(std::move(entries), /*tensors=*/{}, status);
+    return status;
+  }
+  static bool done(const Status& s) { return s->done.load(std::memory_order_acquire); }
 
   c10::intrusive_ptr<FakeStore> store_;
 };
@@ -262,35 +273,39 @@ TEST_F(RdmaManagerTest, TagChannelKeySeparatesPeerAndTag) {
 }
 
 // ===========================================================================
-// RingDepth: per-batch (peer, tag) ring depth = max(kMailboxSlots, sends, recvs).
-// The depth must be identical on both ranks with no negotiation, which holds
-// because my {send,recv} counts on a channel are the peer's {recv,send} counts and
-// max is order-independent — so an asymmetric (e.g. ZBV) batch still agrees.
+// RecvSlotFree: a recv writes its descriptor into slot seq % kRingDepth only when
+// no open recv on the channel is kRingDepth or more seqs older. A count of open
+// recvs is not enough: data can arrive out of order, and the slot follows the seq.
 // ===========================================================================
 
-TEST_F(RdmaManagerTest, RingDepthFloorsAtMailboxSlots) {
-  // A single transfer each way still gets the double-buffering floor.
-  EXPECT_EQ(ringDepth(0, 0), kMailboxSlots);
-  EXPECT_EQ(ringDepth(1, 1), kMailboxSlots);
-  EXPECT_EQ(ringDepth(1, 0), kMailboxSlots);
+TEST_F(RdmaManagerTest, RecvSlotFreeAllowsAFullWindow) {
+  std::set<uint32_t> open;
+  for (uint32_t seq = 0; seq < kRingDepth; ++seq) open.insert(seq);
+  for (uint32_t seq = 0; seq < kRingDepth; ++seq) EXPECT_TRUE(recvSlotFree(open, seq));
 }
 
-TEST_F(RdmaManagerTest, RingDepthGrowsToBatchCount) {
-  // N same-(peer,tag) transfers one way need N distinct slots (above the floor).
-  EXPECT_EQ(ringDepth(5, 1), 5u);
-  EXPECT_EQ(ringDepth(1, 8), 8u);
-  EXPECT_EQ(ringDepth(3, 7), 7u);
+TEST_F(RdmaManagerTest, RecvSlotFreeBlocksTheSlotOfTheOldestOpenRecv) {
+  // seq kRingDepth maps to the slot of seq 0, which is still open.
+  std::set<uint32_t> open{0, kRingDepth};
+  EXPECT_FALSE(recvSlotFree(open, kRingDepth));
 }
 
-TEST_F(RdmaManagerTest, RingDepthIsSymmetricUnderAsymmetricCounts) {
-  // The crux: a ZBV batch may have send_count != recv_count on a channel, but the
-  // two ranks see mirrored counts. max() must return the same depth either way, or
-  // the ranks would disagree on the ring size and read/write mismatched slots.
-  for (uint32_t s = 0; s < 12; ++s) {
-    for (uint32_t r = 0; r < 12; ++r) {
-      EXPECT_EQ(ringDepth(s, r), ringDepth(r, s)) << "asymmetry at s=" << s << " r=" << r;
-    }
-  }
+TEST_F(RdmaManagerTest, RecvSlotFreeIgnoresOutOfOrderArrivals) {
+  // Data for seqs 1..kRingDepth-1 arrived before seq 0. The open count is small, but
+  // seq kRingDepth still maps to the slot of seq 0, so it must wait.
+  std::set<uint32_t> open{0, kRingDepth};
+  EXPECT_LT(open.size(), kRingDepth);
+  EXPECT_FALSE(recvSlotFree(open, kRingDepth));
+  open.erase(0);
+  EXPECT_TRUE(recvSlotFree(open, kRingDepth));
+}
+
+TEST_F(RdmaManagerTest, RecvSlotFreeHoldsALaterBatchBehindAnUnpostedRecv) {
+  // An earlier batch's recvs are open but not posted. A later shallow batch on the
+  // same channel must not take their slots.
+  std::set<uint32_t> open;
+  for (uint32_t seq = 0; seq <= kRingDepth + 1; ++seq) open.insert(seq);
+  EXPECT_FALSE(recvSlotFree(open, kRingDepth + 1));
 }
 
 // ===========================================================================
@@ -346,54 +361,46 @@ TEST_F(RdmaManagerTest, FabricInitVAComesFromTheFirstRealVA) {
 // Zero-size (empty-tensor) path: local, fabric-free, store-free.
 // ===========================================================================
 
+// A zero-size batch has no HBM VA to init the fabric with and moves no bytes, so
+// SubmitBatch must complete it entirely locally: the batch is already finalized
+// when it returns and the store is never touched.
 TEST_F(RdmaManagerTest, ZeroSizeRecvCompletesLocallyWithoutStoreOrFabric) {
   constexpr int kTag = 1;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeRecv(kTag)};
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-
-  EXPECT_TRUE(entries[0].prepared);
-  EXPECT_TRUE(entries[0].recv_consumed);
-  EXPECT_EQ(entries[0].transfer_id, 0u);
+  Status st;
+  ASSERT_NO_THROW(st = submitBatch({ZeroSizeRecv(kTag)}));
+  // Satisfied without any data completion ever arriving.
+  EXPECT_TRUE(done(st));
   // The descriptor exchange is skipped entirely: nothing crossed the store.
   EXPECT_TRUE(store().set_keys().empty());
   EXPECT_TRUE(store().requested_keys().empty());
-  // No data completion will ever arrive, yet the recv is already satisfied.
-  EXPECT_FALSE(mgr().DrainAndPending(entries));
 }
 
 TEST_F(RdmaManagerTest, ZeroSizeSendCompletesLocallyWithoutStoreOrFabric) {
   constexpr int kTag = 2;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeSend(kTag)};
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-
-  EXPECT_TRUE(entries[0].prepared);
-  EXPECT_EQ(entries[0].send_ctx, nullptr);  // no fi_writedata was posted
+  Status st;
+  ASSERT_NO_THROW(st = submitBatch({ZeroSizeSend(kTag)}));
+  EXPECT_TRUE(done(st));
   EXPECT_TRUE(store().set_keys().empty());
   EXPECT_TRUE(store().requested_keys().empty());
-  EXPECT_FALSE(mgr().DrainAndPending(entries));
 }
 
 TEST_F(RdmaManagerTest, AllZeroSizeBatchNeverTouchesUninitializedFabric) {
   // Regression: an all-zero-size batch has no HBM VA to lazily initialize the
   // fabric with, so it must complete without ever calling into libfabric. Routed
-  // through the mailbox this segfaulted on a null endpoint/AV; the local path
-  // never reaches the fabric.
+  // through the mailbox this segfaulted on a null endpoint/AV.
   constexpr int kTag = 3;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeRecv(kTag), ZeroSizeSend(kTag, /*peer=*/2)};
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-  EXPECT_TRUE(entries[0].prepared);
-  EXPECT_TRUE(entries[1].prepared);
-  EXPECT_FALSE(mgr().DrainAndPending(entries));
+  Status st;
+  ASSERT_NO_THROW(st = submitBatch({ZeroSizeRecv(kTag), ZeroSizeSend(kTag, /*peer=*/2)}));
+  EXPECT_TRUE(done(st));
   EXPECT_TRUE(store().set_keys().empty());
   EXPECT_TRUE(store().requested_keys().empty());
 }
 
 TEST_F(RdmaManagerTest, MixedZeroSizeSendAndRecvInOneBatchBothComplete) {
   constexpr int kTag = 4;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeRecv(kTag), ZeroSizeSend(kTag)};
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-  EXPECT_FALSE(mgr().DrainAndPending(entries));
-  for (const auto& e : entries) EXPECT_TRUE(e.prepared);
+  Status st;
+  ASSERT_NO_THROW(st = submitBatch({ZeroSizeRecv(kTag), ZeroSizeSend(kTag)}));
+  EXPECT_TRUE(done(st));
 }
 
 TEST_F(RdmaManagerTest, ZeroSizeAcceptsLargeTag) {
@@ -401,28 +408,63 @@ TEST_F(RdmaManagerTest, ZeroSizeAcceptsLargeTag) {
   // in particular is bounded only by NextSeq's 20-bit field. A large tag that a
   // fixed per-peer slot table would have rejected must be accepted.
   constexpr int kLargeTag = (1 << 20) - 7;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeRecv(kLargeTag)};
-  EXPECT_NO_THROW(mgr().PrepareBatch(entries));
+  EXPECT_NO_THROW(submitBatch({ZeroSizeRecv(kLargeTag)}));
 }
 
 // ===========================================================================
 // Batch bookkeeping.
 // ===========================================================================
 
-TEST_F(RdmaManagerTest, PrepareBatchIsIdempotent) {
+TEST_F(RdmaManagerTest, CompletionIsObservableRepeatedly) {
+  // A finalized batch is retired from the manager, but its status handle outlives
+  // it, so a Work polling isCompleted() repeatedly keeps seeing done.
   constexpr int kTag = 5;
-  std::vector<neuron::P2PEntry> entries{ZeroSizeRecv(kTag)};
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-  // Second call is a no-op early-return on entries.front().prepared.
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
+  const Status st = submitBatch({ZeroSizeRecv(kTag)});
+  ASSERT_TRUE(done(st));
+  EXPECT_TRUE(done(st));
   EXPECT_TRUE(store().set_keys().empty());
   EXPECT_TRUE(store().requested_keys().empty());
 }
 
-TEST_F(RdmaManagerTest, EmptyBatchIsANoOp) {
-  std::vector<neuron::P2PEntry> entries;
-  ASSERT_NO_THROW(mgr().PrepareBatch(entries));
-  EXPECT_FALSE(mgr().DrainAndPending(entries));
+TEST_F(RdmaManagerTest, AdmissionFailureIsPublishedNotThrown) {
+  // A failure with no registered batch to carry it must still reach the Work
+  // through its status. Throwing instead would leave `done` unset, so the Work
+  // would never complete and wait() would block until the watchdog fired.
+  //
+  // Empty is the cheapest admission failure to provoke; callers never submit one
+  // (send/recv always carry an entry, endCoalescing returns early when every op was
+  // a same-rank pair), but a tag over NextSeq's 20-bit field takes the same path.
+  auto status = std::make_shared<RdmaManager::BatchStatus>();
+  EXPECT_NO_THROW(mgr().SubmitBatch({}, /*tensors=*/{}, status));
+  ASSERT_TRUE(done(status));
+  EXPECT_FALSE(status->error.empty());
+}
+
+TEST_F(RdmaManagerTest, AdmissionFailureMovesTensorsToHook) {
+  // The hook selects the thread that releases the tensors, so the failure path must give
+  // them to it, not release them on the host worker.
+  auto status = std::make_shared<RdmaManager::BatchStatus>();
+  std::vector<at::Tensor> received;
+  bool hook_ran = false;
+  mgr().SubmitBatch({}, std::vector<at::Tensor>(2), status,
+                    [&](const std::string& error, std::vector<at::Tensor> tensors) {
+                      hook_ran = true;
+                      EXPECT_FALSE(error.empty());
+                      received = std::move(tensors);
+                    });
+  ASSERT_TRUE(hook_ran);
+  EXPECT_EQ(received.size(), 2u);
+  ASSERT_TRUE(done(status));
+}
+
+TEST_F(RdmaManagerTest, TagOverflowIsPublishedNotThrown) {
+  // NextSeq packs (src, dst, tag) into 20 bits each; an out-of-range tag would
+  // alias another tuple's counter. The guard fires during admission, so it takes
+  // the publish-not-throw path above rather than hanging the Work.
+  auto status = std::make_shared<RdmaManager::BatchStatus>();
+  EXPECT_NO_THROW(mgr().SubmitBatch({ZeroSizeRecv(1 << 20)}, /*tensors=*/{}, status));
+  ASSERT_TRUE(done(status));
+  EXPECT_NE(status->error.find("20-bit field width"), std::string::npos) << status->error;
 }
 
 }  // namespace neuron

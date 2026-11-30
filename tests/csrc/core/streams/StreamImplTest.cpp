@@ -18,11 +18,14 @@
 #include "torch_neuronx/csrc/core/NeuronDevice.h"
 #include "torch_neuronx/csrc/core/OperationExecutionEngine.h"
 #include "torch_neuronx/csrc/core/ProfilerMappingCollector.h"
+#include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/cache/PersistentCacheBackend.h"
 #include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/runtime/ModelHandleCache.h"
 #include "torch_neuronx/csrc/core/streams/StreamConfig.h"
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
+#include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
+#include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
 #include "torch_neuronx/csrc/core/utils/TempDirectory.h"
 #include "torch_neuronx/csrc/profiler/ProfilerEventBuffer.h"
 
@@ -32,6 +35,7 @@ using namespace torch_neuronx::testing;
 using namespace std::chrono_literals;
 using ::testing::_;
 using ::testing::DoAll;
+using ::testing::HasSubstr;
 using ::testing::Return;
 using ::testing::SetArgPointee;
 
@@ -167,6 +171,327 @@ TEST_F(StreamImplTest, SynchronizeIdempotentOnEmptyStream) {
   EXPECT_TRUE(stream_->Query());
 }
 
+// The per-op error path must also complete the event of the operation it
+// removes; a consumer that waits on the event cannot hang on a removed op.
+TEST_F(StreamImplTest, ErrorPathCompletesTheEventOfARemovedOperation) {
+  auto* mock_engine = dynamic_cast<MockOperationExecutionEngine*>(engine_);
+  ASSERT_NE(mock_engine, nullptr);
+
+  NeuronEvent event;
+  auto event_kernel = std::make_unique<EventDirectKernelExecution>(
+      "event_signal", event, EventDirectKernelExecution::EventAction::kSignal, 0);
+  auto operation = std::make_shared<OperationContext>(std::move(event_kernel));
+  operation->stream = stream_.get();
+  operation->stream_id = stream_->stream_id;
+  auto result = operation->result_future;
+  mock_engine->InjectIntoRuntimeQueue(stream_.get(), operation);
+
+  // A single-op error, not a stream failure: the stream stays healthy.
+  mock_engine->HandleErrorWithExceptionPtr(
+      stream_.get(), operation.get(),
+      std::make_exception_ptr(std::runtime_error("The operation failed.")));
+
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_FALSE(result.get().IsSuccess());
+  // HandleErrorWithExceptionPtr() completed the event with an error.
+  EXPECT_THROW(event.query(), std::runtime_error);
+  EXPECT_FALSE(stream_->IsFailed());
+}
+
+// Retire failed operations in FIFO order and reject new work.
+TEST_F(StreamImplTest, StreamFailurePropagatesThroughFifoAndRejectsNewWork) {
+  auto* mock_engine = dynamic_cast<MockOperationExecutionEngine*>(engine_);
+  ASSERT_NE(mock_engine, nullptr);
+
+  NeuronEvent first_event;
+  auto first_kernel = std::make_unique<EventDirectKernelExecution>(
+      "first_event_signal", first_event, EventDirectKernelExecution::EventAction::kSignal, 0);
+  auto first_operation = std::make_shared<OperationContext>(std::move(first_kernel));
+  first_operation->stream = stream_.get();
+  first_operation->stream_id = stream_->stream_id;
+  first_operation->MarkExecutionReady();
+  first_event.get_impl()->is_recorded.store(true, std::memory_order_release);
+  mock_engine->InjectIntoRuntimeQueue(stream_.get(), first_operation);
+
+  NeuronEvent second_event;
+  auto second_kernel = std::make_unique<EventDirectKernelExecution>(
+      "second_event_signal", second_event, EventDirectKernelExecution::EventAction::kSignal, 0);
+  auto second_operation = std::make_shared<OperationContext>(std::move(second_kernel));
+  second_operation->stream = stream_.get();
+  second_operation->stream_id = stream_->stream_id;
+  second_operation->MarkExecutionReady();
+  second_event.get_impl()->is_recorded.store(true, std::memory_order_release);
+  mock_engine->InjectIntoRuntimeQueue(stream_.get(), second_operation);
+
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream stalled."));
+  EXPECT_TRUE(stream_->Fail(failure));
+  // Only the first Fail() wins. The first error is the root cause, so a later
+  // cascaded error must not replace it.
+  EXPECT_FALSE(
+      stream_->Fail(std::make_exception_ptr(std::runtime_error("A later error occurred."))));
+
+  EXPECT_FALSE(first_event.query());
+  EXPECT_FALSE(second_event.query());
+
+  ASSERT_EQ(stream_->GetNextOperationToSchedule(), first_operation.get());
+  EXPECT_TRUE(mock_engine->DispatchAsyncExecutionTask(first_operation.get()));
+  EXPECT_THROW(first_event.query(), std::runtime_error);
+  EXPECT_FALSE(second_event.query());
+  EXPECT_EQ(mock_engine->RuntimeQueueSize(stream_.get()), 1);
+  EXPECT_EQ(mock_engine->RuntimeQueueFront(stream_.get()), second_operation.get());
+
+  ASSERT_EQ(stream_->GetNextOperationToSchedule(), second_operation.get());
+  EXPECT_TRUE(mock_engine->DispatchAsyncExecutionTask(second_operation.get()));
+  EXPECT_THROW(second_event.query(), std::runtime_error);
+  EXPECT_TRUE(mock_engine->RuntimeCursorAtEnd(stream_.get()));
+  EXPECT_EQ(mock_engine->RuntimeQueueSize(stream_.get()), 0);
+  EXPECT_THROW(stream_->Synchronize(), std::runtime_error);
+
+  // A submission after the failure must not reach the runtime. Schedule() has
+  // Times(0), so the mock fails the test if the stream still dispatches work.
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  EXPECT_CALL(*kernel, GetKernelType()).Times(::testing::AnyNumber());
+  EXPECT_CALL(*kernel, Schedule(_, _, _)).Times(0);
+  auto result =
+      stream_->SubmitOperationContext(std::make_unique<OperationContext>(std::move(kernel)));
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  auto operation_result = result.get();
+  EXPECT_FALSE(operation_result.IsSuccess());
+  EXPECT_EQ(operation_result.GetError(), "The stream stalled.");
+}
+
+// Keep a compiling operation away from the runtime worker on a failed stream.
+// The compile thread owns the operation until it is ready, and can remove it.
+TEST_F(StreamImplTest, StreamFailureRetainsCompilingOperation) {
+  auto* mock_engine = dynamic_cast<MockOperationExecutionEngine*>(engine_);
+  ASSERT_NE(mock_engine, nullptr);
+
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(true));
+  auto operation = std::make_shared<OperationContext>(std::move(kernel));
+  operation->stream = stream_.get();
+  operation->stream_id = stream_->stream_id;
+  auto result = operation->result_future;
+  mock_engine->InjectIntoRuntimeQueue(stream_.get(), operation);
+
+  ASSERT_TRUE(stream_->Fail(std::make_exception_ptr(std::runtime_error("The stream stalled."))));
+  EXPECT_EQ(stream_->GetNextOperationToSchedule(), nullptr);
+  EXPECT_TRUE(mock_engine->RuntimeCursorAt(stream_.get(), operation.get()));
+  EXPECT_EQ(result.wait_for(0s), std::future_status::timeout);
+
+  // The prepare stage marks the operation of a failed stream ready.
+  mock_engine->ProcessPrepareTask(operation.get());
+  ASSERT_EQ(stream_->GetNextOperationToSchedule(), operation.get());
+  EXPECT_TRUE(mock_engine->DispatchAsyncExecutionTask(operation.get()));
+
+  EXPECT_EQ(mock_engine->RuntimeQueueSize(stream_.get()), 0);
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(result.get().GetError(), "The stream stalled.");
+}
+
+// Verify that a submission returns the stream error when failure occurs during Prepare().
+TEST_F(StreamImplTest, SubmissionThatRacesFailureReturnsTheStreamError) {
+  auto prepare_started = std::make_shared<std::promise<void>>();
+  auto prepare_started_future = prepare_started->get_future();
+  auto release_prepare = std::make_shared<std::promise<void>>();
+  auto release_prepare_future = release_prepare->get_future().share();
+
+  auto kernel = std::make_unique<MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(KernelTypeEnum::kHLO));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+  ON_CALL(*kernel, RequiresPrepare()).WillByDefault(Return(true));
+  EXPECT_CALL(*kernel, Prepare())
+      .WillOnce(::testing::Invoke([prepare_started, release_prepare_future] {
+        prepare_started->set_value();
+        release_prepare_future.wait();
+      }));
+
+  auto submission = std::async(std::launch::async, [this, kernel = std::move(kernel)]() mutable {
+    return stream_->SubmitOperationContext(std::make_unique<OperationContext>(std::move(kernel)));
+  });
+
+  ASSERT_EQ(prepare_started_future.wait_for(1s), std::future_status::ready);
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream failed during submit."));
+  ASSERT_TRUE(stream_->Fail(failure));
+  release_prepare->set_value();
+
+  auto result = submission.get();
+  ASSERT_EQ(result.wait_for(1s), std::future_status::ready);
+  auto operation_result = result.get();
+  EXPECT_FALSE(operation_result.IsSuccess());
+  EXPECT_EQ(operation_result.GetError(), "The stream failed during submit.");
+}
+
+// A rejected allocation still completes its event with the stream error.
+TEST_F(StreamImplTest, FailedStreamPoisonsRejectedAllocationEvent) {
+  auto failure = std::make_exception_ptr(std::runtime_error("The stream stalled."));
+  ASSERT_TRUE(stream_->Fail(failure));
+
+  // An allocation carries its own event. The caller waits on that event, and
+  // not on the operation result, so the rejection must poison the event too.
+  auto kernel = std::make_unique<MockAllocDirectKernelExecution>();
+  NeuronEvent event = kernel->GetEvent();
+  EXPECT_CALL(*kernel, Schedule(_, _, _)).Times(0);
+
+  auto result =
+      stream_->SubmitOperationContext(std::make_unique<OperationContext>(std::move(kernel)));
+
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  auto operation_result = result.get();
+  EXPECT_FALSE(operation_result.IsSuccess());
+  EXPECT_EQ(operation_result.GetError(), "The stream stalled.");
+  try {
+    event.query();
+    FAIL() << "The allocation event did not report the stream error.";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "The stream stalled.");
+  }
+}
+
+namespace {
+
+// Installs a test engine that starts while NRT reports `visible` devices.
+class EngineWithVisibleDevices {
+ public:
+  explicit EngineWithVisibleDevices(uint32_t visible) {
+    // Create the global engine first, so it keeps the fixture's device.
+    NeuronResourceManager::Instance();
+    SetVisibleDevices(visible);
+    engine_ = std::make_unique<ScopedTestEngine>(&compilation_cache_, &model_handle_cache_);
+  }
+  ~EngineWithVisibleDevices() {
+    engine_.reset();
+    SetVisibleDevices(1);
+  }
+
+  MockOperationExecutionEngine& engine() { return engine_->engine(); }
+
+  // Clears what a submission queued, so a failed check does not hang the teardown.
+  bool DrainedOrCleared(StreamImpl* stream) {
+    if (stream->Query()) return true;
+    engine().ClearRuntimeQueue(stream);
+    return false;
+  }
+
+ private:
+  static void SetVisibleDevices(uint32_t visible) {
+    ON_CALL(*MockNRT::GetInstance(), nrt_get_visible_vnc_count(_))
+        .WillByDefault(DoAll(SetArgPointee<0>(visible), Return(NRT_SUCCESS)));
+    c10_neuron::reset_vnc_count();
+  }
+
+  CompilationCache compilation_cache_;
+  ModelHandleCache model_handle_cache_;
+  std::unique_ptr<ScopedTestEngine> engine_;
+};
+
+std::unique_ptr<OperationContext> MakeSignal(const NeuronEvent& event, int device) {
+  return std::make_unique<OperationContext>(std::make_unique<EventDirectKernelExecution>(
+      "event_signal", event, EventDirectKernelExecution::EventAction::kSignal, device));
+}
+
+std::unique_ptr<OperationContext> MakeRelease(int* storage) {
+  return std::make_unique<OperationContext>(std::make_unique<DeallocDirectKernelExecution>(
+      "neuron::dealloc::lazy", TensorDataRef{nullptr, storage}, sizeof(*storage), 0));
+}
+
+}  // namespace
+
+TEST_F(StreamImplTest, ExecutableOperationFailsAtOnceWithoutADevice) {
+  c10_neuron::set_compile_only(false);
+  EngineWithVisibleDevices no_device(0);
+  NeuronEvent event;
+
+  try {
+    stream_->SubmitOperationContext(MakeSignal(event, 0));
+    ADD_FAILURE() << "The submission did not fail.";
+  } catch (const torch_neuronx::UnscheduledDeviceError& error) {
+    EXPECT_THAT(error.what(), HasSubstr("cannot run: this process has no Neuron device"));
+  }
+
+  EXPECT_TRUE(no_device.DrainedOrCleared(stream_.get()));
+  EXPECT_NO_THROW(stream_->Synchronize());
+  try {
+    event.query();
+    ADD_FAILURE() << "The event did not report the error.";
+  } catch (const torch_neuronx::UnscheduledDeviceError& error) {
+    EXPECT_THAT(error.what(), HasSubstr("has no Neuron device"));
+  }
+}
+
+TEST_F(StreamImplTest, CompileOnlyOperationStillRunsWithoutADevice) {
+  EngineWithVisibleDevices no_device(0);
+  NeuronEvent event;
+  c10_neuron::set_compile_only(true);
+  auto operation = MakeSignal(event, 0);
+  c10_neuron::set_compile_only(false);
+  ASSERT_FALSE(operation->RequiresExecution());
+
+  std::shared_future<OperationContextResult> result;
+  ASSERT_NO_THROW(result = stream_->SubmitOperationContext(std::move(operation)));
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_TRUE(result.get().IsSuccess());
+  EXPECT_TRUE(event.query());
+  EXPECT_TRUE(no_device.DrainedOrCleared(stream_.get()));
+}
+
+TEST_F(StreamImplTest, ExecutableOperationFailsAtOnceOnADeviceTheWorkerDoesNotRun) {
+  c10_neuron::set_compile_only(false);
+  EngineWithVisibleDevices one_device(1);
+  auto other_device = std::make_shared<StreamImpl>(1, 2);
+  NeuronEvent event;
+
+  try {
+    other_device->SubmitOperationContext(MakeSignal(event, 1));
+    ADD_FAILURE() << "The submission did not fail.";
+  } catch (const torch_neuronx::UnscheduledDeviceError& error) {
+    EXPECT_THAT(error.what(), HasSubstr("cannot run on device 1: this process uses Neuron "
+                                        "device 0 only"));
+  }
+  EXPECT_TRUE(one_device.DrainedOrCleared(other_device.get()));
+
+  NeuronEvent scheduled;
+  EXPECT_NO_THROW(stream_->SubmitOperationContext(MakeSignal(scheduled, 0)));
+  EXPECT_FALSE(one_device.DrainedOrCleared(stream_.get()))
+      << "device 0 did not queue the operation";
+}
+
+TEST_F(StreamImplTest, ReleaseWithoutADeviceResolvesWithoutThrowing) {
+  c10_neuron::set_compile_only(false);
+  EngineWithVisibleDevices no_device(0);
+  int storage = 0;
+  auto operation = MakeRelease(&storage);
+  ASSERT_TRUE(operation->RequiresExecution());
+
+  std::shared_future<OperationContextResult> result;
+  ASSERT_NO_THROW(result = stream_->SubmitOperationContext(std::move(operation)));
+  ASSERT_TRUE(no_device.DrainedOrCleared(stream_.get()));
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_TRUE(result.get().IsSuccess());
+}
+
+// NEURON_LAUNCH_BLOCKING is read once per process, so this runs in a new process.
+TEST_F(StreamImplTest, ReleaseWithoutADeviceDoesNotThrowWithLaunchBlocking) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        alarm(60);
+        setenv("NEURON_LAUNCH_BLOCKING", "1", 1);
+        c10_neuron::set_compile_only(false);
+        EngineWithVisibleDevices no_device(0);
+        int storage = 0;
+        try {
+          SubmitOperationContext(getDefaultNeuronStream(0), MakeRelease(&storage));
+        } catch (...) {
+          std::_Exit(2);
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
 // Test stream with large stream ID
 TEST_F(StreamImplTest, StreamWithLargeStreamId) {
   auto large_id_stream = std::make_shared<StreamImpl>(0, 999999);
@@ -284,6 +609,42 @@ std::shared_ptr<OperationContext> MakeEventOp(EventDirectKernelExecution::EventA
 
 }  // namespace
 
+TEST_F(StreamImplTest, CompileOnlyCollectiveOnAPoolStreamRunsWithoutADevice) {
+  if (!config::AreStreamsEnabled() || config::IsHostCCEnabled()) {
+    GTEST_SKIP() << "Requires streams enabled and HostCC disabled";
+  }
+  nrt_instance_info_t info{};
+  info.family = NRT_INSTANCE_TRN3;
+  ON_CALL(*MockNRT::GetInstance(), nrt_get_instance_info(_, _))
+      .WillByDefault(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  c10_neuron::set_compile_only(true);
+  auto kernel = std::make_unique<MockCompilableKernelExecution>("compile_only_collective", "", "",
+                                                                /*has_collectives=*/true);
+  c10_neuron::set_compile_only(false);
+  ASSERT_FALSE(kernel->RequiresExecution());
+
+  EngineWithVisibleDevices no_device(0);
+  // A stopped engine takes no compile.
+  no_device.engine().Shutdown();
+  NeuronStream caller(32, /*device_index=*/0, NeuronStream::UNCHECKED);
+  auto* caller_impl = caller.get_stream_impl();
+  auto* default_impl = GetDefaultStreamImpl(0);
+  // Busy streams make either fence submit an event.
+  for (auto* impl : {caller_impl, default_impl}) {
+    no_device.engine().InjectIntoRuntimeQueue(
+        impl, MakeEventOp(EventDirectKernelExecution::EventAction::kSignal, impl));
+  }
+  try {
+    SubmitOperationContext(caller, std::make_unique<OperationContext>(std::move(kernel)));
+  } catch (const std::exception& error) {
+    ADD_FAILURE() << "The compile-only collective failed: " << error.what();
+  }
+  for (auto* impl : {caller_impl, default_impl}) {
+    EXPECT_EQ(no_device.engine().RuntimeQueueSize(impl), 1u);
+    no_device.engine().ClearRuntimeQueue(impl);
+  }
+}
+
 // With concat off, engine.SubmitOperation lands the shared_ptr directly into
 // stream->runtime_queue_, so we exercise the real production submit path
 // rather than test-only injection.
@@ -367,6 +728,18 @@ TEST_F(StreamImplTest, EventRecordCapturesStreamImplIdentity) {
   EXPECT_NE(event.recorded_stream_impl(), nullptr);
 }
 
+// The P2P stream has a reserved slot, so no user stream shares its FIFO.
+TEST_F(StreamImplTest, P2PStreamHasReservedSlot) {
+  if (!config::AreStreamsEnabled()) GTEST_SKIP() << "Requires streams enabled";
+  NeuronStream p2p = NeuronStream::getP2PStream(/*device_index=*/0);
+  EXPECT_EQ(p2p, NeuronStream::getP2PStream(/*device_index=*/0));
+  auto* p2p_impl = p2p.get_stream_impl();
+  EXPECT_EQ(p2p_impl, GetPoolStreamImpl(0, kP2PStreamPoolIndex));
+  for (int i = 0; i < 2 * kStreamPoolSize; ++i) {
+    EXPECT_NE(NeuronStream::createStream(/*device_index=*/0).get_stream_impl(), p2p_impl);
+  }
+}
+
 TEST_F(StreamImplTest, WaitStreamAliasesDoNotSubmitEvents) {
   if (!config::AreStreamsEnabled() || config::IsHostCCEnabled()) {
     GTEST_SKIP() << "Requires streams enabled and HostCC disabled";
@@ -393,6 +766,82 @@ TEST_F(StreamImplTest, WaitStreamAliasesDoNotSubmitEvents) {
   scoped_engine->dispatch_queue_.clear();
 }
 
+// Park both FIFOs so the queued scalar binds and writes stay pending for inspection.
+class ScalarCacheStreamTest : public StreamImplTest {
+ protected:
+  void SetUp() override {
+    StreamImplTest::SetUp();
+    unsetenv("TORCH_NEURONX_ENABLE_CONCATENATION");
+    scoped_engine_ = std::make_unique<ScopedTestEngine>(&compilation_cache_, &model_handle_cache_);
+    producer_impl_ = producer_.get_stream_impl();
+    consumer_impl_ = consumer_.get_stream_impl();
+    ASSERT_NE(producer_impl_, consumer_impl_);
+    for (auto* impl : {producer_impl_, consumer_impl_}) {
+      engine().InjectIntoRuntimeQueue(
+          impl, MakeEventOp(EventDirectKernelExecution::EventAction::kSignal, impl));
+    }
+    setCurrentNeuronStream(producer_);
+  }
+
+  void TearDown() override {
+    setCurrentNeuronStream(getDefaultNeuronStream(0));
+    engine().Shutdown();
+    for (auto* impl : {producer_impl_, consumer_impl_}) {
+      engine().ClearRuntimeQueue(impl);
+    }
+    scoped_engine_.reset();
+    StreamImplTest::TearDown();
+  }
+
+  MockOperationExecutionEngine& engine() { return scoped_engine_->engine(); }
+
+  std::vector<OperationContext*> ShutdownAndSnapshot(StreamImpl* impl) {
+    engine().Shutdown();
+    return engine().RuntimeQueueSnapshot(impl);
+  }
+
+  // The pool stream and the default stream are the two FIFOs of a device.
+  NeuronStream producer_ = NeuronStream(32, 0, NeuronStream::UNCHECKED);
+  NeuronStream consumer_ = NeuronStream(0, 0, NeuronStream::UNCHECKED);
+  CompilationCache compilation_cache_;
+  ModelHandleCache model_handle_cache_;
+  std::unique_ptr<ScopedTestEngine> scoped_engine_;
+  StreamImpl* producer_impl_{nullptr};
+  StreamImpl* consumer_impl_{nullptr};
+};
+
+TEST_F(ScalarCacheStreamTest, CrossStreamScalarCacheHitWritesSlotInItsOwnFifo) {
+  if (!c10_neuron::NeuronCachingAllocator::IsScalarCacheEnabled()) {
+    GTEST_SKIP() << "Requires the scalar cache";
+  }
+  const int32_t value = 0x5ca1ab1e;
+  auto first = c10_neuron::NeuronCachingAllocator::createCachedScalarTensor(
+      &value, sizeof(value), c10::ScalarType::Int, 0);
+  ASSERT_TRUE(first.has_value());
+  auto again = c10_neuron::NeuronCachingAllocator::createCachedScalarTensor(
+      &value, sizeof(value), c10::ScalarType::Int, 0);
+  ASSERT_TRUE(again.has_value());
+
+  setCurrentNeuronStream(consumer_);
+  for (int i = 0; i < 2; ++i) {
+    auto hit = c10_neuron::NeuronCachingAllocator::createCachedScalarTensor(
+        &value, sizeof(value), c10::ScalarType::Int, 0);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->data_ptr(), first->data_ptr());
+  }
+
+  // Each FIFO queues one bind and one write. Later hits on the same FIFO queue nothing.
+  auto producer_ops = engine().RuntimeQueueSnapshot(producer_impl_);
+  auto consumer_ops = ShutdownAndSnapshot(consumer_impl_);
+  for (const auto& ops : {producer_ops, consumer_ops}) {
+    ASSERT_EQ(ops.size(), 3u);
+    EXPECT_EQ(ops[1]->GetKernelType(), KernelTypeEnum::kAlloc);
+    EXPECT_EQ(ops[1]->kernel_execution->GetDstPtrs()[0], first->data_ptr());
+    EXPECT_EQ(ops[2]->GetKernelType(), KernelTypeEnum::kWrite);
+    EXPECT_EQ(ops[2]->kernel_execution->GetDstPtrs()[0], first->data_ptr());
+  }
+}
+
 TEST_F(StreamImplTest, CollectiveUsesDefaultFifoAndReportsFailure) {
   if (!config::AreStreamsEnabled() || config::IsHostCCEnabled()) {
     GTEST_SKIP() << "Requires streams enabled and HostCC disabled";
@@ -407,10 +856,19 @@ TEST_F(StreamImplTest, CollectiveUsesDefaultFifoAndReportsFailure) {
   auto kernel = std::make_unique<MockCompilableKernelExecution>("default_fifo_test", "", "",
                                                                 /*has_collectives=*/true);
   auto* kernel_ptr = kernel.get();
+  // The engine schedules a collective with the cached model handle.
+  std::vector<uint8_t> neff = {0x01};
+  kernel->SetCachedNeff(NeffBytesPtr(&neff, CacheEntryGuard{}));
+  auto& model_cache = NeuronResourceManager::Instance().GetModelHandleCache();
+  auto* model = reinterpret_cast<nrt::ModelHandle*>(0xCA11);
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_unload(model)).Times(1);
+  model_cache.StoreModel(model_cache.MakeCacheKey(kernel->GetCompileKey(), 0),
+                         std::shared_ptr<nrt::ModelHandle>(model, nrt::ModelDeleter{}), 0, true);
   auto op = std::make_unique<OperationContext>(std::move(kernel));
   auto* op_ptr = op.get();
-  EXPECT_CALL(*kernel_ptr, Schedule(_, _, 0))
-      .WillOnce([&](NRT_STATUS*, nrt::SequenceId*, c10::StreamId) -> bool {
+  EXPECT_CALL(*kernel_ptr, ScheduleLoadedModel(_, _, _, 0))
+      .WillOnce([&](const std::shared_ptr<nrt::ModelHandle>&, NRT_STATUS*, nrt::SequenceId*,
+                    c10::StreamId) -> bool {
         EXPECT_EQ(op_ptr->stream, default_impl);
         EXPECT_EQ(op_ptr->stream_id, caller.id());
         throw std::runtime_error("collective execution failure");
@@ -418,6 +876,7 @@ TEST_F(StreamImplTest, CollectiveUsesDefaultFifoAndReportsFailure) {
   SubmitOperationContext(caller, std::move(op));
   EXPECT_THROW(caller.get_stream_impl()->Synchronize(), std::runtime_error);
   EXPECT_NO_THROW(default_impl->Synchronize());
+  model_cache.Clear();
 }
 
 TEST_F(StreamImplTest, NoncollectiveKeepsCallerFifoAndLogicalId) {
@@ -639,6 +1098,22 @@ TEST_F(StreamImplTest, CompletedCrossStreamWaitDoesNotDrainConsumer) {
             stream_->IsScheduleGatedByPriorOp(&op, KernelTypeEnum::kEvent,
                                               /*prior_ops_in_flight=*/true,
                                               /*refresh_completion=*/false));
+}
+
+// An off-stream event has no signal stream, so the wait parks until complete_event().
+TEST_F(StreamImplTest, OffStreamWaitParksUntilEventCompletes) {
+  NeuronEvent event;
+  event.arm_off_stream();
+  auto kernel = std::make_unique<EventDirectKernelExecution>(
+      "event_wait", event, EventDirectKernelExecution::EventAction::kWait, 0);
+  OperationContext op(std::move(kernel));
+  op.MarkExecutionReady();
+
+  EXPECT_FALSE(StreamImpl::IsSameStreamWaitBypass(&op, stream_.get()));
+  EXPECT_FALSE(op.IsSchedulable());
+
+  event.complete_event();
+  EXPECT_TRUE(op.IsSchedulable());
 }
 
 TEST_F(StreamImplTest, QueuedComputeWaitPreservesEventCompletion) {
@@ -913,6 +1388,44 @@ TEST_F(ResolvePersistentCacheKeyTest, NeffDirectKernelCacheMissReturnsEmpty) {
 
   std::string resolved = ResolvePersistentCacheKey(exec_kernel, *cache_);
   EXPECT_TRUE(resolved.empty());
+}
+
+// NeuronEvent off-stream arming. A Work that completes off-stream (RDMA P2P) parks a
+// consumer stream on an event that no stream position signals. These tests pin the
+// query() contract that makes the park possible.
+
+// An unrecorded event reports complete, so block() enqueues nothing. Arming has to flip
+// this, and the P2P path breaks if this shortcut ever changes.
+TEST(NeuronEventOffStream, UnarmedEventQueriesComplete) {
+  NeuronEvent event;
+  EXPECT_TRUE(event.query());
+  EXPECT_EQ(event.recorded_stream_impl(), nullptr);
+}
+
+// After arming, query() reports pending and no signal stream is set. The null signal
+// stream is what makes IsSameStreamWaitBypass decline, so the wait parks.
+TEST(NeuronEventOffStream, ArmedEventIsPendingWithNoSignalStream) {
+  NeuronEvent event;
+  event.arm_off_stream();
+  EXPECT_FALSE(event.query());
+  EXPECT_EQ(event.recorded_stream_impl(), nullptr);
+}
+
+TEST(NeuronEventOffStream, CompleteEventReleasesArmedEvent) {
+  NeuronEvent event;
+  event.arm_off_stream();
+  ASSERT_FALSE(event.query());
+  event.complete_event();
+  EXPECT_TRUE(event.query());
+}
+
+// The completion hook can run before the submit path arms the event. That order must
+// leave the event complete, or the next block() would park on an event nobody signals.
+TEST(NeuronEventOffStream, CompleteBeforeArmStaysComplete) {
+  NeuronEvent event;
+  event.complete_event();
+  event.arm_off_stream();
+  EXPECT_TRUE(event.query());
 }
 
 int main(int argc, char** argv) {

@@ -1,6 +1,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -89,6 +91,29 @@ TEST_F(PersistentCacheBackendTest, GetNonExistent) {
   std::string key = MakeCacheKey("nonexistent_key");
   auto result = persistent_cache_->Get(key);
   EXPECT_FALSE(result.has_value());
+}
+
+TEST_F(PersistentCacheBackendTest, GetReadsFallbackOnlyOnMiss) {
+  const std::vector<uint8_t> stored = {0x01};
+  const std::vector<uint8_t> fallback = {0x02};
+  const std::string present = MakeCacheKey("present_key");
+  const std::string missing = MakeCacheKey("missing_key");
+  ASSERT_TRUE(persistent_cache_->Put(present, stored));
+  persistent_cache_->SetReadFallback([&](const std::string&) { return fallback; });
+
+  EXPECT_EQ(persistent_cache_->Get(present), stored);
+  EXPECT_EQ(persistent_cache_->Get(missing), fallback);
+}
+
+TEST_F(PersistentCacheBackendTest, GetFallbackSkipsCacheDirectory) {
+  const std::vector<uint8_t> stored = {0x01};
+  const std::vector<uint8_t> fallback = {0x02};
+  const std::string present = MakeCacheKey("present_key");
+  ASSERT_TRUE(persistent_cache_->Put(present, stored));
+  EXPECT_FALSE(persistent_cache_->GetFallback(present).has_value());
+
+  persistent_cache_->SetReadFallback([&](const std::string&) { return fallback; });
+  EXPECT_EQ(persistent_cache_->GetFallback(present), fallback);
 }
 
 TEST_F(PersistentCacheBackendTest, ExistsNonExistent) {
@@ -278,6 +303,78 @@ TEST_F(PersistentCacheBackendTest, ConcurrentWrites) {
       EXPECT_EQ(retrieved.value()[0], static_cast<uint8_t>(t * 10 + i));
     }
   }
+}
+
+TEST_F(PersistentCacheBackendTest, ConcurrentReaderNeverSeesPartialPut) {
+  // A lock waiter polls Exists() and then calls Get() while the holder runs Put().
+  constexpr size_t kSize = 8 * 1024 * 1024;
+  constexpr int kPuts = 16;
+  const std::string key = MakeCacheKey("concurrent_reader_partial_put");
+
+  std::atomic<bool> writing{true};
+  std::thread writer([&]() {
+    for (int i = 1; i <= kPuts; ++i) {
+      EXPECT_TRUE(
+          persistent_cache_->Put(key, std::vector<uint8_t>(kSize, static_cast<uint8_t>(i))));
+    }
+    writing = false;
+  });
+
+  int reads = 0;
+  int partial_reads = 0;
+  auto read_once = [&]() {
+    if (!persistent_cache_->Exists(key)) {
+      return;
+    }
+    ++reads;
+    auto data = persistent_cache_->Get(key);
+    // Each Put writes a single byte value, so a short or mixed blob is a partial read.
+    const bool whole = data.has_value() && data->size() == kSize &&
+                       std::all_of(data->begin(), data->end(),
+                                   [&](uint8_t byte) { return byte == data->front(); });
+    if (!whole) {
+      ++partial_reads;
+    }
+  };
+  while (writing.load()) {
+    read_once();
+  }
+  writer.join();
+  read_once();
+
+  EXPECT_GT(reads, 0);
+  EXPECT_EQ(partial_reads, 0) << partial_reads << " of " << reads << " reads were partial";
+}
+
+TEST_F(PersistentCacheBackendTest, LeftoverTempFileIsNotAnEntry) {
+  // A writer that dies before its rename leaves a temp file in the shard directory
+  // (cache_dir/ab/cd/, see PersistentCacheBackend.h).
+  const std::string key = MakeCacheKey("leftover_temp_file");
+  const std::filesystem::path shard_dir = test_dir() / key.substr(0, 2) / key.substr(2, 2);
+  std::filesystem::create_directories(shard_dir);
+  {
+    std::ofstream partial(shard_dir / ".tmp.Ab12Cd", std::ios::binary);
+    partial << "partial";
+  }
+
+  EXPECT_FALSE(persistent_cache_->Exists(key));
+  EXPECT_FALSE(persistent_cache_->Get(key).has_value());
+
+  const std::vector<uint8_t> data = {0x01, 0x02, 0x03};
+  ASSERT_TRUE(persistent_cache_->Put(key, data));
+  EXPECT_TRUE(persistent_cache_->Exists(key));
+  auto retrieved = persistent_cache_->Get(key);
+  ASSERT_TRUE(retrieved.has_value());
+  EXPECT_EQ(retrieved.value(), data);
+
+  // Put renamed its own temp file, so only the leftover one is still there.
+  int temp_files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(shard_dir)) {
+    if (entry.path().filename().string().rfind(".tmp.", 0) == 0) {
+      ++temp_files;
+    }
+  }
+  EXPECT_EQ(temp_files, 1);
 }
 
 TEST_F(PersistentCacheBackendTest, GetCacheDir) {

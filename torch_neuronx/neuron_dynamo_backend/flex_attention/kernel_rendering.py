@@ -85,7 +85,7 @@ def generate_graph_lowering(gm: torch.fx.GraphModule, input_spec, shape: tuple):
 
     Args:
         gm (torch.fx.GraphModule): FX graph module to lower.
-        input_spec (Sequence[tuple]): Placeholder names, dtypes, and optional capture shapes.
+        input_spec (Sequence[tuple]): Placeholder names and dtypes.
         shape (tuple): Default tile shape for placeholder arrays.
 
     Returns:
@@ -93,25 +93,20 @@ def generate_graph_lowering(gm: torch.fx.GraphModule, input_spec, shape: tuple):
 
     Note:
         Scalar ``b`` and ``h`` placeholders are materialized only when an operation reads
-        their values; three-item input specifications use their captured shapes.
+        their values.
     """
     graph_lowering = NISAPointwiseSubgraphLowering(gm, shape)
 
-    # input_spec entries are (name, dtype), or (name, dtype, capture_shape) for
-    # free-variable captures (lowered at their captured rank/shape). Scalars b/h
-    # become memset tiles when their value is used; everything else
+    # Scalars b/h become memset tiles when their value is used; everything else
     # is a tile-shape NKIArray placeholder.
     scalar_names = {"b", "h"}
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
     placeholder_inps = []
-    for idx, spec in enumerate(input_spec):
-        name, dtype = spec[0], spec[1]
+    for idx, (name, dtype) in enumerate(input_spec):
         var = "{{" + name + "}}"
         node = placeholders[idx] if idx < len(placeholders) else None
 
-        if len(spec) == 3:
-            placeholder_inps.append(NKIArray(graph_lowering.ctx, var, dtype, tuple(spec[2])))
-        elif name in scalar_names and node is not None and _scalar_needs_materialization(node):
+        if name in scalar_names and node is not None and _scalar_needs_materialization(node):
             placeholder_inps.append(make_new_array(graph_lowering.ctx, tuple(shape), var, dtype))
         else:
             placeholder_inps.append(NKIArray(graph_lowering.ctx, var, dtype, shape))
@@ -125,7 +120,7 @@ def generate_mod_template(gm: torch.fx.GraphModule, input_spec, shape: tuple):
 
     Args:
         gm (torch.fx.GraphModule): FX graph module to lower.
-        input_spec (Sequence[tuple]): Placeholder names, dtypes, and optional capture shapes.
+        input_spec (Sequence[tuple]): Placeholder names and dtypes.
         shape (tuple): Default tile shape for placeholder arrays.
 
     Returns:

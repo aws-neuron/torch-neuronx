@@ -110,6 +110,61 @@ def register_all_defaults(r, smoke_subsets=()):
             source="builtin",
         )
 
+    # Varlen flash attention: 4 sequences packed into (total, heads, dim), GQA 32/8 heads.
+    # distinct + sorted gives strictly increasing offsets, so no sequence is empty. Each spec is
+    # drawn separately, so cum_seq_q and cum_seq_k differ. Causal and full attention support this.
+    _vl_total = 4096
+    _vl_q = (_vl_total, 32, 128)
+    _vl_kv = (_vl_total, 8, 128)
+    _vl_cu_seq = {
+        "shape": (5,),
+        "dtype": "int32",
+        "low": 1,
+        "high": _vl_total,
+        "distinct": True,
+        "sorted": True,
+        "starts_at": 0,
+        "ends_at": _vl_total,
+    }
+    _vl_fwd = {
+        "query": _vl_q,
+        "key": _vl_kv,
+        "value": _vl_kv,
+        "cum_seq_q": _vl_cu_seq,
+        "cum_seq_k": _vl_cu_seq,
+        "max_q": _vl_total,
+        "max_k": _vl_total,
+        "dropout_p": 0.0,
+        "is_causal": False,
+        "return_debug_mask": False,
+    }
+    r("aten::_flash_attention_forward", _vl_fwd, source="builtin")
+    r(
+        "aten::_flash_attention_forward_no_dropout_inplace",
+        {"out": _vl_q, **_vl_fwd},
+        source="builtin",
+    )
+    r(
+        "aten::_flash_attention_backward",
+        {
+            "grad_out": _vl_q,
+            "query": _vl_q,
+            "key": _vl_kv,
+            "value": _vl_kv,
+            "out": _vl_q,
+            "logsumexp": (32, _vl_total),
+            "cum_seq_q": _vl_cu_seq,
+            "cum_seq_k": _vl_cu_seq,
+            "max_q": _vl_total,
+            "max_k": _vl_total,
+            "dropout_p": 0.0,
+            "is_causal": False,
+            "rng_state": {"shape": (2,), "dtype": "long"},
+            "unused": {"shape": (), "dtype": "long"},
+        },
+        source="builtin",
+    )
+
     # Reductions
     for op in ["aten::sum", "aten::mean", "aten::amax", "aten::amin"]:
         r(op, {"self": (2374, 4096)}, source="builtin")
@@ -327,6 +382,24 @@ def register_all_defaults(r, smoke_subsets=()):
             },
             source="builtin",
         )
+        # The out-of-place scatter_add takes the same row index as scatter_add_.
+        r(
+            "aten::scatter_add",
+            {
+                "self": (t, h),
+                "dim": 0,
+                "index": {
+                    "shape": (n,),
+                    "dtype": "long",
+                    "low": 0,
+                    "high": t,
+                    "distinct": True,
+                    "expand": [n, h],
+                },
+                "src": (n, h),
+            },
+            source="builtin",
+        )
         # _index_put_impl_ shares the dynamic scatter_add kernel, but only on its
         # accumulate=True path (accumulate=False is a scatter/overwrite the dynamic kernel
         # declines)
@@ -449,7 +522,14 @@ def register_all_defaults(r, smoke_subsets=()):
         {
             "self": (256, 1024),
             "dim": 0,
-            "index": {"shape": (64, 1024), "dtype": "long", "low": 0, "high": 256},
+            "index": {
+                "shape": (64, 1024),
+                "dtype": "long",
+                "low": 0,
+                "high": 256,
+                "distinct": True,
+                "distinct_dims": [0],
+            },
             "src": (64, 1024),
             "out": (256, 1024),
         },
@@ -459,7 +539,9 @@ def register_all_defaults(r, smoke_subsets=()):
     # Stack/view ops
     r("aten::_stack", {"tensors": (256, 4096), "dim": 0}, source="builtin")
     r("aten::_unsafe_view", {"self": (16, 4096), "size": [65536]}, source="builtin")
-    r("aten::chain_matmul", {"matrices": (256, 256)}, source="builtin")
+    # 3 factors: a chain of 15 randn factors (the list default) grows to ~1e17, so entries that
+    # cancel to ~1e-5 of that are below float32 resolution and the elementwise check can't pass.
+    r("aten::chain_matmul", {"matrices": [(256, 256)] * 3}, source="builtin")
 
     # Pooling
     r("aten::avg_pool1d", {"self": (1, 64, 4096), "kernel_size": [2]}, source="builtin")
@@ -883,6 +965,18 @@ def register_all_defaults(r, smoke_subsets=()):
         },
         source="builtin",
     )
+    r(
+        "aten::slice_backward",
+        {
+            "grad_output": (8192, 720),
+            "input_sizes": [8192, 1440],
+            "dim": -1,
+            "start": 1,
+            "end": 1440,
+            "step": 2,
+        },
+        source="builtin",
+    )
 
     # Sum with dim
     r("aten::sum.dim_IntList", {"self": (4096, 4096), "dim": [1]}, source="builtin")
@@ -923,10 +1017,16 @@ def register_all_defaults(r, smoke_subsets=()):
         source="builtin",
     )
 
-    # Log softmax backward
+    # Log softmax backward. `output` must be a log_softmax result: a randn `output` makes
+    # exp(output) amplify f32 rounding past atol.
     r(
         "aten::_log_softmax_backward_data",
-        {"grad_output": (4096, 4096), "output": (4096, 4096), "dim": 1, "input_dtype": 6},
+        {
+            "grad_output": (4096, 4096),
+            "output": {"shape": (4096, 4096), "log_softmax": 1},
+            "dim": 1,
+            "input_dtype": 6,
+        },
         source="builtin",
     )
 
@@ -2296,8 +2396,10 @@ def register_all_defaults(r, smoke_subsets=()):
     r("aten::lgamma", {"self": (256, 4096)}, source="builtin")
     r("aten::lgamma.out", {"self": (256, 4096)}, source="builtin")
     r("aten::lgamma_", {"self": (256, 4096)}, source="builtin")
-    r("aten::linalg_matrix_exp", {"self": (256, 256)}, source="builtin")
-    r("aten::linalg_matrix_exp.out", {"self": (256, 256)}, source="builtin")
+    # 32x32: exp(randn(256, 256)) is so ill-conditioned that even the exact answer rounded to
+    # float32 misses the CPU float32 result elementwise.
+    r("aten::linalg_matrix_exp", {"self": (32, 32)}, source="builtin")
+    r("aten::linalg_matrix_exp.out", {"self": (32, 32)}, source="builtin")
     r(
         "aten::linalg_norm",
         {"self": (256, 4096), "ord": 1.0, "dim": [0], "keepdim": False},
@@ -3273,6 +3375,122 @@ def register_all_defaults(r, smoke_subsets=()):
                 "multiple_of": 128,
                 "sorted": True,
             },
+        },
+        source="builtin",
+    )
+    # Packed-weight quantized matmuls (gpt-fast style int8 / int4 weight-only
+    # linear). M=32 tokens, K=4096 hidden, N=4096 out. The int4 pack layout is
+    # private to Neuron, so the int4 samples have no CPU reference.
+    r(
+        "aten::_weight_int8pack_mm",
+        {
+            "self": (32, 4096),
+            "mat2": {"shape": (4096, 4096), "dtype": "int8", "low": -128, "high": 128},
+            "scales": (4096,),
+        },
+        source="builtin",
+    )
+    # Scaled matmul: one [M, K] x [K, N] linear layer. The MXFP8 sample (BlockWise1x32,
+    # NO_SWIZZLE) needs Trn3 and K >= 128. CPU has no unswizzled MX kernel, so it has no CPU
+    # reference. The float32 TensorWise sample uses float8_e5m2, so it runs on Trn2 too. It is
+    # smaller, so a 1-shape run on Trn3 keeps the MXFP8 sample.
+    for mx_op in ("aten::_scaled_mm_v2", "aten::_scaled_mm_v2.out"):
+        r(
+            mx_op,
+            {
+                "self": {"shape": (4096, 4096), "dtype": "float8_e4m3fn"},
+                "mat2": {"shape": (4096, 4096), "dtype": "float8_e4m3fn"},
+                "scale_a": [{"shape": (4096, 128), "dtype": "float8_e8m0fnu"}],
+                "recipe_a": [3],
+                "swizzle_a": [0],
+                "scale_b": [{"shape": (4096, 128), "dtype": "float8_e8m0fnu"}],
+                "recipe_b": [3],
+                "swizzle_b": [0],
+                "bias": None,
+                "out_dtype": "bfloat16",
+            },
+            source="builtin",
+        )
+    for mx_op in ("aten::_scaled_mm", "aten::_scaled_mm.out"):
+        r(
+            mx_op,
+            {
+                "self": {"shape": (4096, 4096), "dtype": "float8_e4m3fn"},
+                "mat2": {"shape": (4096, 4096), "dtype": "float8_e4m3fn"},
+                "scale_a": {"shape": (4096, 128), "dtype": "float8_e8m0fnu"},
+                "scale_b": {"shape": (4096, 128), "dtype": "float8_e8m0fnu"},
+                "out_dtype": "bfloat16",
+            },
+            source="builtin",
+        )
+    tensorwise_scale = {"shape": (), "dtype": "float32", "low": 0.5, "high": 2.0}
+    for tw_op in ("aten::_scaled_mm_v2", "aten::_scaled_mm_v2.out"):
+        r(
+            tw_op,
+            {
+                "self": {"shape": (2048, 2048), "dtype": "float8_e5m2"},
+                "mat2": {"shape": (2048, 2048), "dtype": "float8_e5m2"},
+                "scale_a": [tensorwise_scale],
+                "recipe_a": [0],
+                "swizzle_a": [0],
+                "scale_b": [tensorwise_scale],
+                "recipe_b": [0],
+                "swizzle_b": [0],
+                "bias": None,
+                "out_dtype": "bfloat16",
+            },
+            source="builtin",
+        )
+    for tw_op in ("aten::_scaled_mm", "aten::_scaled_mm.out"):
+        r(
+            tw_op,
+            {
+                "self": {"shape": (2048, 2048), "dtype": "float8_e5m2"},
+                "mat2": {"shape": (2048, 2048), "dtype": "float8_e5m2"},
+                "scale_a": tensorwise_scale,
+                "scale_b": tensorwise_scale,
+                "out_dtype": "bfloat16",
+            },
+            source="builtin",
+        )
+    r(
+        "aten::_convert_weight_to_int4pack",
+        {
+            "self": {"shape": (4096, 2048), "dtype": "uint8", "low": 0, "high": 256},
+            "innerKTiles": 2,
+        },
+        source="builtin",
+    )
+    r(
+        "aten::_weight_int4pack_mm",
+        {
+            "self": {"shape": (32, 4096), "dtype": "bfloat16"},
+            "mat2": {"shape": (512, 128, 32, 1), "dtype": "int32", "low": 0, "high": 2**31 - 1},
+            "qGroupSize": 32,
+            "qScaleAndZeros": {"shape": (128, 4096, 2), "dtype": "bfloat16"},
+        },
+        source="builtin",
+    )
+    r(
+        "aten::_dyn_quant_pack_4bit_weight",
+        {
+            "weights": {"shape": (4096, 2048), "dtype": "uint8", "low": 0, "high": 256},
+            "scales_zeros": {"shape": (4096 * 4096 // 32,), "dtype": "bfloat16"},
+            "bias": None,
+            "block_size": 32,
+            "in_features": 4096,
+            "out_features": 4096,
+        },
+        source="builtin",
+    )
+    r(
+        "aten::_dyn_quant_matmul_4bit",
+        {
+            "inp": (32, 4096),
+            "packed_weights": (4096 * 4096 // 2 + 4096 * 4096 // 32,),
+            "block_size": 32,
+            "in_features": 4096,
+            "out_features": 4096,
         },
         source="builtin",
     )
@@ -5231,12 +5449,13 @@ def register_all_defaults(r, smoke_subsets=()):
         source="builtin",
     )
 
-    # max_unpool2d / 3d: self + indices (long) + output_size
+    # max_unpool2d / 3d: self + indices (long) + output_size. Valid indices come from max_pool.
+    # Draw each index once: the CPU kernel writes a repeated index from several threads.
     r(
         "aten::max_unpool2d",
         {
             "self": (1, 1, 4, 4),
-            "indices": {"shape": (1, 1, 4, 4), "dtype": "long", "low": 0, "high": 64},
+            "indices": {"shape": (1, 1, 4, 4), "dtype": "long", "high": 64, "distinct": True},
             "output_size": [8, 8],
         },
         source="builtin",
@@ -5245,7 +5464,7 @@ def register_all_defaults(r, smoke_subsets=()):
         "aten::max_unpool2d.out",
         {
             "self": (1, 1, 4, 4),
-            "indices": {"shape": (1, 1, 4, 4), "dtype": "long", "low": 0, "high": 64},
+            "indices": {"shape": (1, 1, 4, 4), "dtype": "long", "high": 64, "distinct": True},
             "output_size": [8, 8],
             "out": (1, 1, 8, 8),
         },
@@ -5255,7 +5474,7 @@ def register_all_defaults(r, smoke_subsets=()):
         "aten::max_unpool3d",
         {
             "self": (1, 1, 2, 2, 2),
-            "indices": {"shape": (1, 1, 2, 2, 2), "dtype": "long", "low": 0, "high": 64},
+            "indices": {"shape": (1, 1, 2, 2, 2), "dtype": "long", "high": 64, "distinct": True},
             "output_size": [4, 4, 4],
             "stride": [2, 2, 2],
             "padding": [0, 0, 0],
@@ -5266,7 +5485,7 @@ def register_all_defaults(r, smoke_subsets=()):
         "aten::max_unpool3d.out",
         {
             "self": (1, 1, 2, 2, 2),
-            "indices": {"shape": (1, 1, 2, 2, 2), "dtype": "long", "low": 0, "high": 64},
+            "indices": {"shape": (1, 1, 2, 2, 2), "dtype": "long", "high": 64, "distinct": True},
             "output_size": [4, 4, 4],
             "stride": [2, 2, 2],
             "padding": [0, 0, 0],
@@ -5625,6 +5844,32 @@ def register_all_defaults(r, smoke_subsets=()):
         source="builtin",
     )
     r(
+        "aten::gather",
+        {
+            "self": (256, 4096),
+            "dim": 0,
+            "index": {"shape": (64, 4096), "dtype": "long", "low": 0, "high": 256},
+        },
+        source="builtin",
+    )
+    # RoPE with per-batch positions: a broadcast cache and a broadcast index take the
+    # gather row-lookup path.
+    r(
+        "aten::gather",
+        {
+            "self": {"shape": (1, 4096, 1, 256), "dtype": "float32", "expand": [4, 4096, 1, 256]},
+            "dim": 1,
+            "index": {
+                "shape": (4, 4096),
+                "dtype": "long",
+                "low": 0,
+                "high": 4096,
+                "expand": [4, 4096, 1, 256],
+            },
+        },
+        source="builtin",
+    )
+    r(
         "aten::histc",
         {"self": (4096,), "bins": 100, "min": 0.0, "max": 1.0},
         source="builtin",
@@ -5657,6 +5902,299 @@ def register_all_defaults(r, smoke_subsets=()):
             "save_invstd": (64,),
             "reserve": (0,),
         },
+        source="builtin",
+    )
+
+    # ── op_db coverage: production defaults for ops that fell back to op_db ──
+    # These ops had no builtin default and no cache-key shape, so a plain run
+    # sampled them from the PyTorch op_db, which mixes in edge-case shapes the
+    # vertical suite does not want. Give each a production-scale shape. Overload
+    # propagation fills the matching .out variants. Some ops have no Neuron
+    # lowering yet (ormqr, unique_consecutive, hash_tensor); a single production
+    # shape still replaces the many op_db shapes and keeps one clean coverage row.
+    _act = (256, 4096)
+
+    # Blas: matrix / vector products.
+    r("aten::matmul", {"self": (256, 1024), "other": (1024, 3072)}, source="builtin")
+    r("aten::mv", {"self": (256, 1024), "vec": (1024,)}, source="builtin")
+    r("aten::addmv", {"self": (256,), "mat": (256, 1024), "vec": (1024,)}, source="builtin")
+    r("aten::addr", {"self": (256, 512), "vec1": (256,), "vec2": (512,)}, source="builtin")
+    r("aten::outer", {"self": (256,), "vec2": (512,)}, source="builtin")
+    r("aten::dot", {"self": (4096,), "tensor": (4096,)}, source="builtin")
+    r("aten::vdot", {"self": (4096,), "other": (4096,)}, source="builtin")
+    # ormqr multiplies input3 by the Q from a QR factorization. self holds the
+    # reflectors (m, k), input2 the tau (k,), input3 the matrix (m, n). No Neuron
+    # lowering yet, so it falls back to CPU; one production shape replaces the
+    # ~140 op_db shapes.
+    r("aten::ormqr", {"self": (256, 128), "input2": (128,), "input3": (256, 64)}, source="builtin")
+    r(
+        "aten::addbmm",
+        {"self": (256, 64), "batch1": (8, 256, 128), "batch2": (8, 128, 64)},
+        source="builtin",
+    )
+    r(
+        "aten::baddbmm",
+        {"self": (8, 256, 64), "batch1": (8, 256, 128), "batch2": (8, 128, 64)},
+        source="builtin",
+    )
+    # dtype_out overloads carry an extra out_dtype arg, so base propagation skips them.
+    r(
+        "aten::mm.dtype_out",
+        {"self": (256, 1024), "mat2": (1024, 3072), "out_dtype": "float", "out": (256, 3072)},
+        source="builtin",
+    )
+    r(
+        "aten::addmm.dtype_out",
+        {
+            "self": (3072,),
+            "mat1": (256, 1024),
+            "mat2": (1024, 3072),
+            "out_dtype": "float",
+            "out": (256, 3072),
+        },
+        source="builtin",
+    )
+    r(
+        "aten::bmm.dtype_out",
+        {"self": (8, 256, 128), "mat2": (8, 128, 64), "out_dtype": "float", "out": (8, 256, 64)},
+        source="builtin",
+    )
+
+    # Reductions.
+    for _op in ["aten::argmax", "aten::argmin"]:
+        r(_op, {"self": (2374, 4096), "dim": 1}, source="builtin")
+        r(_op, {"self": (256, 3072)}, source="builtin")
+    r("aten::argsort", {"self": (256, 4096), "dim": 1}, source="builtin")
+    r("aten::aminmax", {"self": (2374, 4096)}, source="builtin")
+    r("aten::kthvalue", {"self": (256, 4096), "k": 5, "dim": 1}, source="builtin")
+    r("aten::mode", {"self": (256, 4096), "dim": 1}, source="builtin")
+    # median and nanmedian (full reduction) have no Neuron lowering. Use a small
+    # 1-D shape. A large shape makes neuronx-cc fail during the compile probe.
+    r("aten::median", {"self": (4096,)}, source="builtin")
+    r("aten::nanmedian", {"self": (4096,)}, source="builtin")
+    for _op in [
+        "aten::prod",
+        "aten::nansum",
+        "aten::nanmean",
+        "aten::std",
+        "aten::var",
+        "aten::std_mean",
+        "aten::var_mean",
+    ]:
+        r(_op, {"self": (256, 3072)}, source="builtin")
+    r("aten::logsumexp", {"self": (256, 4096), "dim": [1]}, source="builtin")
+    r("aten::logcumsumexp", {"self": (256, 4096), "dim": 1}, source="builtin")
+    r("aten::cumprod", {"self": (256, 4096), "dim": 1}, source="builtin")
+    r("aten::trace", {"self": (256, 256)}, source="builtin")
+
+    # Factory ops. The .out overloads need explicit shapes: no tensor input to
+    # propagate from.
+    r("aten::full_like", {"self": _act, "fill_value": 1.0}, source="builtin")
+    r("aten::new_full", {"self": _act, "size": [256, 4096], "fill_value": 1.0}, source="builtin")
+    r("aten::new_ones", {"self": _act, "size": [256, 4096]}, source="builtin")
+    r("aten::new_zeros", {"self": _act, "size": [256, 4096]}, source="builtin")
+    r("aten::zeros_like", {"self": _act}, source="builtin")
+    r("aten::scalar_tensor", {"s": 1.0}, source="builtin")
+    r("aten::linspace", {"start": 0.0, "end": 1.0, "steps": 100}, source="builtin")
+    r("aten::logspace", {"start": 0.0, "end": 1.0, "steps": 100, "base": 10.0}, source="builtin")
+    r("aten::randn", {"size": [256, 4096]}, source="builtin")
+    r("aten::randint", {"high": 100, "size": [256, 4096]}, source="builtin")
+    r("aten::eye.out", {"n": 256, "out": (256, 256)}, source="builtin")
+    r("aten::full.out", {"size": [256, 4096], "fill_value": 1.0, "out": _act}, source="builtin")
+    r("aten::ones.out", {"size": [256, 4096], "out": _act}, source="builtin")
+    r("aten::zeros.out", {"size": [256, 4096], "out": _act}, source="builtin")
+    r("aten::ones_like.out", {"self": _act, "out": _act}, source="builtin")
+
+    # View / scatter-into-view.
+    r("aten::as_strided", {"self": _act, "size": [256, 128], "stride": [4096, 1]}, source="builtin")
+    r(
+        "aten::as_strided_scatter",
+        {"self": _act, "src": (256, 128), "size": [256, 128], "stride": [4096, 1]},
+        source="builtin",
+    )
+    r("aten::diagonal_scatter", {"self": (256, 256), "src": (256,)}, source="builtin")
+    r(
+        "aten::select_scatter",
+        {"self": _act, "src": (4096,), "dim": 0, "index": 0},
+        source="builtin",
+    )
+    r(
+        "aten::slice_scatter",
+        {"self": _act, "src": (128, 4096), "dim": 0, "start": 0, "end": 128, "step": 1},
+        source="builtin",
+    )
+    r("aten::unfold_copy", {"self": _act, "dimension": 1, "size": 4, "step": 4}, source="builtin")
+
+    # Shape / layout.
+    for _op in ["aten::column_stack", "aten::hstack", "aten::vstack"]:
+        r(_op, {"tensors": (256, 128)}, source="builtin")
+    r("aten::tile", {"self": (256, 128), "dims": [1, 2]}, source="builtin")
+    r("aten::fliplr", {"self": _act}, source="builtin")
+    r("aten::flipud", {"self": _act}, source="builtin")
+    r("aten::diag", {"self": (256, 256)}, source="builtin")
+    r("aten::diag_embed", {"self": (256, 128)}, source="builtin")
+    # _chunk_cat is the FSDP2 reduce-scatter copy-in. The list mirrors one Qwen3
+    # layer under TP4/FSDP16 (fused qkv, wo, norms, w1, w2, w3), num_chunks=16.
+    r(
+        "aten::_chunk_cat",
+        {
+            "tensors": [
+                (64, 128),
+                (128, 48),
+                (128,),
+                (128,),
+                (160, 128),
+                (128, 160),
+                (160, 128),
+                (128,),
+                (128,),
+            ],
+            "dim": 0,
+            "num_chunks": 16,
+        },
+        source="builtin",
+    )
+
+    # Indexing.
+    r(
+        "aten::index_add",
+        {
+            "self": _act,
+            "dim": 0,
+            "index": {"shape": (64,), "dtype": "long", "low": 0, "high": 256},
+            "source": (64, 4096),
+        },
+        source="builtin",
+    )
+    r(
+        "aten::index_put",
+        {
+            "self": _act,
+            "indices": [{"shape": (64,), "dtype": "long", "low": 0, "high": 256}],
+            "values": (64, 4096),
+        },
+        source="builtin",
+    )
+    r(
+        "aten::masked_scatter",
+        {"self": _act, "mask": {"shape": (256, 4096), "dtype": "bool"}, "source": (256, 4096)},
+        source="builtin",
+    )
+    r(
+        "aten::take",
+        {"self": _act, "index": {"shape": (64,), "dtype": "long", "low": 0, "high": 1048576}},
+        source="builtin",
+    )
+    r(
+        "aten::put",
+        {
+            "self": _act,
+            "index": {"shape": (64,), "dtype": "long", "low": 0, "high": 1048576, "distinct": True},
+            "source": (64,),
+        },
+        source="builtin",
+    )
+    r(
+        "aten::scatter_add",
+        {
+            "self": (4096, 4096),
+            "dim": 1,
+            "index": {"shape": (4096, 256), "dtype": "long", "low": 0, "high": 4096},
+            "src": (4096, 256),
+        },
+        source="builtin",
+    )
+    # Masked advanced-index helpers. indices gather along dim 0, so the result and
+    # the mask share the indexed shape (index_len, self.size(1)).
+    r(
+        "aten::_unsafe_masked_index",
+        {
+            "self": (4096, 4096),
+            "mask": {"shape": (64, 4096), "dtype": "bool"},
+            "indices": [{"shape": (64,), "dtype": "long", "low": 0, "high": 4096}],
+            "fill": 0.0,
+        },
+        source="builtin",
+    )
+    r(
+        "aten::_unsafe_masked_index_put_accumulate",
+        {
+            "self": (4096, 4096),
+            "mask": {"shape": (64, 4096), "dtype": "bool"},
+            "indices": [{"shape": (64,), "dtype": "long", "low": 0, "high": 4096}],
+            "values": (64, 4096),
+        },
+        source="builtin",
+    )
+    # unique_consecutive has a data-dependent output, so it graph-breaks under
+    # torch.compile. One 1-D int shape replaces the ~260 op_db shapes.
+    r(
+        "aten::unique_consecutive",
+        {"self": {"shape": (4096,), "dtype": "long", "low": 0, "high": 128}},
+        source="builtin",
+    )
+
+    # Norm / split / misc.
+    r(
+        "aten::native_batch_norm",
+        {
+            "input": (2, 64, 1024),
+            "weight": (64,),
+            "bias": (64,),
+            "running_mean": (64,),
+            "running_var": (64,),
+            "training": True,
+            "momentum": 0.1,
+            "eps": 1e-5,
+        },
+        source="builtin",
+    )
+    r(
+        "aten::_batch_norm_with_update",
+        {
+            "input": (2, 64, 1024),
+            "weight": (64,),
+            "bias": (64,),
+            "running_mean": (64,),
+            "running_var": (64,),
+            "momentum": 0.1,
+            "eps": 1e-5,
+        },
+        source="builtin",
+    )
+    r(
+        "aten::split_with_sizes",
+        {"self": _act, "split_sizes": [64, 128, 64], "dim": 0},
+        source="builtin",
+    )
+    r(
+        "aten::split_with_sizes_copy",
+        {"self": _act, "split_sizes": [64, 128, 64], "dim": 0},
+        source="builtin",
+    )
+    r(
+        "aten::addcdiv",
+        {"self": _act, "tensor1": _act, "tensor2": _act, "value": 0.5},
+        source="builtin",
+    )
+    r(
+        "aten::addcmul",
+        {"self": _act, "tensor1": _act, "tensor2": _act, "value": 0.5},
+        source="builtin",
+    )
+    r("aten::i0", {"self": _act}, source="builtin")
+    r("aten::logaddexp2", {"self": _act, "other": _act}, source="builtin")
+    # hash_tensor reduces the whole tensor to a hash (mode=0 default).
+    r("aten::hash_tensor", {"self": _act}, source="builtin")
+    r(
+        "aten::mvlgamma",
+        {"self": {"shape": _act, "dtype": "float", "low": 1.0, "high": 10.0}, "p": 1},
+        source="builtin",
+    )
+    r("aten::renorm", {"self": _act, "p": 2.0, "dim": 0, "maxnorm": 1.0}, source="builtin")
+    r(
+        "aten::norm.out",
+        {"self": _act, "p": 2.0, "dim": [1], "keepdim": False, "out": (256,)},
         source="builtin",
     )
 
@@ -6487,7 +7025,17 @@ def _register_qwen3_235b_ep64_tp4(r):
     )
     t(
         "aten::gather",
-        {"dim": 0, "index": {"dtype": "int64", "shape": (4096, 4096)}, "self": (2048, 4096)},
+        {
+            "dim": 0,
+            "index": {
+                "dtype": "int64",
+                "expand": (4096, 4096),
+                "high": 2048,
+                "low": 0,
+                "shape": (4096,),
+            },
+            "self": (2048, 4096),
+        },
         count=18,
         path="both",
     )
@@ -6834,7 +7382,13 @@ def _register_qwen3_235b_ep64_tp4(r):
         "aten::scatter_add",
         {
             "dim": 0,
-            "index": {"dtype": "int64", "shape": (4096, 4096)},
+            "index": {
+                "dtype": "int64",
+                "expand": (4096, 4096),
+                "high": 2048,
+                "low": 0,
+                "shape": (4096,),
+            },
             "self": (2048, 4096),
             "src": (4096, 4096),
         },
@@ -6845,7 +7399,7 @@ def _register_qwen3_235b_ep64_tp4(r):
         "aten::scatter_add",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": (1, 2048, 8)},
+            "index": {"dtype": "int64", "high": 64, "low": 0, "shape": (1, 2048, 8)},
             "self": (1, 2048, 64),
             "src": (1, 2048, 8),
         },
@@ -6856,7 +7410,7 @@ def _register_qwen3_235b_ep64_tp4(r):
         "aten::scatter_add",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": (1, 512, 8)},
+            "index": {"dtype": "int64", "high": 64, "low": 0, "shape": (1, 512, 8)},
             "self": (1, 512, 64),
             "src": (1, 512, 8),
         },
@@ -14252,7 +14806,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": [16384, 8]},
+            "index": {"dtype": "int64", "high": 128, "low": 0, "shape": [16384, 8]},
             "out": {"dtype": "bool", "shape": [16384, 128]},
             "self": {"dtype": "bool", "shape": [16384, 128]},
             "value": True,
@@ -14268,7 +14822,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": [1, 32, 32]},
+            "index": {"dtype": "int64", "high": 32, "low": 0, "shape": [1, 32, 32]},
             "out": {"dtype": "bool", "shape": [1, 32, 32]},
             "self": {"dtype": "bool", "shape": [1, 32, 32]},
             "value": False,
@@ -14280,7 +14834,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": [1, 4, 96, 1]},
+            "index": {"dtype": "int64", "high": 2, "low": 0, "shape": [1, 4, 96, 1]},
             "out": {"dtype": "bfloat16", "shape": [1, 4, 96, 2]},
             "self": {"dtype": "bfloat16", "shape": [1, 4, 96, 2]},
             "value": 0.0,
@@ -14292,7 +14846,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": [1, 4, 96, 1]},
+            "index": {"dtype": "int64", "high": 1, "low": 0, "shape": [1, 4, 96, 1]},
             "out": {"dtype": "bfloat16", "shape": [1, 4, 96, 1]},
             "self": {"dtype": "bfloat16", "shape": [1, 4, 96, 1]},
             "value": 0.0,
@@ -14304,7 +14858,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": -1,
-            "index": {"dtype": "int64", "shape": [1, 1, 32, 8]},
+            "index": {"dtype": "int64", "high": 9, "low": 0, "shape": [1, 1, 32, 8]},
             "out": {"dtype": "bfloat16", "shape": [1, 1, 32, 9]},
             "self": {"dtype": "bfloat16", "shape": [1, 1, 32, 9]},
             "value": 0.0,
@@ -14316,7 +14870,7 @@ def register_cache_key_shapes(r):
         "aten::scatter.value_out",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [96, 1]},
+            "index": {"dtype": "int64", "high": 1, "low": 0, "shape": [96, 1]},
             "out": {"dtype": "float32", "shape": [96, 1]},
             "self": {"dtype": "float32", "shape": [96, 1]},
             "value": 0.0,
@@ -14328,7 +14882,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [1, 256, 1024]},
+            "index": {"dtype": "int64", "high": 1024, "low": 0, "shape": [1, 256, 1024]},
             "self": {"dtype": "bfloat16", "shape": [1, 1024, 1024]},
             "src": {"dtype": "bfloat16", "shape": [1, 256, 1024]},
         },
@@ -14339,7 +14893,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [4096, 8]},
+            "index": {"dtype": "int64", "high": 128, "low": 0, "shape": [4096, 8]},
             "self": {"dtype": "float32", "shape": [4096, 128]},
             "src": {"dtype": "float32", "shape": [4096, 8]},
         },
@@ -14350,7 +14904,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [4096, 6]},
+            "index": {"dtype": "int64", "high": 64, "low": 0, "shape": [4096, 6]},
             "self": {"dtype": "float32", "shape": [4096, 64]},
             "src": {"dtype": "float32", "shape": [4096, 6]},
         },
@@ -14364,7 +14918,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [4096, 1]},
+            "index": {"dtype": "int64", "high": 16, "low": 0, "shape": [4096, 1]},
             "self": {"dtype": "float32", "shape": [4096, 16]},
             "src": {"dtype": "float32", "shape": [4096, 1]},
         },
@@ -14375,7 +14929,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [96, 8]},
+            "index": {"dtype": "int64", "high": 384, "low": 0, "shape": [96, 8]},
             "self": {"dtype": "bfloat16", "shape": [96, 384]},
             "src": {"dtype": "bfloat16", "shape": [96, 8]},
         },
@@ -14386,7 +14940,7 @@ def register_cache_key_shapes(r):
         "aten::scatter_add_",
         {
             "dim": 1,
-            "index": {"dtype": "int64", "shape": [96, 4]},
+            "index": {"dtype": "int64", "high": 128, "low": 0, "shape": [96, 4]},
             "self": {"dtype": "float32", "shape": [96, 128]},
             "src": {"dtype": "float32", "shape": [96, 4]},
         },

@@ -310,6 +310,19 @@ class TestCacheKey:
         k_on = hlo_cache.compute_fx_cache_key(gm, use_tensorizer=True)
         assert k_off != k_on
 
+    @pytest.mark.parametrize(
+        "env_var", ["TORCH_NEURONX_INLINE_INVOKE_SUBGRAPH", "TORCH_NEURONX_ATEN_HIERARCHY"]
+    )
+    def test_discriminates_lowering_env_vars(self, monkeypatch, env_var):
+        """The env vars change the StableHLO (inline form, op locations) but not the
+        FX graph, so they must split the key."""
+        gm = _capture_post_aot_gm(_Tiny(), torch.randn(2, 8))
+        monkeypatch.delenv(env_var, raising=False)
+        k_off = hlo_cache.compute_fx_cache_key(gm)
+        monkeypatch.setenv(env_var, "1")
+        k_on = hlo_cache.compute_fx_cache_key(gm)
+        assert k_off != k_on
+
 
 # --------------------------------------------------------------------------- #
 # Flag gating
@@ -696,8 +709,10 @@ class TestBackendHook:
 
         submitted = {}
 
-        def fake_submit(mlir_bytes, *, has_collectives, use_tensorizer=False):
-            submitted.update(bytes=mlir_bytes, has_collectives=has_collectives)
+        def fake_submit(mlir_bytes, *, has_collectives, use_tensorizer=False, compiler_args=""):
+            submitted.update(
+                bytes=mlir_bytes, has_collectives=has_collectives, compiler_args=compiler_args
+            )
             return "fake_cache_key"
 
         def exploding_serialize(*a, **k):
@@ -721,6 +736,8 @@ class TestBackendHook:
         assert out.cache_key == "fake_cache_key"
         assert submitted["bytes"] == _bytecode(module)
         assert submitted["has_collectives"] is True
+        # no compiler_args option: the graph is submitted with no flags of its own
+        assert submitted["compiler_args"] == ""
 
     def test_tensorizer_rejects_serialized_mlir(self):
         """The tensorizer pipeline needs the live module, so byte MLIR is refused

@@ -70,6 +70,24 @@ class TestSpecialFunctionLoweringE2E:
         result = compiled_fn(x_cpu.to("neuron"))
         torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=rtol, atol=atol)
 
+    @pytest.mark.parametrize("root", [1.0, 2.0])
+    def test_lgamma_near_root_e2e(self, root):
+        # lgamma is near 0 at x = 1 and x = 2. Check the relative error with no atol.
+        # The Lanczos sum alone gives a relative error near 1 here.
+        def fn(x):
+            return torch.lgamma(x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = root + torch.cat([-torch.logspace(-1, -6, 16), torch.logspace(-6, -1, 16)])
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=1e-4, atol=0)
+
+    def test_lgamma_root_sign_e2e(self):
+        # lgamma(1) and lgamma(2) are +0.0. assert_close treats -0.0 as equal, so check the sign.
+        compiled_fn = torch.compile(torch.lgamma, backend="neuron", fullgraph=True)
+        result = compiled_fn(torch.tensor([1.0, 2.0]).to("neuron")).cpu()
+        assert not torch.signbit(result).any(), f"lgamma at the roots: {result.tolist()}"
+
     @pytest.mark.parametrize("dtype,rtol,atol", _DTYPES)
     def test_digamma_e2e(self, dtype, rtol, atol):
         def fn(x):
@@ -77,6 +95,34 @@ class TestSpecialFunctionLoweringE2E:
 
         compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
         x_cpu = torch.linspace(0.2, 8.0, 32, dtype=dtype).reshape(4, 8)
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=rtol, atol=atol)
+
+    @pytest.mark.parametrize("dtype,rtol,atol", [*_DTYPES, (torch.int64, 1e-4, 1e-4)])
+    def test_digamma_zero_and_poles_e2e(self, dtype, rtol, atol):
+        # Avoid dynamo's recompile limit, which falls back to eager.
+        torch._dynamo.reset()
+
+        def fn(x):
+            return torch.digamma(x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = torch.tensor([0.0, -0.0, -1.0, -2.0, -0.5, 1.0, 2.5]).to(dtype)
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=rtol, atol=atol, equal_nan=True)
+
+    @pytest.mark.parametrize("dtype,rtol,atol", _DTYPES)
+    def test_digamma_zero_large_e2e(self, dtype, rtol, atol):
+        # Large enough to hit the bf16/f16 device divide-by-zero issue.
+        torch._dynamo.reset()
+
+        def fn(x):
+            return torch.digamma(x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = torch.linspace(0.2, 8.0, 128 * 512, dtype=dtype).reshape(128, 512)
+        x_cpu.view(-1)[::97] = 0.0
+        x_cpu.view(-1)[1::97] = -0.0
         result = compiled_fn(x_cpu.to("neuron"))
         torch.testing.assert_close(result.cpu(), fn(x_cpu), rtol=rtol, atol=atol)
 

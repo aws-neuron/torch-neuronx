@@ -1,0 +1,153 @@
+name: Base Image
+
+# Builds the CI base image from the Neuron packages in the public apt and pip
+# repositories: Ubuntu 22.04 and Python 3.14, as the private PR checks use.
+# It tags the base stable only after torch-neuronx builds on it and the device
+# smoke test passes on trn2. A failed run keeps the old stable tag.
+#
+# The tagger names the tag after the run's branch, so the run must be on main.
+# The tags are torch-neuronx-main-u2204-nightly-base-stable and its alias
+# torch-neuronx-main-nightly-base-stable, which CI uses.
+#
+# It runs every day before the 06:00 UTC Nightly, so a Neuron package that goes
+# public after a release reaches the base within a day.
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check-branch:
+    name: Check the branch
+    runs-on: [self-hosted, linux, "neuron.image:neuron-gate-tools", "neuron.run-${{ github.run_id }}-check-branch"]
+    timeout-minutes: 10
+    steps:
+      - name: Refuse a branch other than main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow on main. The tagger names the tag after the branch, and CI uses only the main tag."
+            exit 1
+          fi
+
+  build-base:
+    name: Build the base image
+    needs: check-branch
+    runs-on: [
+      self-hosted,
+      linux,
+      neuron.build-nightly-image,
+      "neuron.build-os:ubuntu22.04",
+      "neuron.run-${{ github.run_id }}-build-base",
+      "neuron.dockerfile:Dockerfile.base-dependencies",
+      "neuron.build-arg:PYTHON_VERSION:3.14"
+    ]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.wait.outputs.image }}
+    steps:
+      - name: Wait for the base image
+        id: wait
+        run: |
+          set -eo pipefail
+          /opt/neuron-ci/wait-for-nightly-image.sh | tee /tmp/base-output.log
+          image=$(grep "Nightly base image ready:" /tmp/base-output.log | sed 's/.*ready: //')
+          test -n "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  # CI builds torch-neuronx on this base. This build catches a base that cannot
+  # compile it.
+  build-tests-image:
+    name: Build torch-neuronx on the base
+    needs: build-base
+    runs-on: [
+      self-hosted,
+      linux,
+      neuron.build-nightly-image,
+      "neuron.run-${{ github.run_id }}-build-tests-image",
+      "neuron.dockerfile:Dockerfile.nightly-test",
+      "neuron.base-image:${{ needs.build-base.outputs.image }}",
+      "neuron.build-arg:PYTORCH_CHANNEL:stable"
+    ]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.wait.outputs.image }}
+    steps:
+      - name: Wait for the tests image
+        id: wait
+        run: |
+          set -eo pipefail
+          /opt/neuron-ci/wait-for-nightly-image.sh | tee /tmp/image-output.log
+          image=$(grep "Nightly base image ready:" /tmp/image-output.log | sed 's/.*ready: //')
+          test -n "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  # The same smoke test as the private Nightly runs on each wheel.
+  smoke:
+    name: Smoke test on trn2
+    needs: build-tests-image
+    runs-on: [
+      self-hosted,
+      linux,
+      neuron,
+      neuron.internal_compute,
+      "neuron.internal_compute:trn2.48xlarge",
+      "neuron.run-${{ github.run_id }}-base-smoke",
+      "neuron.image:${{ needs.build-tests-image.outputs.image }}",
+      "neuron.timeout:3600",
+      "neuron.dkms:public"
+    ]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write  # the internal compute dispatcher uses OIDC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      # The image builder drops a build arg that is not in its allowlist, and the
+      # base then gets its default Python. Fail here so that base is never tagged.
+      - name: Check the Ubuntu and Python versions
+        run: |
+          set -eu
+          . /etc/os-release
+          python=$(/opt/torch-neuronx/.venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+          echo "Ubuntu $VERSION_ID, Python $python"
+          if [ "$VERSION_ID" != "22.04" ] || [ "$python" != "3.14" ]; then
+            echo "::error::The base must be Ubuntu 22.04 with Python 3.14."
+            exit 1
+          fi
+      - uses: ./.github/actions/run-test-suite
+        with:
+          test-command: ./tools/run-test tests/device/test_device.py
+          artifact-name: base-smoke
+
+  tag-stable:
+    name: Tag the base image as stable
+    needs: [build-base, smoke]
+    runs-on: [
+      self-hosted,
+      linux,
+      "neuron.tag-image-suffix:u2204-nightly-base-stable",
+      "neuron.tag-image-alias:nightly-base-stable",
+      "neuron.run-${{ github.run_id }}-tag-base",
+      "neuron.nightly-image:${{ needs.build-base.outputs.image }}"
+    ]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the tag
+        env:
+          NIGHTLY_IMAGE_URI: ${{ needs.build-base.outputs.image }}
+          TAG_SUFFIX: u2204-nightly-base-stable
+        run: /opt/neuron-ci/verify-image-tag.sh

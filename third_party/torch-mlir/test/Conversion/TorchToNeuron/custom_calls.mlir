@@ -705,6 +705,121 @@ func.func @test_scaled_mm_e4m3fn_explicit(
 
 // -----
 
+// Test mxfp8_scaled_mm: e4m3fn with a [K, N] mat2. The lowering transposes mat2
+// to [N, K] for block_scaled_dot. scale_b is already [N, K/32].
+// CHECK-LABEL:   func.func @test_mxfp8_scaled_mm_basic(
+// CHECK-NOT:       stablehlo.pad
+// CHECK:           %[[RHS_NK:.*]] = stablehlo.transpose %{{.*}}, dims = [1, 0] : (tensor<128x256xf8E4M3FN>) -> tensor<256x128xf8E4M3FN>
+// CHECK-NOT:       stablehlo.pad
+// CHECK:           %[[OUT:.*]] = stablehlo.custom_call @__op$block_scaled_dot(%{{[^,]+}}, %[[RHS_NK]], %{{[^,]+}}, %{{[^)]+}})
+// CHECK-SAME:        {backend_config = "{\22scaled_dot_backend_config\22: {\22lhs_batch_dimensions\22: [], \22rhs_batch_dimensions\22: [], \22lhs_contracting_dimensions\22: [1], \22rhs_contracting_dimensions\22: [1], \22dequantize_type\22: \22BF16\22, \22element_dtype\22: \22float8_e4m3fn\22}}"}
+// CHECK-SAME:        : (tensor<64x128xf8E4M3FN>, tensor<256x128xf8E4M3FN>, tensor<64x4xf8E8M0FNU>, tensor<256x4xf8E8M0FNU>) -> tensor<64x256xbf16>
+func.func @test_mxfp8_scaled_mm_basic(
+    %arg0: !torch.vtensor<[64,128],f8E4M3FN>,
+    %arg1: !torch.vtensor<[128,256],f8E4M3FN>,
+    %arg2: !torch.vtensor<[64,4],f8E8M0FNU>,
+    %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],bf16> {
+    %int15 = torch.constant.int 15
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int15)
+        : (!torch.vtensor<[64,128],f8E4M3FN>, !torch.vtensor<[128,256],f8E4M3FN>,
+           !torch.vtensor<[64,4],f8E8M0FNU>, !torch.vtensor<[256,4],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[64,256],bf16>
+    return %0 : !torch.vtensor<[64,256],bf16>
+}
+
+// -----
+
+// Pad small K without a change to the output shape.
+// CHECK-LABEL:   func.func @test_mxfp8_scaled_mm_small_k(
+// CHECK:           %[[ZERO_A:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f8E4M3FN>
+// CHECK:           %[[A:.*]] = stablehlo.pad %{{.*}}, %[[ZERO_A]], low = [0, 0], high = [0, 64], interior = [0, 0] : (tensor<16x64xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<16x128xf8E4M3FN>
+// CHECK:           %[[ZERO_B:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f8E4M3FN>
+// CHECK:           %[[B:.*]] = stablehlo.pad %{{.*}}, %[[ZERO_B]], low = [0, 0], high = [0, 64], interior = [0, 0] : (tensor<24x64xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<24x128xf8E4M3FN>
+// CHECK:           %[[ONE_A:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f8E8M0FNU>
+// CHECK:           %[[SA:.*]] = stablehlo.pad %{{.*}}, %[[ONE_A]], low = [0, 0], high = [0, 2], interior = [0, 0] : (tensor<16x2xf8E8M0FNU>, tensor<f8E8M0FNU>) -> tensor<16x4xf8E8M0FNU>
+// CHECK:           %[[ONE_B:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<f8E8M0FNU>
+// CHECK:           %[[SB:.*]] = stablehlo.pad %{{.*}}, %[[ONE_B]], low = [0, 0], high = [0, 2], interior = [0, 0] : (tensor<24x2xf8E8M0FNU>, tensor<f8E8M0FNU>) -> tensor<24x4xf8E8M0FNU>
+// CHECK:           stablehlo.custom_call @__op$block_scaled_dot(%[[A]], %[[B]], %[[SA]], %[[SB]])
+// CHECK-SAME:        -> tensor<16x24xbf16>
+func.func @test_mxfp8_scaled_mm_small_k(
+    %arg0: !torch.vtensor<[16,64],f8E4M3FN>,
+    %arg1: !torch.vtensor<[64,24],f8E4M3FN>,
+    %arg2: !torch.vtensor<[16,2],f8E8M0FNU>,
+    %arg3: !torch.vtensor<[24,2],f8E8M0FNU>) -> !torch.vtensor<[16,24],bf16> {
+    %int15 = torch.constant.int 15
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int15)
+        : (!torch.vtensor<[16,64],f8E4M3FN>, !torch.vtensor<[64,24],f8E4M3FN>,
+           !torch.vtensor<[16,2],f8E8M0FNU>, !torch.vtensor<[24,2],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[16,24],bf16>
+    return %0 : !torch.vtensor<[16,24],bf16>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @test_mxfp8_scaled_mm_zero_k_bf16(
+// CHECK-NOT:        stablehlo.pad
+// CHECK-NOT:        stablehlo.custom_call
+// CHECK:           %[[ZERO:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<16x24xbf16>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[ZERO]]
+// CHECK-NOT:        stablehlo.custom_call
+// CHECK:           return %[[OUT]]
+func.func @test_mxfp8_scaled_mm_zero_k_bf16(
+    %arg0: !torch.vtensor<[16,0],f8E4M3FN>,
+    %arg1: !torch.vtensor<[0,24],f8E4M3FN>,
+    %arg2: !torch.vtensor<[16,0],f8E8M0FNU>,
+    %arg3: !torch.vtensor<[24,0],f8E8M0FNU>) -> !torch.vtensor<[16,24],bf16> {
+    %int15 = torch.constant.int 15
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int15)
+        : (!torch.vtensor<[16,0],f8E4M3FN>, !torch.vtensor<[0,24],f8E4M3FN>,
+           !torch.vtensor<[16,0],f8E8M0FNU>, !torch.vtensor<[24,0],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[16,24],bf16>
+    return %0 : !torch.vtensor<[16,24],bf16>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @test_mxfp8_scaled_mm_zero_k_f32(
+// CHECK-NOT:        stablehlo.pad
+// CHECK-NOT:        stablehlo.custom_call
+// CHECK:           %[[ZERO:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<16x24xf32>
+// CHECK:           %[[OUT:.*]] = torch_c.from_builtin_tensor %[[ZERO]]
+// CHECK-NOT:        stablehlo.custom_call
+// CHECK:           return %[[OUT]]
+func.func @test_mxfp8_scaled_mm_zero_k_f32(
+    %arg0: !torch.vtensor<[16,0],f8E5M2>,
+    %arg1: !torch.vtensor<[0,24],f8E5M2>,
+    %arg2: !torch.vtensor<[16,0],f8E8M0FNU>,
+    %arg3: !torch.vtensor<[24,0],f8E8M0FNU>) -> !torch.vtensor<[16,24],f32> {
+    %int6 = torch.constant.int 6
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int6)
+        : (!torch.vtensor<[16,0],f8E5M2>, !torch.vtensor<[0,24],f8E5M2>,
+           !torch.vtensor<[16,0],f8E8M0FNU>, !torch.vtensor<[24,0],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[16,24],f32>
+    return %0 : !torch.vtensor<[16,24],f32>
+}
+
+// -----
+
+// Test mxfp8_scaled_mm: e5m2 with an f32 output.
+// CHECK-LABEL:   func.func @test_mxfp8_scaled_mm_e5m2_f32(
+// CHECK:           stablehlo.custom_call @__op$block_scaled_dot
+// CHECK-SAME:        \22dequantize_type\22: \22F32\22, \22element_dtype\22: \22float8_e5m2\22
+// CHECK-SAME:        -> tensor<64x256xf32>
+func.func @test_mxfp8_scaled_mm_e5m2_f32(
+    %arg0: !torch.vtensor<[64,128],f8E5M2>,
+    %arg1: !torch.vtensor<[128,256],f8E5M2>,
+    %arg2: !torch.vtensor<[64,4],f8E8M0FNU>,
+    %arg3: !torch.vtensor<[256,4],f8E8M0FNU>) -> !torch.vtensor<[64,256],f32> {
+    %int6 = torch.constant.int 6
+    %0 = torch.operator "torch.neuron.mxfp8_scaled_mm"(%arg0, %arg1, %arg2, %arg3, %int6)
+        : (!torch.vtensor<[64,128],f8E5M2>, !torch.vtensor<[128,256],f8E5M2>,
+           !torch.vtensor<[64,4],f8E8M0FNU>, !torch.vtensor<[256,4],f8E8M0FNU>, !torch.int)
+        -> !torch.vtensor<[64,256],f32>
+    return %0 : !torch.vtensor<[64,256],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @test_neuron_argmax_dim(
 // CHECK-SAME:                    %[[VAL_0:.*]]: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4],si64> {
 // CHECK:           %[[VAL_1:.*]] = torch_c.to_builtin_tensor %[[VAL_0]] : !torch.vtensor<[4,5],f32> -> tensor<4x5xf32>
@@ -856,4 +971,57 @@ func.func @test_neuron_argmax_f16(%arg0: !torch.vtensor<[4,5],f16>) -> !torch.vt
   %false = torch.constant.bool false
   %0 = torch.aten.argmax %arg0, %int1, %false : !torch.vtensor<[4,5],f16>, !torch.int, !torch.bool -> !torch.vtensor<[4],si64>
   return %0 : !torch.vtensor<[4],si64>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @test_neuron_gelu(
+// CHECK:           %[[IN:.*]] = torch_c.to_builtin_tensor %{{.*}} : !torch.vtensor<[4,5],bf16> -> tensor<4x5xbf16>
+// CHECK:           %[[OUT:.*]] = stablehlo.custom_call @AwsNeuronGelu(%[[IN]]) : (tensor<4x5xbf16>) -> tensor<4x5xbf16>
+// CHECK:           torch_c.from_builtin_tensor %[[OUT]] : tensor<4x5xbf16> -> !torch.vtensor<[4,5],bf16>
+func.func @test_neuron_gelu(%arg0: !torch.vtensor<[4,5],bf16>) -> !torch.vtensor<[4,5],bf16> {
+  %str = torch.constant.str "none"
+  %0 = torch.aten.gelu %arg0, %str : !torch.vtensor<[4,5],bf16>, !torch.str -> !torch.vtensor<[4,5],bf16>
+  return %0 : !torch.vtensor<[4,5],bf16>
+}
+
+// -----
+
+// CHECK-LABEL:   func.func @test_neuron_gelu_tanh(
+// CHECK:           %[[IN:.*]] = torch_c.to_builtin_tensor %{{.*}} : !torch.vtensor<[4,5],f32> -> tensor<4x5xf32>
+// CHECK:           %[[OUT:.*]] = stablehlo.custom_call @AwsNeuronGeluApprxTanh(%[[IN]]) : (tensor<4x5xf32>) -> tensor<4x5xf32>
+// CHECK:           torch_c.from_builtin_tensor %[[OUT]] : tensor<4x5xf32> -> !torch.vtensor<[4,5],f32>
+func.func @test_neuron_gelu_tanh(%arg0: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %str = torch.constant.str "tanh"
+  %0 = torch.aten.gelu %arg0, %str : !torch.vtensor<[4,5],f32>, !torch.str -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
+}
+
+// -----
+
+// The custom call returns gelu'(self), so the result is grad_output times it.
+// CHECK-LABEL:   func.func @test_neuron_gelu_backward(
+// CHECK-DAG:       %[[GRAD:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[4,5],bf16> -> tensor<4x5xbf16>
+// CHECK-DAG:       %[[SELF:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[4,5],bf16> -> tensor<4x5xbf16>
+// CHECK:           %[[DX:.*]] = stablehlo.custom_call @AwsNeuronGeluBackward(%[[SELF]]) : (tensor<4x5xbf16>) -> tensor<4x5xbf16>
+// CHECK:           %[[MUL:.*]] = stablehlo.multiply %[[GRAD]], %[[DX]] : tensor<4x5xbf16>
+// CHECK:           torch_c.from_builtin_tensor %[[MUL]] : tensor<4x5xbf16> -> !torch.vtensor<[4,5],bf16>
+func.func @test_neuron_gelu_backward(%arg0: !torch.vtensor<[4,5],bf16>, %arg1: !torch.vtensor<[4,5],bf16>) -> !torch.vtensor<[4,5],bf16> {
+  %str = torch.constant.str "none"
+  %0 = torch.aten.gelu_backward %arg0, %arg1, %str : !torch.vtensor<[4,5],bf16>, !torch.vtensor<[4,5],bf16>, !torch.str -> !torch.vtensor<[4,5],bf16>
+  return %0 : !torch.vtensor<[4,5],bf16>
+}
+
+// -----
+
+// The tanh backward has no custom call, so it stays a torch op.
+// CHECK-LABEL:   func.func @test_neuron_gelu_backward_tanh(
+// CHECK-NOT:       stablehlo.custom_call
+// CHECK:           torch.aten.gelu_backward %{{.*}}, %{{.*}}, %{{.*}} : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.str -> !torch.vtensor<[4,5],f32>
+// CHECK-NOT:       stablehlo.custom_call
+// CHECK:           return
+func.func @test_neuron_gelu_backward_tanh(%arg0: !torch.vtensor<[4,5],f32>, %arg1: !torch.vtensor<[4,5],f32>) -> !torch.vtensor<[4,5],f32> {
+  %str = torch.constant.str "tanh"
+  %0 = torch.aten.gelu_backward %arg0, %arg1, %str : !torch.vtensor<[4,5],f32>, !torch.vtensor<[4,5],f32>, !torch.str -> !torch.vtensor<[4,5],f32>
+  return %0 : !torch.vtensor<[4,5],f32>
 }

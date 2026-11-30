@@ -42,6 +42,8 @@ class LegalizeBoolScalars(NeuronFXPass):
             Defaults to ``None``.
     """
 
+    runs_on_region_bodies = True
+
     def call(self, gm: torch.fx.GraphModule) -> PassResult:
         """Legalize positional Boolean scalar arguments in an FX graph.
 

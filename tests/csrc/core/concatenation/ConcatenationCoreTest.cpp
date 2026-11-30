@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -121,6 +123,36 @@ module @add_example {
     return op;
   }
 
+  std::shared_ptr<at::neuron::OperationContext> createRegionAdd(const torch::Tensor& input,
+                                                                const torch::Tensor& output) {
+    std::string type = "tensor<";
+    for (auto size : input.sizes()) type += std::to_string(size) + "x";
+    type += "f32>";
+    const std::string text =
+        "module {\n"
+        "  func.func public @main(%arg0: " +
+        type + ") -> " + type +
+        " {\n"
+        "    %0 = stablehlo.add %arg0, %arg0 : " +
+        type +
+        "\n"
+        "    return %0 : " +
+        type + "\n  }\n}\n";
+    tensor_storage.push_back({input, output});
+    auto kernel = std::make_unique<at::neuron::XLACompilableKernelExecution>(
+        "region_add",
+        std::vector<at::neuron::TensorDataRef>{
+            at::neuron::TensorDataRef(input.storage().data_ptr().get())},
+        std::vector<at::neuron::TensorDataRef>{
+            at::neuron::TensorDataRef(output.storage().data_ptr().get())},
+        std::vector<at::neuron::TensorContext>{at::neuron::TensorContext::FromTensor(input)},
+        std::vector<at::neuron::TensorContext>{at::neuron::TensorContext::FromTensor(output)},
+        "region_add_key_" + type, std::vector<uint8_t>(text.begin(), text.end()), false, 0);
+    auto op = std::make_shared<at::neuron::OperationContext>(std::move(kernel));
+    op->stream = reinterpret_cast<at::neuron::StreamImpl*>(stream_mock.get());
+    return op;
+  }
+
   std::shared_ptr<at::neuron::OperationContext> createTransposeOperation(
       std::string name = "transpose_op", std::string cache = "transpose_cache") {
     std::string transpose_mlir = R"(
@@ -169,6 +201,82 @@ TEST_F(ConcatenationCoreTest, FactoryCreateInstanceWithCustomStrategies) {
 
   auto core = ConcatenationCoreFactory::CreateInstance(std::move(custom_strategies));
   ASSERT_NE(core, nullptr);
+}
+
+class ConcatenationStrategySelectionTest : public ConcatenationCoreTest {
+ protected:
+  static constexpr const char* kDisableFusibleBoundaries =
+      "TORCH_NEURONX_DISABLE_CONCATENATION_FUSIBLE_BOUNDARIES";
+
+  void SetUp() override {
+    if (const char* value = std::getenv(kDisableFusibleBoundaries)) {
+      original_env_ = value;
+    }
+    ASSERT_EQ(unsetenv(kDisableFusibleBoundaries), 0);
+    ConcatenationCoreTest::SetUp();
+  }
+
+  void TearDown() override {
+    ConcatenationCoreTest::TearDown();
+    if (original_env_) {
+      EXPECT_EQ(setenv(kDisableFusibleBoundaries, original_env_->c_str(), 1), 0);
+    } else {
+      EXPECT_EQ(unsetenv(kDisableFusibleBoundaries), 0);
+    }
+  }
+
+  std::optional<std::string> original_env_;
+};
+
+TEST_F(ConcatenationStrategySelectionTest, DefaultUsesMatMulStrategy) {
+  auto strategies = core->GetConcatStrategies();
+  ASSERT_EQ(strategies.size(), 1);
+  EXPECT_NE(dynamic_cast<MatMulToMatMulStrategy*>(strategies.front()), nullptr);
+  EXPECT_TRUE(core->IsFusibleBoundaryOperation("aten::linear"));
+}
+
+TEST_F(ConcatenationStrategySelectionTest, OneSelectsNoFusibleBoundaryStrategy) {
+  ASSERT_EQ(setenv(kDisableFusibleBoundaries, "1", 1), 0);
+  auto selected = ConcatenationCoreFactory::CreateInstance();
+  auto strategies = selected->GetConcatStrategies();
+  ASSERT_EQ(strategies.size(), 1);
+  EXPECT_NE(dynamic_cast<NoFusibleBoundaryStrategy*>(strategies.front()), nullptr);
+  EXPECT_FALSE(selected->IsFusibleBoundaryOperation("aten::linear"));
+  EXPECT_FALSE(selected->IsFusibleBoundaryOperation("nki_kernel_global"));
+}
+
+TEST_F(ConcatenationStrategySelectionTest, OtherValuesUseMatMulStrategy) {
+  for (const char* value : {"0", "", "true", "2"}) {
+    SCOPED_TRACE(value);
+    ASSERT_EQ(setenv(kDisableFusibleBoundaries, value, 1), 0);
+    auto selected = ConcatenationCoreFactory::CreateInstance();
+    auto strategies = selected->GetConcatStrategies();
+    ASSERT_EQ(strategies.size(), 1);
+    EXPECT_NE(dynamic_cast<MatMulToMatMulStrategy*>(strategies.front()), nullptr);
+    EXPECT_TRUE(selected->IsFusibleBoundaryOperation("aten::linear"));
+    EXPECT_TRUE(selected->IsFusibleBoundaryOperation("nki_kernel_global"));
+  }
+}
+
+TEST_F(ConcatenationStrategySelectionTest, SelectionIsFixedWhenCoreIsCreated) {
+  ASSERT_EQ(setenv(kDisableFusibleBoundaries, "1", 1), 0);
+  auto disabled = ConcatenationCoreFactory::CreateInstance();
+  EXPECT_TRUE(core->IsFusibleBoundaryOperation("aten::linear"));
+
+  ASSERT_EQ(unsetenv(kDisableFusibleBoundaries), 0);
+  EXPECT_FALSE(disabled->IsFusibleBoundaryOperation("aten::linear"));
+  auto enabled = ConcatenationCoreFactory::CreateInstance();
+  EXPECT_TRUE(enabled->IsFusibleBoundaryOperation("aten::linear"));
+}
+
+TEST_F(ConcatenationStrategySelectionTest, ExplicitStrategiesIgnoreEnvironmentFlag) {
+  ASSERT_EQ(setenv(kDisableFusibleBoundaries, "1", 1), 0);
+  std::vector<std::unique_ptr<AbstractIrConcatStrategy>> strategies;
+  strategies.push_back(std::make_unique<MatMulToMatMulStrategy>());
+  auto selected = ConcatenationCoreFactory::CreateInstance(std::move(strategies));
+
+  EXPECT_TRUE(selected->IsFusibleBoundaryOperation("aten::linear"));
+  EXPECT_TRUE(selected->IsFusibleBoundaryOperation("nki_kernel_global"));
 }
 
 TEST_F(ConcatenationCoreTest, ProcessEmptyOperations) {
@@ -252,7 +360,8 @@ TEST_F(ConcatenationCoreTest, GetCacheSize) {
 
   core->ProcessBufferedOperations(ops);
 
-  // Cache size should remain 0 based on current implementation
+  EXPECT_GT(core->GetCacheSize(), 0);
+  core->ClearCache();
   EXPECT_EQ(core->GetCacheSize(), 0);
 }
 
@@ -656,3 +765,158 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+TEST_F(ConcatenationCoreTest, RegionRejectionReturnsOriginalOperationsWithoutState) {
+  auto storage = torch::arange(16, torch::kFloat);
+  auto first = createRegionAdd(storage.slice(0, 0, 4), torch::zeros({4}));
+  auto second = createRegionAdd(storage.slice(0, 8, 12), torch::zeros({4}));
+  std::list<at::neuron::OperationContext*> operations{first.get(), second.get()};
+  const auto cold = core->ProcessBufferedOperations(operations);
+  EXPECT_EQ(cold.processed_operations, operations);
+  EXPECT_FALSE(first->GetConcatenationState());
+  EXPECT_FALSE(second->GetConcatenationState());
+  const auto cache_size = core->GetCacheSize();
+  EXPECT_GT(cache_size, 0);
+  const auto warm = core->ProcessBufferedOperations(operations);
+  EXPECT_EQ(warm.processed_operations, operations);
+  EXPECT_EQ(core->GetCacheSize(), cache_size);
+  EXPECT_FALSE(first->GetConcatenationState());
+  EXPECT_FALSE(second->GetConcatenationState());
+  core->ClearCache();
+  EXPECT_EQ(core->GetCacheSize(), 0);
+}
+
+TEST_F(ConcatenationCoreTest, SharedOutputRejectionDoesNotRejectIndependentOutputs) {
+  auto input = torch::arange(4, torch::kFloat);
+  auto shared = torch::zeros({4});
+  auto first = createRegionAdd(input, shared);
+  auto second = createRegionAdd(torch::ones({4}), shared);
+  std::list<at::neuron::OperationContext*> refused{first.get(), second.get()};
+  for (int trial = 0; trial < 2; ++trial) {
+    EXPECT_EQ(core->ProcessBufferedOperations(refused).processed_operations, refused);
+    EXPECT_FALSE(first->GetConcatenationState());
+    EXPECT_FALSE(second->GetConcatenationState());
+  }
+  auto independent_first = createRegionAdd(torch::arange(4, torch::kFloat), torch::zeros({4}));
+  auto independent_second = createRegionAdd(torch::ones({4}), torch::zeros({4}));
+  std::list<at::neuron::OperationContext*> accepted{independent_first.get(),
+                                                    independent_second.get()};
+  core->ProcessBufferedOperations(accepted);
+  EXPECT_TRUE(independent_first->GetConcatenationState());
+  EXPECT_TRUE(independent_second->GetConcatenationState());
+}
+
+TEST_F(ConcatenationCoreTest, ParseFailureKeepsIRCacheEmpty) {
+  auto kernel = std::make_unique<at::neuron::XLACompilableKernelExecution>(
+      "region_add",
+      std::vector<at::neuron::TensorDataRef>{at::neuron::TensorDataRef(reinterpret_cast<void*>(1))},
+      std::vector<at::neuron::TensorDataRef>{at::neuron::TensorDataRef(reinterpret_cast<void*>(2))},
+      std::vector<at::neuron::TensorContext>{}, std::vector<at::neuron::TensorContext>{},
+      "region_add_key", std::vector<uint8_t>{'b', 'a', 'd'}, false, 0);
+  auto invalid = std::make_shared<at::neuron::OperationContext>(std::move(kernel));
+  invalid->stream = reinterpret_cast<at::neuron::StreamImpl*>(stream_mock.get());
+  std::list<at::neuron::OperationContext*> refused{invalid.get()};
+  EXPECT_EQ(core->ProcessBufferedOperations(refused).processed_operations, refused);
+  EXPECT_EQ(core->GetCacheSize(), 0);
+  auto first = createRegionAdd(torch::ones({4}), torch::zeros({4}));
+  auto second = createRegionAdd(torch::ones({4}), torch::zeros({4}));
+  core->ProcessBufferedOperations({first.get(), second.get()});
+  EXPECT_TRUE(first->GetConcatenationState());
+  EXPECT_TRUE(second->GetConcatenationState());
+}
+
+TEST_F(ConcatenationCoreTest, EqualShapeTransposeKeepsOriginalOperations) {
+  auto input = torch::arange(4, torch::kFloat).reshape({2, 2});
+  auto first = createRegionAdd(input, torch::zeros({2, 2}));
+  auto second = createRegionAdd(input.t(), torch::zeros({2, 2}));
+  std::list<at::neuron::OperationContext*> operations{first.get(), second.get()};
+  for (int trial = 0; trial < 2; ++trial) {
+    const auto result = core->ProcessBufferedOperations(operations);
+    EXPECT_EQ(result.processed_operations, operations);
+    EXPECT_EQ(result.original_operations_consumed, operations.size());
+    EXPECT_FALSE(first->GetConcatenationState());
+    EXPECT_FALSE(second->GetConcatenationState());
+  }
+
+  for (const auto& contiguous : {input, input.t().contiguous()}) {
+    core->ClearCache();
+    auto contiguous_first = createRegionAdd(input, torch::zeros({2, 2}));
+    auto contiguous_second = createRegionAdd(contiguous, torch::zeros({2, 2}));
+    core->ProcessBufferedOperations({contiguous_first.get(), contiguous_second.get()});
+    EXPECT_TRUE(contiguous_first->GetConcatenationState());
+    EXPECT_TRUE(contiguous_second->GetConcatenationState());
+  }
+}
+
+TEST_F(ConcatenationCoreTest, EqualShapeTransposeDoesNotCreateFalseDependency) {
+  auto storage = torch::arange(4, torch::kFloat).reshape({2, 2});
+  auto writer = createRegionAdd(torch::ones({2, 2}), storage);
+  auto reader = createRegionAdd(storage.t(), torch::zeros({2, 2}));
+  std::list<at::neuron::OperationContext*> operations{writer.get(), reader.get()};
+  const auto result = core->ProcessBufferedOperations(operations);
+  EXPECT_EQ(result.processed_operations, operations);
+  EXPECT_EQ(result.original_operations_consumed, operations.size());
+  EXPECT_FALSE(writer->GetConcatenationState());
+  EXPECT_FALSE(reader->GetConcatenationState());
+}
+
+class ConcatenationBindingTest : public ConcatenationCoreTest,
+                                 public ::testing::WithParamInterface<int> {};
+
+TEST_P(ConcatenationBindingTest, MetadataRejectionPreservesBindingsAndNeighborOrder) {
+  auto before = createRegionAdd(torch::ones({2, 2}), torch::zeros({2, 2}));
+  auto guarded = createRegionAdd(torch::ones({2, 2}), torch::zeros({2, 2}));
+  auto after = createRegionAdd(torch::ones({2, 2}), torch::zeros({2, 2}));
+  auto* kernel =
+      dynamic_cast<at::neuron::XLACompilableKernelExecution*>(guarded->kernel_execution.get());
+  ASSERT_NE(kernel, nullptr);
+  const c10_neuron::lazy::TensorTransformation transpose(
+      c10_neuron::lazy::TransformationType::TRANSPOSE, {2, 2}, {2, 2}, "f32", {1, 0});
+  switch (GetParam()) {
+    case 0:
+      kernel->SetInputTransformations({{transpose}});
+      break;
+    case 1:
+      kernel->SetOutputTransformations({{transpose}});
+      break;
+    case 2:
+      kernel->SetInputNames({"custom_input"});
+      break;
+    case 3:
+      kernel->SetOutputNames({"custom_output"});
+      break;
+  }
+  const auto hlo = kernel->GetHloBytes();
+  const auto input_refs = kernel->GetSrcRefs();
+  const auto output_refs = kernel->GetDstRefs();
+  std::list<at::neuron::OperationContext*> operations{before.get(), guarded.get(), after.get()};
+  for (int trial = 0; trial < 2; ++trial) {
+    const auto result = core->ProcessBufferedOperations(operations);
+    EXPECT_EQ(result.processed_operations, operations);
+    EXPECT_EQ(result.original_operations_consumed, operations.size());
+    for (auto* op : operations) EXPECT_FALSE(op->GetConcatenationState());
+    EXPECT_EQ(kernel->GetHloBytes(), hlo);
+    EXPECT_EQ(kernel->GetSrcRefs().front().ptr, input_refs.front().ptr);
+    EXPECT_EQ(kernel->GetDstRefs().front().ptr, output_refs.front().ptr);
+    EXPECT_EQ(kernel->HasInputTransformations(), GetParam() == 0);
+    EXPECT_EQ(kernel->HasOutputTransformations(), GetParam() == 1);
+    EXPECT_EQ(kernel->GetInputNames(), GetParam() == 2 ? std::vector<std::string>{"custom_input"}
+                                                       : std::vector<std::string>{});
+    EXPECT_EQ(kernel->GetOutputNames(), GetParam() == 3 ? std::vector<std::string>{"custom_output"}
+                                                        : std::vector<std::string>{});
+  }
+
+  kernel->SetInputTransformations({});
+  kernel->SetOutputTransformations({});
+  kernel->SetInputNames({});
+  kernel->SetOutputNames({});
+  core->ProcessBufferedOperations(operations);
+  for (auto* op : operations) EXPECT_TRUE(op->GetConcatenationState());
+}
+
+INSTANTIATE_TEST_SUITE_P(BindingKinds, ConcatenationBindingTest, ::testing::Values(0, 1, 2, 3),
+                         ([](const ::testing::TestParamInfo<int>& info) {
+                           const char* names[] = {"InputTransform", "OutputTransform", "InputName",
+                                                  "OutputName"};
+                           return names[info.param];
+                         }));

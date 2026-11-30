@@ -11,6 +11,11 @@ on:
         description: Complete image URI.
         required: true
         type: string
+      report_pytorch_crcr:
+        description: Report the full upstream result to PyTorch CRCR.
+        required: false
+        type: boolean
+        default: false
       refresh_neff_cache:
         description: Refresh the shared NEFF cache for tests that use it.
         required: false
@@ -41,6 +46,11 @@ on:
         required: false
         type: boolean
         default: true
+      publish_dashboard_parquet:
+        description: Run the vertical coverage and dispatch-latency sweeps and publish one merged dashboard parquet.
+        required: false
+        type: boolean
+        default: false
       dkms:
         description: Value of the neuron.dkms runner label.
         required: true
@@ -60,6 +70,19 @@ jobs:
       refresh_neff_cache: ${{ inputs.refresh_neff_cache }}
       dkms: ${{ inputs.dkms }}
 
+  # Run the tests that need Trn3, for example the packed TokenSwitch kernels.
+  # Kill switch: TRN3PDS_B1_ENABLED "false".
+  test-internal-trn3:
+    name: Internal tests (trn3)
+    if: ${{ vars.TRN3PDS_B1_ENABLED != 'false' }}
+    uses: ./.github/workflows/_reusable-internal-tests.yml
+    with:
+      suite_id: ${{ inputs.suite_id }}-trn3
+      image: ${{ inputs.image }}
+      dkms: ${{ inputs.dkms }}
+      dist_config: internal_test_distribution_config.trn3.json
+      instance: trn3-dev1.48xlarge
+
   test-block-perf:
     name: Block performance
     uses: ./.github/workflows/_reusable-block-perf.yml
@@ -68,6 +91,7 @@ jobs:
       artifact-prefix: ${{ inputs.suite_id }}-block-perf-full
       runner-label-prefix: ${{ inputs.suite_id }}-block-perf-full
       include-trn3pds-b1: ${{ vars.TRN3PDS_B1_ENABLED != 'false' }}
+      suite: full
       refresh-persistent-goldens: ${{ inputs.refresh_persistent_goldens }}
       enforce-mfu-threshold: ${{ inputs.enforce_mfu_threshold }}
       mfu-threshold-multiplier: ${{ inputs.mfu_threshold_multiplier }}
@@ -80,17 +104,69 @@ jobs:
       image: ${{ inputs.image }}
       refresh-neff-cache: ${{ inputs.refresh_neff_cache }}
       dist-config: ${{ inputs.upstream_smoke_only && 'upstream_pytorch_test_distribution_config.smoke.json' || 'upstream_pytorch_test_distribution_config.json' }}
+      standalone-dashboard-upload: ${{ !inputs.publish_dashboard_parquet }}
+      report-pytorch-crcr: ${{ inputs.report_pytorch_crcr && !inputs.upstream_smoke_only }}
       dkms: ${{ inputs.dkms }}
 
-  # Vertical ATen op-coverage gate. nightly and the dependency guard both pull
-  # this suite, so a gate failure blocks their promote jobs with no per-workflow
-  # job. Kill switch: set run_vertical false or VERTICAL_GATE_ENABLED to "false".
+  # Vertical ATen op coverage. Kill switch: run_vertical false or
+  # VERTICAL_GATE_ENABLED "false". The gate blocks the promote job on a
+  # regression. Coverage gates correctness too and shows red, but it does not block.
   test-vertical:
-    name: Vertical op gate
+    name: Vertical op ${{ inputs.publish_dashboard_parquet && 'coverage' || 'gate' }}
     if: ${{ inputs.run_vertical && vars.VERTICAL_GATE_ENABLED != 'false' }}
     uses: ./.github/workflows/_reusable-vertical-tests.yml
     with:
-      mode: gate
+      mode: ${{ inputs.publish_dashboard_parquet && 'coverage' || 'gate' }}
       image: ${{ inputs.image }}
       refresh-neff-cache: ${{ inputs.refresh_neff_cache }}
+      standalone-dashboard-upload: ${{ !inputs.publish_dashboard_parquet }}
       dkms: ${{ inputs.dkms }}
+
+  # Per-op dispatch latency for the dashboard. Record-only, so it runs on the daily
+  # publish run only. It needs its own node: the sweep runs on one worker with async
+  # launches, and coverage runs 64 workers. A failure shows red but does not block
+  # the promote. Kill switch: VERTICAL_DISPATCH_ENABLED "false".
+  test-vertical-dispatch:
+    name: Vertical op dispatch latency
+    if: >-
+      ${{ inputs.publish_dashboard_parquet && inputs.run_vertical &&
+      vars.VERTICAL_GATE_ENABLED != 'false' && vars.VERTICAL_DISPATCH_ENABLED != 'false' }}
+    uses: ./.github/workflows/_reusable-vertical-tests.yml
+    with:
+      mode: dispatch
+      image: ${{ inputs.image }}
+      standalone-dashboard-upload: false
+      # The sweep takes about 25 minutes and its own guard stops it at 60. This bounds
+      # how long a stuck node can hold up publish-dashboard.
+      job-timeout-minutes: 90
+      dkms: ${{ inputs.dkms }}
+
+  # Merge the plain intermediates from every suite into the single
+  # custom-test-artifacts upload a run may carry (their subtrees are disjoint).
+  # !cancelled() plus a tolerant download let one suite reach the dashboard when
+  # another fails or is off. continue-on-error keeps a publish problem non-blocking.
+  publish-dashboard:
+    name: Publish dashboard parquet
+    needs: [test-pytorch-upstream, test-vertical, test-vertical-dispatch]
+    if: ${{ !cancelled() && inputs.publish_dashboard_parquet }}
+    runs-on: [self-hosted, linux, "neuron.image:neuron-gate-tools", "neuron.run-${{ github.run_id }}-publish-dashboard"]
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: Download the suite parquet trees
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dashboard-parquet-*
+          path: ${{ runner.temp }}/dashboard-parquet
+          merge-multiple: true
+      - name: Report the merged tree
+        run: |
+          echo "Merged dashboard parquet tree:"
+          find "${RUNNER_TEMP}/dashboard-parquet" -type f | sort || true
+      - name: Upload the merged dashboard parquet
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-test-artifacts
+          path: ${{ runner.temp }}/dashboard-parquet/
+          if-no-files-found: warn
+          retention-days: 30

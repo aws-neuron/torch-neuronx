@@ -20,8 +20,8 @@ adapted for Neuron's PrivateUse1 device model.
 
 ### Tier 1: Upgrade torch_neuronx (no code changes)
 
-NUMA CPU affinity activates automatically on first device use (via
-`_lazy_init`). No user code changes required.
+NUMA CPU affinity activates automatically when the first `neuron` process
+group sets up the Neuron runtime. No user code changes required.
 
 Pins all CPU threads to the NUMA node of the assigned Neuron device. After
 pinning, new memory allocations land on the local node via Linux's
@@ -78,3 +78,14 @@ print(get_numa_status())
   the `neuron-numa-launch` wrapper.
 - Topology is discovered dynamically via `neuron-ls --json-output` (called once
   per process, cached). No hardcoded per-instance-type tables.
+- The first `neuron` process group pins each rank by its visible NeuronCore in
+  `NEURON_RT_VISIBLE_CORES`, not by its local rank. A rank on core 16 pins to
+  the node of the device of core 16.
+- `neuron-numa-launch` uses the same rule. It binds `LOCAL_RANK` to the node of
+  its core in `NEURON_RT_VISIBLE_CORES`: element `LOCAL_RANK` of a list,
+  `a + LOCAL_RANK` of a range `a-b`, a single core as it is, or `LOCAL_RANK`
+  itself when the variable is unset. If the rank has no core there, it runs
+  plain `python` without `numactl`.
+- With `LOCAL_RANK` and `LOCAL_WORLD_SIZE` set (for example by `torchrun`),
+  `init_process_group` runs `neuron-ls` only on local rank 0, before its runtime
+  init. The other local ranks read its output from the process-group store.

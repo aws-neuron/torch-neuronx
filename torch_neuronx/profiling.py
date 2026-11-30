@@ -77,6 +77,8 @@ class ExportStatus(Enum):
 
 
 _MAX_TIME_TRIGGER_INTERVAL_MS = (2**63 - 1) // 1_000_000
+# The runtime takes the staging arena size as a uint32.
+_MAX_STAGING_ARENA_MB = 2**32 - 1
 
 
 @dataclass(frozen=True)
@@ -124,7 +126,9 @@ class ContinuousExportConfig:
 
     Args:
         policy (TimeTrigger | None, optional): Automatic export interval and mask.
-            Defaults to ``None`` (explicit requests only).
+            Defaults to ``None`` (explicit requests only). A mask that includes
+            ``DEVICE_PROFILE`` also enables live export, unless ``NeuronConfig`` sets
+            ``live_export``.
 
     Raises:
         TypeError: If ``policy`` is neither a ``TimeTrigger`` nor ``None``.
@@ -179,9 +183,12 @@ def export_now(mask: InspectExportMask) -> None:
     Note:
         This blocking call drains reusable buffers. System export writes part files;
         device export stages HBM notifications for the session-end NTFF. Device export
-        requires ``NEURON_RT_INSPECT_ENABLE_PERIODIC_HBM_COLLECTOR=1`` before runtime
-        initialization and is otherwise skipped successfully. No active capture is also
-        a successful no-op. Use ``request_export`` for asynchronous submission.
+        requires live export, set by ``NeuronConfig(live_export=True)``, by a
+        ``TimeTrigger`` whose mask includes ``DEVICE_PROFILE``, or by
+        ``NEURON_RT_INSPECT_ENABLE_PERIODIC_HBM_COLLECTOR=1`` before runtime
+        initialization. Without live export, device export is skipped successfully.
+        No active capture is also a successful no-op. Use ``request_export`` for
+        asynchronous submission.
     """
     status = _C._nrt_inspect_export_now(_export_mask_to_int(mask))
     if status != _NRT_SUCCESS:
@@ -239,10 +246,21 @@ class NeuronConfig(_ExperimentalConfig):
             Defaults to ``False``.
         continuous_export (ContinuousExportConfig, optional): Enable the background
             export worker and its optional timed policy. Defaults to ``None``.
+        live_export (bool, optional): Let device exports during the session drain device
+            notifications. ``None`` enables live export when ``continuous_export`` has a
+            ``TimeTrigger`` whose mask includes ``DEVICE_PROFILE``. Otherwise ``None`` keeps
+            the runtime default, which ``NEURON_RT_INSPECT_ENABLE_PERIODIC_HBM_COLLECTOR``
+            sets. Defaults to ``None``.
+        staging_arena_mb (int, optional): Host memory in MiB that each NeuronCore reserves at
+            session start for live-exported notifications. ``0`` disables the arena, and the
+            session stages with ``malloc``. The setting has no effect without live export.
+            ``None`` keeps the runtime default, which ``NEURON_RT_INSPECT_STAGING_ARENA_MB``
+            sets. Defaults to ``None``.
 
     Raises:
-        ValueError: If ``modes`` is empty.
-        TypeError: If a mode or ``continuous_export`` has an invalid type.
+        ValueError: If ``modes`` is empty or ``staging_arena_mb`` is outside its range.
+        TypeError: If a mode, ``continuous_export``, ``live_export``, or ``staging_arena_mb``
+            has an invalid type.
 
     Note:
         This subclasses ``_ExperimentalConfig`` for use as ``experimental_config``;
@@ -261,6 +279,8 @@ class NeuronConfig(_ExperimentalConfig):
         neff_cache_dir: str | None = None,
         correlate_device_time: bool = False,
         continuous_export: ContinuousExportConfig | None = None,
+        live_export: bool | None = None,
+        staging_arena_mb: int | None = None,
     ):
         if modes is None:
             modes = self._DEFAULT_MODES
@@ -279,6 +299,19 @@ class NeuronConfig(_ExperimentalConfig):
                 "continuous_export must be a ContinuousExportConfig, "
                 f"got {type(continuous_export).__name__}"
             )
+
+        if live_export is not None and not isinstance(live_export, bool):
+            raise TypeError("live_export has an invalid type. Pass a bool or None.")
+        if staging_arena_mb is not None:
+            if isinstance(staging_arena_mb, bool) or not isinstance(staging_arena_mb, int):
+                raise TypeError(
+                    "staging_arena_mb has an invalid type. Pass an int other than bool."
+                )
+            if not 0 <= staging_arena_mb <= _MAX_STAGING_ARENA_MB:
+                raise ValueError(
+                    "staging_arena_mb is outside the supported range. "
+                    f"Pass a value from 0 to {_MAX_STAGING_ARENA_MB}."
+                )
 
         # by default, check if the user explicitly specified the cache,
         # if not neff_cache_dir remains None
@@ -299,6 +332,10 @@ class NeuronConfig(_ExperimentalConfig):
             parts.append(f"neff_cache_dir:{neff_cache_dir}")
         if continuous_export is not None:
             parts.extend(continuous_export._to_config_parts())
+        if live_export is not None:
+            parts.append(f"live_export:{str(live_export).lower()}")
+        if staging_arena_mb is not None:
+            parts.append(f"staging_arena_mb:{staging_arena_mb}")
         config_str = ";".join(parts)
         super().__init__(custom_profiler_config=config_str)
         self.custom_profiler_config = config_str
@@ -306,6 +343,8 @@ class NeuronConfig(_ExperimentalConfig):
         self.neff_cache_dir = neff_cache_dir
         self.correlate_device_time = correlate_device_time
         self.continuous_export = continuous_export
+        self.live_export = live_export
+        self.staging_arena_mb = staging_arena_mb
 
         # Pre-cache profile node info during warmup iterations so that the
         # actively profiled iteration doesn't pay the cost of collecting

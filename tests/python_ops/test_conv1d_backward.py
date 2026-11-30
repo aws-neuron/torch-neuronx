@@ -470,3 +470,101 @@ class TestConv1dBackwardRegistration:
                 args["groups"],
                 [True, True, False],
             )
+
+
+DEPTHWISE_CONFIGS = [
+    # (length, kernel_size, stride, padding): the multiply-reduce weight gradient
+    # (K <= 16, L_out >= 128), and the grouped conv path with a stride above 1.
+    pytest.param(300, 4, 1, 3, id="k4_stride1"),
+    pytest.param(300, 4, 2, 3, id="k4_stride2"),
+    pytest.param(300, 31, 2, 15, id="k31_stride2_grouped_conv"),
+    pytest.param(250, 4, 2, 3, id="k4_stride2_lout127_grouped_conv"),
+]
+
+
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestConv1dBackwardDepthwise:
+    """Depthwise conv1d (groups == channels) backward on Neuron against a float64 CPU result."""
+
+    @pytest.fixture(autouse=True)
+    def setup_teardown(self):
+        yield
+        torch_neuronx.clear_op_tracking()
+
+    @pytest.mark.parametrize("length,kernel_size,stride,padding", DEPTHWISE_CONFIGS)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["float32", "bfloat16"])
+    def test_depthwise_cpu_match(self, length, kernel_size, stride, padding, dtype):
+        torch.manual_seed(0)
+        n, c = 2, 16
+        x = torch.randn(n, c, length)
+        w = torch.randn(c, 1, kernel_size)
+        l_out = (length + 2 * padding - kernel_size) // stride + 1
+        dy = torch.randn(n, c, l_out)
+
+        def backward(dy, x, w):
+            return torch.ops.aten.convolution_backward(
+                dy,
+                x,
+                w,
+                bias_sizes=None,
+                stride=(stride,),
+                padding=(padding,),
+                dilation=(1,),
+                transposed=False,
+                output_padding=(0,),
+                groups=c,
+                output_mask=[True, True, False],
+            )
+
+        with track_neuron_ops():
+            grad_input, grad_weight, _ = backward(
+                dy.to(dtype).to("neuron"), x.to(dtype).to("neuron"), w.to(dtype).to("neuron")
+            )
+        assert_op_runs_on_neuron("convolution_backward")
+
+        ref_input, ref_weight, _ = backward(dy.double(), x.double(), w.double())
+        # A sum of N * L_out products: scale the tolerance to the result. bfloat16
+        # rounds the inputs and the result (8 mantissa bits).
+        scale = 1e-5 if dtype == torch.float32 else 3e-2
+        for got, ref in ((grad_input, ref_input), (grad_weight, ref_weight)):
+            assert got.dtype == dtype
+            torch.testing.assert_close(
+                got.cpu().double(), ref, rtol=scale, atol=scale * ref.abs().max().item()
+            )
+
+    @pytest.mark.parametrize("channels", [384, 576, 1792, 1024], ids=lambda c: f"c{c}")
+    def test_mamba2_conv1d_backward_cpu_match(self, channels):
+        """The Mamba2 causal conv1d of Nemotron-H and Falcon-H1, through autograd.
+
+        The input is a column slice of an input projection, transposed, as in the Mamba2
+        mixer. The output is cut to the sequence length, so the output gradient ends in
+        K - 1 zero steps. Autograd asks for the input, weight and bias gradients together.
+        With a zero-padded input copy in the weight gradient, these channel counts gave a
+        NaN weight gradient on trn2 at 2048 steps.
+        """
+        torch.manual_seed(0)
+        length, taps, offset = 2048, 4, 64
+        width = offset + channels + 16
+        proj = torch.randn(1, length, width)
+        w = torch.randn(channels, 1, taps) * 0.5
+        b = torch.randn(channels) * 0.1
+        cotangent = torch.randn(1, length, channels)
+
+        def run(device, dtype):
+            p = proj.to(dtype).to(device).requires_grad_(True)
+            weight = w.to(dtype).to(device).requires_grad_(True)
+            bias = b.to(dtype).to(device).requires_grad_(True)
+            x = p[..., offset : offset + channels].transpose(1, 2)
+            y = torch.nn.functional.conv1d(x, weight, bias, padding=taps - 1, groups=channels)
+            y = torch.nn.functional.silu(y[..., :length].transpose(1, 2))
+            (y.float() * cotangent.to(device)).sum().backward()
+            return [t.grad.cpu().double() for t in (p, weight, bias)]
+
+        with track_neuron_ops():
+            got = run("neuron", torch.bfloat16)
+        assert_op_runs_on_neuron("convolution_backward")
+        ref = run("cpu", torch.float64)
+        for name, g, r in zip(("input", "weight", "bias"), got, ref, strict=True):
+            assert torch.isfinite(g).all(), f"{name} gradient is not finite"
+            # bfloat16 rounds the inputs and the result (8 mantissa bits).
+            torch.testing.assert_close(g, r, rtol=3e-2, atol=3e-2 * r.abs().max().item())

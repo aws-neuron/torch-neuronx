@@ -7,7 +7,7 @@ from torch.fx.passes.pass_manager import PassManager
 from torch_mlir.ir import DenseI64ArrayAttr, IntegerAttr, Module
 
 from tests.neuron_dynamo_backend.unit.utils.test_utils import CapturedGraphs, get_aot_graphs
-from torch_neuronx.kernels.cache_utils import CompilationJob
+from torch_neuronx.kernels.cache_utils import compilation_job
 from torch_neuronx.neuron_dynamo_backend import backend
 from torch_neuronx.neuron_dynamo_backend.fx.passes.aliasing_analysis import AliasingAnalysis
 
@@ -29,16 +29,15 @@ def compile_to_stablehlo(captured: CapturedGraphs) -> Module:
     pre_aot = captured.pre_aot_graph
     post_aot = captured.post_aot_forward_graph
     alias_buffer_map = run_aliasing_analysis(pre_aot)
-    job = CompilationJob(op_name="torch_compile_test")
-
-    stablehlo_mlir, *_ = backend._compile_fx_to_stablehlo(
-        post_aot,
-        [],
-        model_name="test_model",
-        segment_id="segment_123",
-        job=job,
-        alias_buffer_map=alias_buffer_map,
-    )
+    with compilation_job(op_name="torch_compile_test") as job:
+        stablehlo_mlir, *_ = backend._compile_fx_to_stablehlo(
+            post_aot,
+            [],
+            model_name="test_model",
+            segment_id="segment_123",
+            job=job,
+            alias_buffer_map=alias_buffer_map,
+        )
     return stablehlo_mlir
 
 

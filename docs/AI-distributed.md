@@ -62,7 +62,12 @@ retaining tensor refs in `NeuronWork`'s Future.
 `LOCAL_RANK`/`LOCAL_WORLD_SIZE` -> set `NEURON_RT_VISIBLE_CORES`; rank 0 picks
 a free port -> all ranks set `NEURON_RT_ROOT_COMM_ID`; call `_C._set_world_size`
 / `_set_rank` / `_set_local_world_size` / `_set_local_device_start_index`;
-`_lazy_init()`.
+`_lazy_init()`. With `LOCAL_RANK`/`LOCAL_WORLD_SIZE`, the first local rank of each
+device to import `torch_neuronx` starts a helper that resets the cores of all its
+device peers in one request (`core_reset.py`, a claim file per device in a private
+per-user dir under the temp dir). `_lazy_init()` always waits for the helper first;
+`init_process_group` ranks then call it with `NEURON_RT_RESET_CORES=0`. Local rank 0 runs `neuron-ls`
+once and shares its output through the store for `pin_to_numa`.
 
 ## SPMD / mesh registry (contract)
 
@@ -81,6 +86,8 @@ in `torch_neuronx/distributed/tensor/cp_ring_handler.py` uses the monolithic NKI
 ring backward when eligible and otherwise calls PyTorch's templated ring
 backward. `linear_out_strategy` is einsum-based; `linear_backward_strategy` covers
 replicate/shard-batch/shard-n/shard-k.
+`torch_neuronx/distributed/tensor/bool_reduction.py` handles `any`/`all` on Neuron
+meshes: it reduces the local shard and all-reduces one scalar per sharded mesh dim.
 
 ## Environment variables
 

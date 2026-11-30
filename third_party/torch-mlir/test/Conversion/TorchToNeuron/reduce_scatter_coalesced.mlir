@@ -5,7 +5,7 @@ module {
   func.func @test_reduce_scatter_coalesced_sum(%arg0: !torch.vtensor<[8,4],f32>, %arg1: !torch.vtensor<[6,2],f32>) -> (!torch.vtensor<[4,4],f32>, !torch.vtensor<[3,2],f32>) {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT0:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[8,4],f32> -> tensor<8x4xf32>
     // CHECK: %[[INPUT1:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[6,2],f32> -> tensor<6x2xf32>
@@ -36,7 +36,7 @@ module {
   func.func @test_reduce_scatter_coalesced_avg(%arg0: !torch.vtensor<[8,4],f32>, %arg1: !torch.vtensor<[6,2],f32>) -> (!torch.vtensor<[4,4],f32>, !torch.vtensor<[3,2],f32>) {
     %str = torch.constant.str "avg"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT0:.*]] = torch_c.to_builtin_tensor %arg0
     // CHECK: %[[INPUT1:.*]] = torch_c.to_builtin_tensor %arg1
@@ -58,7 +58,7 @@ module {
   func.func @test_reduce_scatter_coalesced_prod(%arg0: !torch.vtensor<[4,2],f32>, %arg1: !torch.vtensor<[8,3],f32>) -> (!torch.vtensor<[2,2],f32>, !torch.vtensor<[4,3],f32>) {
     %str = torch.constant.str "prod"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[RESULT0:.*]] = "stablehlo.reduce_scatter"({{.*}}) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, scatter_dimension = 0 : i64, use_global_device_ids}> ({
     // CHECK: ^bb0(%[[ARG0:.*]]: tensor<f32>, %[[ARG1:.*]]: tensor<f32>):
@@ -76,7 +76,7 @@ module {
   func.func @test_reduce_scatter_coalesced_single(%arg0: !torch.vtensor<[10,5],f32>) -> !torch.vtensor<[5,5],f32> {
     %str = torch.constant.str "sum"
     %int2 = torch.constant.int 2
-    %group = torch.constant.str "default"
+    %group = torch.constant.str "[[0, 1]]"
 
     // CHECK: %[[INPUT:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[10,5],f32> -> tensor<10x5xf32>
     // CHECK: %[[RESULT:.*]] = "stablehlo.reduce_scatter"(%[[INPUT]]) <{channel_handle = {{.*}}, replica_groups = dense<{{\[}}[0, 1]{{\]}}> : tensor<1x2xi64>, scatter_dimension = 0 : i64, use_global_device_ids}>

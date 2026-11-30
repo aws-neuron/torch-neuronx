@@ -21,14 +21,7 @@ ARGSORT_CONFIGS = [
     pytest.param((256, 256), -1, False, torch.float32, id="large-2d-f32"),
     pytest.param((16, 32), -1, False, torch.float16, id="2d-f16"),
     pytest.param((16, 32), -1, False, torch.bfloat16, id="2d-bf16"),
-    pytest.param(
-        (16, 32),
-        -1,
-        False,
-        torch.int64,
-        id="2d-i64",
-        marks=pytest.mark.xfail(reason="AwsNeuronTopK does not support integer types"),
-    ),
+    pytest.param((16, 32), -1, False, torch.int64, id="2d-i64"),
     pytest.param((8, 17), -1, False, torch.float32, id="2d-odd-lastdim-f32"),
     pytest.param((13, 32), 0, False, torch.float32, id="2d-odd-dim0-f32"),
     pytest.param((4, 7, 16), 1, True, torch.float32, id="3d-odd-dim1-desc-f32"),
@@ -163,7 +156,7 @@ class TestArgsortE2E:
             compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
             neuron_out = compiled_fn(x.to("neuron"))
 
-        if dtype in (torch.float16, torch.bfloat16):
+        if dtype in (torch.float16, torch.bfloat16, torch.int64):
             # bf16/fp16 have ties; verify gathered values are sorted
             neuron_gathered = torch.gather(x, dim, neuron_out.cpu())
             cpu_gathered = torch.gather(x, dim, cpu_out)

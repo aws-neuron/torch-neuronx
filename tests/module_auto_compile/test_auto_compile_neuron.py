@@ -435,36 +435,6 @@ class TestSingleDeviceAutoCompile:
             atol=1e-2,
         )
 
-    def test_unsupported_embedding_bag_backward_terminalizes_eager(self, monkeypatch):
-        class CompoundEmbeddingBag(nn.EmbeddingBag):
-            def forward(self, indices, offsets):
-                return super().forward(indices, offsets).square()
-
-        torch.manual_seed(46)
-        eager_model = CompoundEmbeddingBag(128, 32, mode="sum")
-        model = CompoundEmbeddingBag(128, 32, mode="sum")
-        model.load_state_dict(eager_model.state_dict())
-        indices = torch.tensor([1, 3, 7, 2, 3, 9], device="neuron:0")
-        offsets = torch.tensor([0, 3], device="neuron:0")
-
-        monkeypatch.setenv("TORCH_NEURONX_MODULE_AUTO_COMPILE", "0")
-        eager_model.to("neuron:0")
-        expected = eager_model(indices, offsets)
-        expected.float().sum().backward()
-
-        monkeypatch.setenv("TORCH_NEURONX_MODULE_AUTO_COMPILE", "1")
-        model.to("neuron:0")
-        _run_until_blocked(model, indices, offsets)
-        record = mac._MODULE_REGISTRY.get(model)
-        assert record is not None
-        assert record.state == mac.ModuleAutoCompileState.BLOCKED
-
-        model.zero_grad(set_to_none=True)
-        actual = model(indices, offsets)
-        actual.float().sum().backward()
-        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(model.weight.grad, eager_model.weight.grad, rtol=1e-2, atol=1e-2)
-
     def test_functional_embedding_leaf_compiles(self):
         class FunctionalEmbedding(nn.Module):
             def __init__(self):

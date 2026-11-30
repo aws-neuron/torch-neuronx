@@ -682,6 +682,79 @@ TEST_F(SessionTest, NeuronProfileWithExtraConfig) {
   EXPECT_TRUE(session.errors().empty());
 }
 
+TEST_F(SessionTest, StartWithCustomConfigLiveExportAndStagingArena) {
+  // live_export and staging_arena_mb should call their NRT setters.
+  std::set<libkineto::ActivityType> activityTypes;
+  libkineto::Config config;
+  setCustomConfig(config, "live_export:true;staging_arena_mb:8192");
+
+  expectConfigAllocation();
+  expectActivityTypeSetup();
+
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, true))
+      .WillOnce(Return(NRT_SUCCESS));
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_staging_arena_mb(_, 8192))
+      .WillOnce(Return(NRT_SUCCESS));
+
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_begin_with_options(_)).WillOnce(Return(NRT_SUCCESS));
+  expectStop();
+  expectCleanup();
+
+  NeuronActivityProfilerSession session(activityTypes, config);
+  session.start();
+  session.stop();
+
+  EXPECT_TRUE(session.errors().empty());
+}
+
+TEST_F(SessionTest, LiveExportAndStagingArenaFailuresContinue) {
+  // A failed setter, and a staging_arena_mb the runtime cannot take, should not stop the session.
+  std::set<libkineto::ActivityType> activityTypes;
+  libkineto::Config config;
+  setCustomConfig(config, "live_export:false;staging_arena_mb:4294967296");
+
+  expectConfigAllocation();
+  expectActivityTypeSetup();
+
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, false))
+      .WillOnce(Return(NRT_INVALID));
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_staging_arena_mb(_, _)).Times(0);
+
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_begin_with_options(_)).WillOnce(Return(NRT_SUCCESS));
+  expectStop();
+  expectCleanup();
+
+  NeuronActivityProfilerSession session(activityTypes, config);
+  session.start();
+  session.stop();
+
+  EXPECT_TRUE(session.errors().empty());
+}
+
+TEST_F(SessionTest, StagingArenaRejectsMalformedValues) {
+  // A negative or non-numeric staging_arena_mb must not reach the runtime.
+  for (const char* value : {"-1", "8192abc", ""}) {
+    std::set<libkineto::ActivityType> activityTypes;
+    libkineto::Config config;
+    setCustomConfig(config, std::string("staging_arena_mb:") + value);
+
+    expectConfigAllocation();
+    expectActivityTypeSetup();
+
+    EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_staging_arena_mb(_, _)).Times(0);
+
+    EXPECT_CALL(*mock_nrt_, nrt_inspect_begin_with_options(_)).WillOnce(Return(NRT_SUCCESS));
+    expectStop();
+    expectCleanup();
+
+    NeuronActivityProfilerSession session(activityTypes, config);
+    session.start();
+    session.stop();
+
+    EXPECT_TRUE(session.errors().empty()) << "staging_arena_mb:" << value;
+  }
+}
+
 TEST_F(SessionTest, StartWithCustomConfigCaptureEnabledForNc) {
   // capture_enabled_for_nc should call nrt_inspect_config_set_capture_enabled_for_nc
   // for each expanded index.
@@ -2185,6 +2258,80 @@ TEST_F(SessionTest, TimePolicyDoesNotRequireRuntimeCapture) {
   EXPECT_EQ(exportFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   session.stop();
   EXPECT_TRUE(session.errors().empty());
+}
+
+// Verify that a time policy enables live export when its mask has device profile data.
+class TimePolicyLiveExportTest : public SessionTest,
+                                 public ::testing::WithParamInterface<uint32_t> {};
+
+INSTANTIATE_TEST_SUITE_P(DeviceMasks, TimePolicyLiveExportTest,
+                         ::testing::Values(kDeviceProfile, kAllProfiles));
+
+TEST_P(TimePolicyLiveExportTest, DeviceTimePolicyEnablesLiveExport) {
+  const std::set<libkineto::ActivityType> activityTypes;
+  libkineto::Config config;
+  setCustomConfig(config,
+                  "neuron_profile:runtime;continuous_export:true;export_policy:time;"
+                  "export_interval_ms:9223372036854;export_mask:" +
+                      std::to_string(GetParam()));
+
+  expectRuntimeStart();
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, true))
+      .WillOnce(Return(NRT_SUCCESS));
+  expectStop();
+  expectCleanup();
+
+  NeuronActivityProfilerSession session(activityTypes, config);
+  session.start();
+  session.stop();
+  EXPECT_TRUE(session.errors().empty());
+}
+
+TEST_F(SessionTest, DeviceTimePolicyKeepsExplicitLiveExport) {
+  // An explicit live_export:false must win over the time policy.
+  const std::set<libkineto::ActivityType> activityTypes;
+  libkineto::Config config;
+  setCustomConfig(config,
+                  "neuron_profile:runtime;live_export:false;continuous_export:true;"
+                  "export_policy:time;export_interval_ms:9223372036854;export_mask:2");
+
+  expectRuntimeStart();
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, false))
+      .WillOnce(Return(NRT_SUCCESS));
+  EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, true)).Times(0);
+  expectStop();
+  expectCleanup();
+
+  NeuronActivityProfilerSession session(activityTypes, config);
+  session.start();
+  session.stop();
+  EXPECT_TRUE(session.errors().empty());
+}
+
+TEST_F(SessionTest, TimePolicyWithoutDeviceDataLeavesLiveExport) {
+  // A system-only policy, or a device policy without continuous export, must not set live export.
+  for (const std::string policy :
+       {"continuous_export:true;export_policy:time;export_interval_ms:9223372036854;"
+        "export_mask:1",
+        "export_policy:time;export_interval_ms:9223372036854;export_mask:2"}) {
+    SCOPED_TRACE(policy);
+    const std::set<libkineto::ActivityType> activityTypes;
+    libkineto::Config config;
+    setCustomConfig(config, "neuron_profile:runtime;" + policy);
+
+    expectRuntimeStart();
+    EXPECT_CALL(*mock_nrt_, nrt_inspect_config_set_live_export_enabled(_, _)).Times(0);
+    expectStop();
+    expectCleanup();
+
+    {
+      NeuronActivityProfilerSession session(activityTypes, config);
+      session.start();
+      session.stop();
+      EXPECT_TRUE(session.errors().empty());
+    }
+    EXPECT_TRUE(::testing::Mock::VerifyAndClearExpectations(mock_nrt_));
+  }
 }
 
 TEST_F(SessionTest, TimePolicyAcceptsMaximumInterval) {

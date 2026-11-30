@@ -84,6 +84,8 @@ class FunctionalizeCopyInplacePass(NeuronFXPass):
         results, and records pass-through and mutation outputs for buffer reuse.
     """
 
+    runs_on_region_bodies = False  # Changes the graph outputs.
+
     def __init__(self, state: NeuronFXPassState | None = None):
         super().__init__(state)
         self.mutation_info: AliasingInfo = AliasingInfo()
@@ -270,7 +272,6 @@ class FunctionalizeCopyInplacePass(NeuronFXPass):
         Returns:
             True if graph was modified, False otherwise.
         """
-        original_outputs = self._normalize_outputs(output_node)
         mutations: list[_CopyInplaceMutation] = []
         nodes_to_remove: list[Node] = []
         claimed_output_indices: set[int] = set()
@@ -282,8 +283,10 @@ class FunctionalizeCopyInplacePass(NeuronFXPass):
 
                 if dst in placeholders:
                     input_idx = placeholders.index(dst)
+                    # The output comes after the copy_, so a returned dst holds the mutated value.
+                    dst.replace_all_uses_with(src, delete_user_cb=lambda user: user is output_node)
                     returned_output_idx = self._find_returned_mutation_output(
-                        original_outputs, node, src, claimed_output_indices
+                        self._normalize_outputs(output_node), node, src, claimed_output_indices
                     )
                     if returned_output_idx is not None:
                         claimed_output_indices.add(returned_output_idx)

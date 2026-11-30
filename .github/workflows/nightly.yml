@@ -48,4 +48,5 @@ jobs:
       refresh_neff_cache: true
       refresh_persistent_goldens: true
       enforce_mfu_threshold: true
+      report_pytorch_crcr: ${{ github.event_name == 'schedule' && github.ref_name == 'main' }}
       dkms: public

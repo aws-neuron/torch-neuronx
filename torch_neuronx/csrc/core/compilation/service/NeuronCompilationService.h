@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -40,6 +42,8 @@ class NeuronCompilationService {
   struct CompileResult {
     std::string neff_path{};
     std::string error_message{};
+    int64_t queue_wait_ns = -1;
+    int64_t compile_ns = -1;
   };
 
   struct CompileJob {
@@ -49,6 +53,7 @@ class NeuronCompilationService {
     std::string cache_key;
     std::string optimization_level;
     std::string additional_args;
+    std::chrono::steady_clock::time_point enqueued;
     std::promise<CompileResult> result;
   };
 

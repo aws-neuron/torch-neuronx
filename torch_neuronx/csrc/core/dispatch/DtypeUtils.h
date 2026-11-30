@@ -34,6 +34,18 @@ namespace dispatch {
 torch::Tensor NeuronSafeCast(const torch::Tensor& t, c10::ScalarType target_dtype);
 
 /**
+ * Cast a Neuron tensor through the host: copy it to CPU, cast there, and copy the
+ * result back to a new Neuron tensor. Both copies are blocking, so the result is
+ * fully written when this returns. NeuronSafeCast uses it for 64-bit dtypes; the
+ * collective paths use it for int8/uint8/int16 (see DowncastTensorList).
+ *
+ * @param t             Neuron tensor.
+ * @param target_dtype  Desired output dtype.
+ * @return              A new Neuron tensor of @p target_dtype on @p t's device.
+ */
+torch::Tensor CastViaHost(const torch::Tensor& t, c10::ScalarType target_dtype);
+
+/**
  * Copy @p result into @p orig, handling:
  *   - Shape mismatch (resize_ orig if needed)
  *   - Dtype mismatch (route through NeuronSafeCast when needed)
@@ -65,6 +77,24 @@ void CopyBackToOriginal(torch::Tensor& orig, const torch::Tensor& result,
  * @param target_shape  Shape the output must have after the call.
  */
 void ResizeOutputWithWarning(torch::Tensor& out, c10::IntArrayRef target_shape);
+
+/**
+ * True for a non-contiguous int64 Neuron tensor with a dim of size > 1 and
+ * stride 0. Python's `_broadcast_int64_base_shape` mirrors it.
+ */
+bool IsBroadcastInt64(const torch::Tensor& t);
+
+/**
+ * The base of a broadcast int64 tensor: each stride-0 dim gets size 1. The
+ * result is contiguous; a strided base is contiguified on device.
+ */
+torch::Tensor BroadcastInt64Base(const torch::Tensor& t);
+
+/**
+ * Bind BroadcastInt64Base() for each IR input in @p positions. The lowering lists
+ * the inputs that it traced at the base shape.
+ */
+void BindBroadcastInt64Bases(const std::vector<int>& positions, std::vector<torch::Tensor>& inputs);
 
 }  // namespace dispatch
 }  // namespace torch_neuronx

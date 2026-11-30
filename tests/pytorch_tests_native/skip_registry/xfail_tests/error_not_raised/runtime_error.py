@@ -14,7 +14,7 @@ ERROR_NOT_RAISED_RUNTIME_ERROR = [
     "test_binary_ufuncs.py::TestBinaryUfuncs*NEURON::test_type_promotion_remainder_neuron",
     "test_binary_ufuncs.py::TestBinaryUfuncs*NEURON::test_type_promotion_sub_neuron",
     "test_binary_ufuncs.py::TestBinaryUfuncs*NEURON::test_type_promotion_true_divide_neuron",
-    "test_foreach.py::TestForeachNEURON::test_binary_op_list_error_cases__foreach_sub_neuron_bool",
+    "test_foreach.py::TestForeach*NEURON::test_binary_op_list_error_cases__foreach_sub_neuron_bool",
     "test_linalg.py::TestLinalgNEURON::test_linalg_lstsq_input_checks_neuron_float64",
     "test_modules.py::TestModuleNEURON::test_errors_nn_CrossEntropyLoss_neuron_float16",
     "test_modules.py::TestModuleNEURON::test_errors_nn_CrossEntropyLoss_neuron_float32",

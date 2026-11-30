@@ -17,12 +17,14 @@
 #include <cstring>
 #include <optional>
 #include <thread>
+#include <utility>
 
 extern "C" {
 #include <nrt/nrt.h>
 }
 
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
+#include "torch_neuronx/csrc/core/OperationExecutionEngine.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/rdma/TransferDescriptor.pb.h"
 
@@ -128,6 +130,8 @@ RdmaStatus NrtGetAttachedEfaBdf(void* hbm_base, std::string* out_bdf) {
 
 constexpr int kCQDepth = 1024;
 constexpr int kCQBatchSize = 32;
+// How often a stalled batch names what it is waiting on.
+constexpr int kStallReportIntervalMs = 60000;
 
 }  // namespace
 
@@ -140,6 +144,11 @@ RdmaManager& RdmaManager::Instance() {
 }
 
 RdmaManager::~RdmaManager() {
+  // This static is created on the first P2P op, after NeuronResourceManager, so it is
+  // destroyed first, while the host worker still runs. Stop the progress passes before
+  // any member is released. DrainP2PWorks() already does this at module cleanup.
+  at::neuron::SetHostProgressFn(nullptr);
+
   // Close the endpoint/CQ before freeing SendContexts: libfabric owns each
   // op_context until completion, so fi_close must quiesce in-flight writes
   // (which reference these contexts) before we destroy them.
@@ -148,16 +157,14 @@ RdmaManager::~RdmaManager() {
   av_.reset();
   registered_memory_.clear();
   tag_channels_.clear();
-  retired_channels_.clear();
   domain_.reset();
   fabric_.reset();
   if (info_) LibfabricSymbols::Instance().fi_freeinfo(info_);
   if (hints_) LibfabricSymbols::Instance().fi_freeinfo(hints_);
   info_ = nullptr;
   hints_ = nullptr;
-  // Safe to clear: at process teardown the engine has already joined the host
-  // worker (OperationExecutionEngine::Shutdown), so no PrepareBatch/
-  // DrainAndPending can be touching these containers.
+  // Safe to clear: the progress passes stopped above, and no P2P op is submitted
+  // after module cleanup.
   send_contexts_.clear();
   completed_recv_ids_.clear();
   mailbox_arrived_.clear();
@@ -306,7 +313,7 @@ RdmaStatus RdmaManager::InitFabric() {
 RdmaStatus RdmaManager::CreateEndpoint() {
   fi_cq_attr cq_attr = {};
   cq_attr.format = FI_CQ_FORMAT_DATA;
-  // efa-direct does not support FI_WAIT_FD; CQ is polled in DrainAndPending.
+  // efa-direct does not support FI_WAIT_FD; CQ is polled in PollCq.
   cq_attr.wait_obj = FI_WAIT_NONE;
   cq_attr.size = kCQDepth;
 
@@ -444,17 +451,57 @@ fid_mr* RdmaManager::FindMR(void* addr, size_t size) {
   return nullptr;
 }
 
-uint32_t RdmaManager::RingDepth(uint32_t send_count, uint32_t recv_count) {
-  return std::max(kMailboxSlots, std::max(send_count, recv_count));
+bool RdmaManager::RecvSlotFree(const std::set<uint32_t>& open_seqs, uint32_t seq) {
+  return open_seqs.empty() || seq - *open_seqs.begin() < kRingDepth;
 }
 
-RdmaManager::TagChannel* RdmaManager::TryEnsureLocalChannel(int peer, int tag,
-                                                            uint32_t needed_depth) {
+std::string RdmaManager::DescribeUnfinished(const BatchState& b) const {
+  const auto& entries = b.entries;
+  std::string out;
+  auto sep = [&out]() {
+    if (!out.empty()) out += ", ";
+  };
+  for (const auto& rw : b.recvs) {
+    if (rw.posted) continue;
+    const auto& e = entries[rw.idx];
+    sep();
+    out += "recv<-" + std::to_string(e.peer) + " tag=" + std::to_string(e.tag) +
+           " seq=" + std::to_string(rw.seq);
+    // A recv defers on either half of the rendezvous: our inbox not published
+    // (peer not AV-insertable), or the peer's inbox coords not fetched yet.
+    auto it = tag_channels_.find(TagChannelKey(e.peer, e.tag));
+    auto oit = open_recv_seqs_.find(TagChannelKey(e.peer, e.tag));
+    if (it == tag_channels_.end()) {
+      out += " (no local channel: peer endpoint unpublished)";
+    } else if (!it->second.remote_ready) {
+      out += " (peer inbox coords unresolved)";
+    } else if (oit != open_recv_seqs_.end() && !RecvSlotFree(oit->second, rw.seq)) {
+      out += " (ring full: awaiting data for seq=" + std::to_string(*oit->second.begin()) + ")";
+    }
+  }
+  for (const auto& sw : b.sends) {
+    if (sw.posted) continue;
+    const auto& e = entries[sw.idx];
+    sep();
+    out += "send->" + std::to_string(e.peer) + " tag=" + std::to_string(e.tag) +
+           " seq=" + std::to_string(sw.seq);
+    auto it = tag_channels_.find(TagChannelKey(e.peer, e.tag));
+    if (it == tag_channels_.end()) {
+      out += " (no local channel: peer endpoint unpublished)";
+    } else if (!sw.have_desc) {
+      // The peer's matching recv has not been serviced.
+      const uint32_t ring = sw.seq % kRingDepth;
+      out += " (awaiting descriptor ring=" + std::to_string(ring) +
+             " imm=" + std::to_string(kMailboxImmFlag | (it->second.inbox_base_token + ring)) + ")";
+    }
+  }
+  return out;
+}
+
+RdmaManager::TagChannel* RdmaManager::TryEnsureLocalChannel(int peer, int tag) {
   const uint64_t key = TagChannelKey(peer, tag);
   auto it = tag_channels_.find(key);
-  if (it != tag_channels_.end() && it->second.ring_depth >= needed_depth) {
-    return &it->second;  // existing channel already deep enough
-  }
+  if (it != tag_channels_.end()) return &it->second;
 
   // Bilateral AV: EFA RDM requires the peer inserted before we publish/write.
   // Non-blocking — if the peer hasn't published its endpoint yet, defer (return
@@ -463,22 +510,9 @@ RdmaManager::TagChannel* RdmaManager::TryEnsureLocalChannel(int peer, int tag,
   if (!TryGetOrInsertPeer(peer, &peer_fi)) return nullptr;
 
   const int rank = rank_.load();
-  const uint32_t depth = std::max(needed_depth, kMailboxSlots);
-
-  // Grow path: an earlier, shallower channel exists. Retire its buffer+MR (a
-  // prior mailbox write may still reference it) rather than free under a possibly
-  // in-flight write, then build a fresh, deeper one. Safe because each coalesced
-  // batch fully drains before the next PrepareBatch runs (SubmitP2POp drains to
-  // completion), so no live transfer targets this channel when we resize.
-  if (it != tag_channels_.end()) {
-    TORCH_NEURONX_RDMA_INFO("TryEnsureLocalChannel: GROW peer=", peer, " tag=", tag, " depth ",
-                            it->second.ring_depth, " -> ", depth);
-    retired_channels_.push_back(std::move(it->second));
-    tag_channels_.erase(it);
-  }
+  const uint32_t depth = kRingDepth;
 
   TagChannel ch;
-  ch.ring_depth = depth;
   const size_t inbox_bytes = static_cast<size_t>(depth) * kMailboxSlotBytes;
   ch.buf.assign(2 * inbox_bytes, 0);  // zeroed: a reader never sees a stale seq
 
@@ -516,9 +550,8 @@ RdmaManager::TagChannel* RdmaManager::TryEnsureLocalChannel(int peer, int tag,
   return &res.first->second;
 }
 
-bool RdmaManager::TryResolveRemoteChannel(TagChannel& ch, int peer, int tag,
-                                          uint32_t needed_depth) {
-  if (ch.remote_ready && ch.remote_ring_depth >= needed_depth) return true;
+bool RdmaManager::TryResolveRemoteChannel(TagChannel& ch, int peer, int tag) {
+  if (ch.remote_ready) return true;
   const int rank = rank_.load();
   // Peer's inbox under (owner=peer, writer=rank, tag).
   const std::string fetch_key =
@@ -531,18 +564,9 @@ bool RdmaManager::TryResolveRemoteChannel(TagChannel& ch, int peer, int tag,
   std::memcpy(&ch.remote_inbox_addr, bytes.data(), 8);
   std::memcpy(&ch.remote_rkey, bytes.data() + 8, 8);
   std::memcpy(&ch.remote_base_token, bytes.data() + 16, 4);
-  std::memcpy(&ch.remote_ring_depth, bytes.data() + 20, 4);
-  // The peer may not have grown to needed_depth yet (its matching batch grows its
-  // inbox and republishes; symmetric depth guarantees it will reach needed_depth).
-  // Treat a still-shallow publication as not-ready and re-check next iteration.
-  if (ch.remote_ring_depth < needed_depth) {
-    ch.remote_ready = false;
-    return false;
-  }
   ch.remote_ready = true;
-  TORCH_NEURONX_RDMA_INFO("TryResolveRemoteChannel: peer=", peer, " tag=", tag,
-                          " rdepth=", ch.remote_ring_depth, " remote=0x", std::hex,
-                          ch.remote_inbox_addr, " rrkey=0x", ch.remote_rkey, std::dec,
+  TORCH_NEURONX_RDMA_INFO("TryResolveRemoteChannel: peer=", peer, " tag=", tag, " remote=0x",
+                          std::hex, ch.remote_inbox_addr, " rrkey=0x", ch.remote_rkey, std::dec,
                           " rtoken=", ch.remote_base_token, " (fetched ", fetch_key, ")");
   return true;
 }
@@ -558,7 +582,7 @@ void RdmaManager::SetStore(c10::intrusive_ptr<c10d::Store> store) {
 // Lazy fabric init (engine thread)
 // ---------------------------------------------------------------------------
 //
-// Called from PrepareBatch on the first batch. nrt_va must be a real HBM VA —
+// Called from AdmitBatch on the first batch. nrt_va must be a real HBM VA —
 // nrt_get_attached_efa_bdf can resolve placement only for NRT-managed VAs, not
 // the mmap placeholders the lazy allocator returns from data_ptr() before
 // kAlloc binds.
@@ -570,10 +594,10 @@ void RdmaManager::EnsureInitialized(void* nrt_va) {
   TORCH_NEURONX_RDMA_INFO("EnsureInitialized: starting (nrt_va=", nrt_va, ")");
   {
     std::lock_guard<std::mutex> lock(setup_mutex_);
-    TORCH_CHECK(store_, "RdmaManager: SetStore must be called before first PrepareBatch");
+    TORCH_CHECK(store_, "RdmaManager: SetStore must be called before the first batch");
   }
   const int rank = rank_.load();
-  TORCH_CHECK(rank >= 0, "RdmaManager: SetRank must be called before first PrepareBatch");
+  TORCH_CHECK(rank >= 0, "RdmaManager: SetRank must be called before the first batch");
   TORCH_NEURONX_RDMA_INFO("EnsureInitialized: rank=", rank);
 
   DiscoverHBMRegions();
@@ -664,11 +688,10 @@ uint32_t RdmaManager::NextSeq(int src, int dst, int tag) {
   // bleed into the adjacent field and silently alias seq counters across
   // distinct tuples, matching the wrong descriptor. PP schedules use small
   // tags, but dist.send/recv tags are user-controlled, so guard explicitly.
-  constexpr int kMaxField = 1 << 20;
-  TORCH_CHECK(
-      src >= 0 && src < kMaxField && dst >= 0 && dst < kMaxField && tag >= 0 && tag < kMaxField,
-      "RdmaManager::NextSeq: (src=", src, ", dst=", dst, ", tag=", tag,
-      ") exceeds the 20-bit field width; tags and ranks must be < ", kMaxField);
+  TORCH_CHECK(src >= 0 && src < kMaxSeqField && dst >= 0 && dst < kMaxSeqField && tag >= 0 &&
+                  tag < kMaxSeqField,
+              "RdmaManager::NextSeq: (src=", src, ", dst=", dst, ", tag=", tag,
+              ") exceeds the 20-bit field width; tags and ranks must be < ", kMaxSeqField);
   uint64_t key = (uint64_t(src) << 40) | (uint64_t(dst) << 20) | uint64_t(tag);
   return seq_counters_[key]++;
 }
@@ -719,10 +742,6 @@ void* RdmaManager::ResolveEntryVAs(std::vector<P2PEntry>& entries, void* (*resol
   return first_base_va;
 }
 
-// ---------------------------------------------------------------------------
-// PrepareBatch
-// ---------------------------------------------------------------------------
-//
 // The descriptor handshake has three conceptual phases:
 //   1. every recv RMA-writes its descriptor into the SENDER's mailbox inbox;
 //   2. every send reads the descriptor the receiver wrote into OUR inbox;
@@ -744,20 +763,18 @@ void* RdmaManager::ResolveEntryVAs(std::vector<P2PEntry>& entries, void* (*resol
 // NeuronBackend::endCoalescing pairs them and resolves via at::Tensor::copy_.
 // Non-coalesced same-rank send/recv is rejected at the user-thread entry.
 //
-// The per-(peer,tag) ring depth is max(kMailboxSlots, #sends, #recvs) on the
-// channel, so a batch with N same-(peer,tag) transfers gets N distinct slots. The
-// depth is identical on both ends (max is symmetric over the mirrored send/recv
-// counts), so it needs no negotiation; a deeper batch grows the channel in place.
-void RdmaManager::PrepareBatch(std::vector<P2PEntry>& entries, int64_t timeout_ms) {
-  if (entries.empty()) return;
-  if (entries.front().prepared) return;  // already prepared
-
+// The ring depth is fixed, so a batch with more than kRingDepth same-(peer,tag)
+// transfers posts them in windows as earlier data arrives (see RecvSlotFree).
+uint64_t RdmaManager::AdmitBatch(std::vector<P2PEntry> entries_in) {
+  BatchState b;
+  b.entries = std::move(entries_in);
+  auto& entries = b.entries;
   // Engine thread is the only reader after SetRank published it; load once.
   const int rank = rank_.load();
-  TORCH_NEURONX_RDMA_INFO("PrepareBatch: ", entries.size(), " entries, rank=", rank);
+  TORCH_NEURONX_RDMA_INFO("AdmitBatch: ", entries.size(), " entries, rank=", rank);
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& e = entries[i];
-    TORCH_NEURONX_RDMA_DEBUG("PrepareBatch:   entry[", i,
+    TORCH_NEURONX_RDMA_DEBUG("AdmitBatch:   entry[", i,
                              "] kind=", (e.kind == P2PEntry::Kind::kSend ? "SEND" : "RECV"),
                              " storage_va=", e.storage_va, " offset_bytes=", e.offset_bytes,
                              " size=", e.size, " peer=", e.peer, " tag=", e.tag);
@@ -772,47 +789,10 @@ void RdmaManager::PrepareBatch(std::vector<P2PEntry>& entries, int64_t timeout_m
     EnsureInitialized(first_real_va);
   }
 
-  // Ring depth per (peer, tag) this batch = max(kMailboxSlots, #sends, #recvs) on
-  // the channel. Both ranks compute the IDENTICAL depth from their own local batch:
-  // my {send,recv} counts on (peer,tag) are the peer's {recv,send} counts on
-  // (self,tag), and max is order-independent
-  std::unordered_map<uint64_t, uint32_t> send_ct, recv_ct;
-  for (const auto& e : entries) {
-    if (e.size == 0) continue;
-    const uint64_t k = TagChannelKey(e.peer, e.tag);
-    if (e.kind == P2PEntry::Kind::kSend)
-      ++send_ct[k];
-    else
-      ++recv_ct[k];
-  }
-  auto channel_depth = [&](int peer, int tag) -> uint32_t {
-    const uint64_t k = TagChannelKey(peer, tag);
-    const auto si = send_ct.find(k);
-    const auto ri = recv_ct.find(k);
-    return RingDepth(si == send_ct.end() ? 0 : si->second, ri == recv_ct.end() ? 0 : ri->second);
-  };
-
   // Assign seq to every recv (entry order) then every send (entry order) up front,
   // so NextSeq advances in lockstep with the peer regardless of the arrival timing
   // the progress loop observes. Zero-size entries bump the counter and complete
   // locally to stay in lockstep with the peer's local-only pair.
-  struct RecvWork {
-    size_t idx = 0;
-    uint32_t seq = 0;
-    bool posted = false;
-  };
-  struct SendWork {
-    size_t idx = 0;
-    uint32_t seq = 0;
-    bool have_desc = false;  // descriptor read from our inbox yet?
-    bool posted = false;     // data write posted yet?
-    uint32_t transfer_id = 0;
-    uint64_t remote_addr = 0;
-    uint64_t rkey = 0;
-    int32_t peer_rank = 0;
-  };
-  std::vector<RecvWork> recvs;
-  std::vector<SendWork> sends;
   for (size_t i = 0; i < entries.size(); ++i) {
     auto& e = entries[i];
     if (e.kind != P2PEntry::Kind::kRecv) continue;
@@ -822,10 +802,11 @@ void RdmaManager::PrepareBatch(std::vector<P2PEntry>& entries, int64_t timeout_m
       e.recv_consumed = true;
       continue;
     }
+    e.recv_seq = seq;
     RecvWork rw;
     rw.idx = i;
     rw.seq = seq;
-    recvs.push_back(rw);
+    b.recvs.push_back(rw);
   }
   for (size_t i = 0; i < entries.size(); ++i) {
     auto& e = entries[i];
@@ -835,204 +816,377 @@ void RdmaManager::PrepareBatch(std::vector<P2PEntry>& entries, int64_t timeout_m
     SendWork sw;
     sw.idx = i;
     sw.seq = seq;
-    sends.push_back(sw);
+    b.sends.push_back(sw);
+  }
+  // Open the window entries only after every NextSeq check passed, so a rejected batch
+  // leaves none behind.
+  for (const auto& rw : b.recvs) {
+    const auto& e = entries[rw.idx];
+    open_recv_seqs_[TagChannelKey(e.peer, e.tag)].insert(rw.seq);
   }
 
-  size_t posted_recvs = 0, posted_sends = 0;
-  std::optional<std::chrono::steady_clock::time_point> deadline;
-  while (posted_recvs < recvs.size() || posted_sends < sends.size()) {
-    DrainAndPending(entries);  // drains CQ -> mailbox_arrived_ + completions
-    bool progress = false;
+  const uint64_t id = next_batch_id_++;
+  batches_.emplace(id, std::move(b));
+  return id;
+}
 
-    // Phase 1: RMA-write each recv's descriptor into the SENDER's inbox slot, once
-    // our channel is published and the peer's inbox coords are resolved.
-    for (auto& rw : recvs) {
-      if (rw.posted) continue;
-      auto& e = entries[rw.idx];
-      const uint32_t depth = channel_depth(e.peer, e.tag);
-      TagChannel* ch = TryEnsureLocalChannel(e.peer, e.tag, depth);
-      if (!ch) continue;  // peer endpoint not published yet (bilateral AV) — defer
-      if (!TryResolveRemoteChannel(*ch, e.peer, e.tag, depth)) continue;  // peer coords not ready
-      fi_addr_t peer_fi;
-      if (!TryGetOrInsertPeer(e.peer, &peer_fi)) continue;  // cache hit after the above
-      const uint32_t ring = rw.seq % ch->ring_depth;
+// Phase 1: RMA-write this recv's descriptor into the SENDER's inbox slot, once
+// our channel is published and the peer's inbox coords are resolved.
+bool RdmaManager::TryPostRecvDescriptor(BatchState& b, RecvWork& rw) {
+  const int rank = rank_.load();
+  auto& e = b.entries[rw.idx];
+  TagChannel* ch = TryEnsureLocalChannel(e.peer, e.tag);
+  if (!ch) return false;  // peer endpoint not published yet (bilateral AV) — defer
+  if (!TryResolveRemoteChannel(*ch, e.peer, e.tag)) return false;
+  fi_addr_t peer_fi;
+  if (!TryGetOrInsertPeer(e.peer, &peer_fi)) return false;  // cache hit after the above
+  // Defer while an older recv still owns this slot in the peer's inbox.
+  if (!RecvSlotFree(open_recv_seqs_[TagChannelKey(e.peer, e.tag)], rw.seq)) return false;
+  const uint32_t ring = rw.seq % kRingDepth;
 
-      // Build the recv descriptor: register the buffer and advertise its (addr,
-      // size, rkey) so the sender can RMA-write straight into it.
-      auto reg = EnsureBufferRegistered(e.nrt_va, e.size);
-      TORCH_CHECK(reg.ok(), "RdmaManager: register recv buffer failed: ", reg.error);
-      fid_mr* mr = FindMR(e.nrt_va, e.size);
-      TORCH_CHECK(mr, "RdmaManager: recv VA not in registered memory: ", e.nrt_va);
-      uint32_t tid = next_transfer_id_.fetch_add(1);
-      if (tid == 0) tid = next_transfer_id_.fetch_add(1);
-      e.transfer_id = tid;
-      neuron::rdma::TransferDescriptor desc;
-      desc.set_rank(rank);
-      desc.set_transfer_id(tid);
-      auto* region = desc.add_regions();
-      region->set_remote_addr(reinterpret_cast<uint64_t>(e.nrt_va));
-      region->set_size(e.size);
-      region->set_rkey(fi_mr_key(mr));
+  // Build the recv descriptor: register the buffer and advertise its (addr,
+  // size, rkey) so the sender can RMA-write straight into it.
+  auto reg = EnsureBufferRegistered(e.nrt_va, e.size);
+  TORCH_CHECK(reg.ok(), "RdmaManager: register recv buffer failed: ", reg.error);
+  fid_mr* mr = FindMR(e.nrt_va, e.size);
+  TORCH_CHECK(mr, "RdmaManager: recv VA not in registered memory: ", e.nrt_va);
+  uint32_t tid = next_transfer_id_.fetch_add(1);
+  if (tid == 0) tid = next_transfer_id_.fetch_add(1);
+  e.transfer_id = tid;
+  neuron::rdma::TransferDescriptor desc;
+  desc.set_rank(rank);
+  desc.set_transfer_id(tid);
+  auto* region = desc.add_regions();
+  region->set_remote_addr(reinterpret_cast<uint64_t>(e.nrt_va));
+  region->set_size(e.size);
+  region->set_rkey(fi_mr_key(mr));
 
-      const size_t desc_len = desc.ByteSizeLong();
-      TORCH_CHECK(desc_len <= kMailboxPayloadBytes, "RdmaManager: serialized descriptor (",
-                  desc_len, "B) exceeds mailbox payload capacity ", kMailboxPayloadBytes);
+  const size_t desc_len = desc.ByteSizeLong();
+  TORCH_CHECK(desc_len <= kMailboxPayloadBytes, "RdmaManager: serialized descriptor (", desc_len,
+              "B) exceeds mailbox payload capacity ", kMailboxPayloadBytes);
 
-      // Stage the {seq, len, proto-bytes} frame in our OUTBOX half at this ring slot.
-      const size_t inbox_bytes = static_cast<size_t>(ch->ring_depth) * kMailboxSlotBytes;
-      auto* out =
-          reinterpret_cast<MailboxSlot*>(ch->buf.data() + inbox_bytes + ring * kMailboxSlotBytes);
-      // The whole slot ships in one fi_writedata. The sender does NOT read it until
-      // it consumes the write's remote CQ completion (see the send path + DrainAndPending).
-      out->payload_len = static_cast<uint32_t>(desc_len);
-      TORCH_CHECK(desc.SerializeToArray(out->payload, kMailboxPayloadBytes),
-                  "RdmaManager: descriptor SerializeToArray failed");
-      out->seq = rw.seq + 1;
+  // Stage the {seq, len, proto-bytes} frame in our OUTBOX half at this ring slot.
+  const size_t inbox_bytes = static_cast<size_t>(kRingDepth) * kMailboxSlotBytes;
+  auto* out =
+      reinterpret_cast<MailboxSlot*>(ch->buf.data() + inbox_bytes + ring * kMailboxSlotBytes);
+  // The whole slot ships in one fi_writedata. The sender does NOT read it until
+  // it consumes the write's remote CQ completion (see TryProgressSend + PollCq).
+  out->payload_len = static_cast<uint32_t>(desc_len);
+  TORCH_CHECK(desc.SerializeToArray(out->payload, kMailboxPayloadBytes),
+              "RdmaManager: descriptor SerializeToArray failed");
+  out->seq = rw.seq + 1;
 
-      // Write into the peer's inbox slot for this ring. imm = the token the peer
-      // assigned to that physical slot, so the sender matches this exact arrival.
-      uint64_t dst = ch->remote_inbox_addr + ring * kMailboxSlotBytes;
-      uint32_t imm = kMailboxImmFlag | (ch->remote_base_token + ring);
+  // Write into the peer's inbox slot for this ring. imm = the token the peer
+  // assigned to that physical slot, so the sender matches this exact arrival.
+  uint64_t dst = ch->remote_inbox_addr + ring * kMailboxSlotBytes;
+  uint32_t imm = kMailboxImmFlag | (ch->remote_base_token + ring);
 
-      auto ctx = std::make_unique<SendContext>();
-      ctx->addr = out;
-      ctx->is_mailbox = true;
-      SendContext* ctx_raw = ctx.get();
-      TORCH_NEURONX_RDMA_DEBUG("PrepareBatch: recv mailbox write -> sender=", e.peer,
-                               " tag=", e.tag, " seq=", rw.seq, " ring=", ring, " dst=0x", std::hex,
-                               dst, " rkey=0x", ch->remote_rkey, std::dec, " imm=", imm,
-                               " tid=", tid);
-      int ret = fi_writedata(endpoint_.get(), out, kMailboxSlotBytes, fi_mr_desc(ch->mr.get()), imm,
-                             peer_fi, dst, ch->remote_rkey, ctx_raw);
-      TORCH_CHECK(ret == 0,
-                  "mailbox fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret));
-      send_contexts_.insert(std::move(ctx));
-      rw.posted = true;
-      ++posted_recvs;
+  auto ctx = std::make_unique<SendContext>();
+  ctx->addr = out;
+  ctx->is_mailbox = true;
+  SendContext* ctx_raw = ctx.get();
+  TORCH_NEURONX_RDMA_DEBUG("recv mailbox write -> sender=", e.peer, " tag=", e.tag, " seq=", rw.seq,
+                           " ring=", ring, " dst=0x", std::hex, dst, " rkey=0x", ch->remote_rkey,
+                           std::dec, " imm=", imm, " tid=", tid);
+  int ret = fi_writedata(endpoint_.get(), out, kMailboxSlotBytes, fi_mr_desc(ch->mr.get()), imm,
+                         peer_fi, dst, ch->remote_rkey, ctx_raw);
+  // The TX queue is full. Retry on the next pass, after PollCq drains completions.
+  if (ret == -FI_EAGAIN) return false;
+  TORCH_CHECK(ret == 0,
+              "mailbox fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret));
+  send_contexts_.insert(std::move(ctx));
+  rw.posted = true;
+  return true;
+}
+
+// Phase 2: read this send's descriptor from OUR inbox once its CQ arrival is
+// confirmed. Phase 3: post the data write using that descriptor. Returns true if
+// anything advanced; sw.posted says whether the data write went out.
+bool RdmaManager::TryProgressSend(BatchState& b, SendWork& sw) {
+  const int rank = rank_.load();
+  auto& e = b.entries[sw.idx];
+  TagChannel* ch = TryEnsureLocalChannel(e.peer, e.tag);
+  if (!ch) return false;  // cannot publish our inbox until the peer is AV-insertable
+  const uint32_t ring = sw.seq % kRingDepth;
+  bool progress = false;
+
+  // Phase 2. The receiver stamps the token WE assigned this inbox slot, so the
+  // CQ arrival carrying that imm is our signal the descriptor has fully landed.
+  // The receiver writes the next descriptor into this slot only after our data for
+  // this one arrives, so an arrival belongs to the lowest-seq send that waits on it.
+  if (!sw.have_desc) {
+    const uint32_t expected_imm = kMailboxImmFlag | (ch->inbox_base_token + ring);
+    auto ait = mailbox_arrived_.find(expected_imm);
+    if (ait == mailbox_arrived_.end()) return progress;  // descriptor not yet arrived — defer
+    mailbox_arrived_.erase(ait);
+    const MailboxSlot* s =
+        reinterpret_cast<const MailboxSlot*>(ch->buf.data() + ring * kMailboxSlotBytes);
+    TORCH_CHECK(s->seq == sw.seq + 1,  // generation guard: receiver stamped seq+1
+                "RdmaManager: mailbox generation mismatch (slot seq=", s->seq, ", expected ",
+                sw.seq + 1, ") for peer=", e.peer, " tag=", e.tag);
+    neuron::rdma::TransferDescriptor desc;
+    TORCH_CHECK(s->payload_len <= kMailboxPayloadBytes &&
+                    desc.ParseFromArray(s->payload, static_cast<int>(s->payload_len)),
+                "RdmaManager: descriptor ParseFromArray failed (len=", s->payload_len,
+                ") — mailbox corruption or version mismatch");
+    // A written descriptor always carries exactly one region (zero-size
+    // transfers never touch the mailbox).
+    TORCH_CHECK(desc.regions_size() == 1, "RdmaManager: expected exactly 1 memory region, got ",
+                desc.regions_size());
+    sw.peer_rank = desc.rank();
+    sw.transfer_id = desc.transfer_id();
+    sw.remote_addr = desc.regions(0).remote_addr();
+    sw.rkey = desc.regions(0).rkey();
+    sw.have_desc = true;
+    progress = true;
+  }
+
+  // Phase 3. endCoalescing handles same-rank pairs on the user thread, so every
+  // peer here is remote.
+  fi_addr_t peer_fi;
+  if (!TryGetOrInsertPeer(e.peer, &peer_fi)) return progress;  // cache hit in practice
+  TORCH_CHECK(sw.peer_rank != rank,
+              "RdmaManager: same-rank P2P should be handled before reaching the engine "
+              "(NeuronBackend::endCoalescing). Got peer rank == self (",
+              rank, ") for entry storage_va=", e.storage_va);
+  auto reg = EnsureBufferRegistered(e.nrt_va, e.size);
+  TORCH_CHECK(reg.ok(), "RdmaManager: register send buffer failed: ", reg.error);
+  fid_mr* mr = FindMR(e.nrt_va, e.size);
+  TORCH_CHECK(mr, "RdmaManager: send VA not in registered memory: ", e.nrt_va);
+  // Completion context keyed by the ctx pointer (not nrt_va): looped / interleaved
+  // schedules can have multiple in-flight sends from one buffer.
+  auto ctx = std::make_unique<SendContext>();
+  ctx->addr = e.nrt_va;
+  ctx->complete = false;
+  ctx->error = false;
+  SendContext* ctx_raw = ctx.get();
+  TORCH_NEURONX_RDMA_DEBUG("send fi_writedata local nrt_va=", e.nrt_va, " size=", e.size,
+                           " peer=", e.peer, " peer_fi_addr=", peer_fi, " remote_addr=0x", std::hex,
+                           sw.remote_addr, std::dec, " rkey=0x", std::hex, sw.rkey, std::dec,
+                           " imm(transfer_id)=", sw.transfer_id);
+  int ret = fi_writedata(endpoint_.get(), e.nrt_va, e.size, fi_mr_desc(mr), sw.transfer_id, peer_fi,
+                         sw.remote_addr, sw.rkey, ctx_raw);
+  // The TX queue is full. have_desc stays set, so the next pass retries only this write.
+  if (ret == -FI_EAGAIN) return progress;
+  if (ret != 0) {
+    TORCH_NEURONX_RDMA_ERROR(
+        "send fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret),
+        " (nrt_va=", e.nrt_va, " peer=", e.peer, ")");
+  }
+  TORCH_CHECK(ret == 0, "fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret));
+  send_contexts_.insert(std::move(ctx));
+  e.send_ctx = ctx_raw;
+  sw.posted = true;
+  return true;
+}
+
+bool RdmaManager::ProgressBatch(BatchState& b) {
+  bool progress = false;
+  for (auto& rw : b.recvs) {
+    if (rw.posted) continue;
+    if (TryPostRecvDescriptor(b, rw)) {
+      ++b.posted_recvs;
       progress = true;
     }
+  }
+  for (auto& sw : b.sends) {
+    if (sw.posted) continue;
+    if (TryProgressSend(b, sw)) progress = true;
+    if (sw.posted) ++b.posted_sends;
+  }
+  return progress;
+}
 
-    // Phase 2: read each send's descriptor from OUR inbox once its CQ arrival is
-    // confirmed. Phase 3: post the data write using that descriptor. Both happen
-    // here so a send flows straight from descriptor to data in one pass.
-    for (auto& sw : sends) {
-      if (sw.posted) continue;
-      auto& e = entries[sw.idx];
-      const uint32_t depth = channel_depth(e.peer, e.tag);
-      TagChannel* ch = TryEnsureLocalChannel(e.peer, e.tag, depth);
-      if (!ch) continue;  // cannot publish our inbox until the peer is AV-insertable
-      const uint32_t ring = sw.seq % ch->ring_depth;
-
-      // Phase 2. The receiver stamps the token WE assigned this inbox slot, so the
-      // CQ arrival carrying that imm is our signal the descriptor has fully landed.
-      if (!sw.have_desc) {
-        const uint32_t expected_imm = kMailboxImmFlag | (ch->inbox_base_token + ring);
-        auto ait = mailbox_arrived_.find(expected_imm);
-        if (ait == mailbox_arrived_.end()) continue;  // descriptor not yet arrived — defer
-        mailbox_arrived_.erase(ait);
-        const MailboxSlot* s =
-            reinterpret_cast<const MailboxSlot*>(ch->buf.data() + ring * kMailboxSlotBytes);
-        TORCH_CHECK(s->seq == sw.seq + 1,  // generation guard: receiver stamped seq+1
-                    "RdmaManager: mailbox generation mismatch (slot seq=", s->seq, ", expected ",
-                    sw.seq + 1, ") for peer=", e.peer, " tag=", e.tag);
-        neuron::rdma::TransferDescriptor desc;
-        TORCH_CHECK(s->payload_len <= kMailboxPayloadBytes &&
-                        desc.ParseFromArray(s->payload, static_cast<int>(s->payload_len)),
-                    "RdmaManager: descriptor ParseFromArray failed (len=", s->payload_len,
-                    ") — mailbox corruption or version mismatch");
-        // A written descriptor always carries exactly one region (zero-size
-        // transfers never touch the mailbox).
-        TORCH_CHECK(desc.regions_size() == 1, "RdmaManager: expected exactly 1 memory region, got ",
-                    desc.regions_size());
-        sw.peer_rank = desc.rank();
-        sw.transfer_id = desc.transfer_id();
-        sw.remote_addr = desc.regions(0).remote_addr();
-        sw.rkey = desc.regions(0).rkey();
-        sw.have_desc = true;
+bool RdmaManager::ProgressAll() {
+  PollCq();
+  bool progress = false;
+  for (auto& kv : batches_) {
+    BatchState& b = kv.second;
+    if (b.error) continue;
+    // Catch and rethrow error by batch that actually caused the error, not by
+    // whichever batch happened to progress the state.
+    try {
+      if (ProgressBatch(b)) {
         progress = true;
+        b.last_progress = std::chrono::steady_clock::now();
       }
-
-      // Phase 3. endCoalescing handles same-rank pairs on the user thread, so every
-      // peer here is remote.
-      fi_addr_t peer_fi;
-      if (!TryGetOrInsertPeer(e.peer, &peer_fi)) continue;  // cache hit in practice
-      TORCH_CHECK(sw.peer_rank != rank,
-                  "RdmaManager: same-rank P2P should be handled before reaching the engine "
-                  "(NeuronBackend::endCoalescing). Got peer rank == self (",
-                  rank, ") for entry storage_va=", e.storage_va);
-      auto reg = EnsureBufferRegistered(e.nrt_va, e.size);
-      TORCH_CHECK(reg.ok(), "RdmaManager: register send buffer failed: ", reg.error);
-      fid_mr* mr = FindMR(e.nrt_va, e.size);
-      TORCH_CHECK(mr, "RdmaManager: send VA not in registered memory: ", e.nrt_va);
-      // Completion context keyed by the ctx pointer (not nrt_va): looped / interleaved
-      // schedules can have multiple in-flight sends from one buffer.
-      auto ctx = std::make_unique<SendContext>();
-      ctx->addr = e.nrt_va;
-      ctx->complete = false;
-      ctx->error = false;
-      SendContext* ctx_raw = ctx.get();
-      TORCH_NEURONX_RDMA_DEBUG("PrepareBatch: send fi_writedata local nrt_va=", e.nrt_va,
-                               " size=", e.size, " peer=", e.peer, " peer_fi_addr=", peer_fi,
-                               " remote_addr=0x", std::hex, sw.remote_addr, std::dec, " rkey=0x",
-                               std::hex, sw.rkey, std::dec, " imm(transfer_id)=", sw.transfer_id);
-      int ret = fi_writedata(endpoint_.get(), e.nrt_va, e.size, fi_mr_desc(mr), sw.transfer_id,
-                             peer_fi, sw.remote_addr, sw.rkey, ctx_raw);
-      if (ret != 0) {
-        TORCH_NEURONX_RDMA_ERROR(
-            "PrepareBatch: fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret),
-            " (nrt_va=", e.nrt_va, " peer=", e.peer, ")");
-      }
-      TORCH_CHECK(ret == 0,
-                  "fi_writedata failed: ", LibfabricSymbols::Instance().fi_strerror(-ret));
-      send_contexts_.insert(std::move(ctx));
-      e.send_ctx = ctx_raw;
-      sw.posted = true;
-      ++posted_sends;
-      progress = true;
+    } catch (...) {
+      b.error = std::current_exception();
+      progress = true;  // batch changed state
     }
+  }
+  return progress;
+}
 
-    if (posted_recvs == recvs.size() && posted_sends == sends.size()) break;
-
-    // Timeout is a dead-peer backstop only (default 0 = wait forever). Covers both
-    // un-posted recvs (peer endpoint/channel never appeared) and un-posted sends
-    // (descriptor never arrived).
-    if (timeout_ms > 0) {
-      if (!deadline) {
-        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-      } else if (std::chrono::steady_clock::now() > *deadline) {
-        std::string stuck;
-        for (const auto& rw : recvs) {
-          if (rw.posted) continue;
-          const auto& e = entries[rw.idx];
-          if (!stuck.empty()) stuck += ", ";
-          stuck += "recv<-" + std::to_string(e.peer) + " tag=" + std::to_string(e.tag);
-        }
-        for (const auto& sw : sends) {
-          if (sw.posted) continue;
-          const auto& e = entries[sw.idx];
-          if (!stuck.empty()) stuck += ", ";
-          stuck += "send->" + std::to_string(e.peer) + " tag=" + std::to_string(e.tag);
-        }
-        throw std::runtime_error("RDMA P2P prepare timeout after " + std::to_string(timeout_ms) +
-                                 "ms; unfinished [" + stuck + "] (peer may have failed)");
+uint64_t RdmaManager::SubmitBatch(std::vector<P2PEntry> entries, std::vector<at::Tensor> tensors,
+                                  std::shared_ptr<BatchStatus> status,
+                                  CompletionCallback on_complete, int64_t timeout_ms) {
+  // Admission failures have no batch to carry them, so publish them to complete Work.
+  // Failures reach the Work through its BatchStatus rather than escaping into this host op.
+  auto publish_failure = [&](const std::string& error) {
+    TORCH_NEURONX_RDMA_ERROR("SubmitBatch failed during admission: ", error);
+    if (on_complete) {
+      try {
+        on_complete(error, std::move(tensors));
+      } catch (...) {
       }
     }
-    // Only yield when nothing advanced this pass — avoids a hot spin while still
-    // polling the CQ every iteration (efa-direct has no wait-fd to block on).
-    if (!progress) std::this_thread::yield();
+    if (status) {
+      status->error = error;
+      status->done.store(true, std::memory_order_release);
+    }
+  };
+
+  if (entries.empty()) {
+    publish_failure("RdmaManager::SubmitBatch: empty batch");
+    return 0;
   }
 
-  for (auto& e : entries) e.prepared = true;
-  TORCH_NEURONX_RDMA_INFO("PrepareBatch: prepared ", entries.size(), " entries (", posted_recvs,
-                          " recvs posted, ", posted_sends, " sends posted)");
+  uint64_t id = 0;
+  try {
+    id = AdmitBatch(std::move(entries));
+  } catch (const std::exception& e) {
+    publish_failure(e.what());
+    return 0;
+  } catch (...) {
+    publish_failure("unknown error admitting RDMA P2P batch");
+    return 0;
+  }
+  {
+    BatchState& b = batches_.at(id);
+    b.tensors = std::move(tensors);
+    b.status = std::move(status);
+    b.on_complete = std::move(on_complete);
+    b.timeout_ms = timeout_ms;
+  }
+
+  // Post whatever is already satisfiable. Anything still waiting on a peer stays
+  // registered rather than blocking and the host worker's progress callback finishes it.
+  ProgressIdle();
+  auto it = batches_.find(id);
+  if (it == batches_.end()) return id;  // finished (or failed) immediately
+  BatchState& b = it->second;
+  TORCH_NEURONX_RDMA_INFO("SubmitBatch: id=", id, " posted ", b.posted_recvs, "/", b.recvs.size(),
+                          " recvs, ", b.posted_sends, "/", b.sends.size(), " sends");
+  return id;
+}
+
+void RdmaManager::FinalizeBatch(uint64_t id, const std::string& error) {
+  auto it = batches_.find(id);
+  if (it == batches_.end()) return;
+  if (!error.empty()) {
+    TORCH_NEURONX_RDMA_ERROR("Batch ", id, " failed: ", error);
+  }
+  // Run the submitter's hook first, then publish done. This ensures the hook's
+  // work (the completion event, its future, its exception) is visible to the thread
+  // observing completion.
+  if (auto& cb = it->second.on_complete) {
+    // Must not let a throwing hook escape into ProgressIdle.
+    try {
+      cb(error, std::move(it->second.tensors));
+    } catch (const std::exception& e) {
+      TORCH_NEURONX_RDMA_ERROR("Batch ", id, " completion hook threw: ", e.what());
+    } catch (...) {
+      TORCH_NEURONX_RDMA_ERROR("Batch ", id, " completion hook threw a non-std exception");
+    }
+  }
+  if (auto& st = it->second.status) {
+    st->error = error;
+    st->done.store(true, std::memory_order_release);
+  }
+  batches_.erase(it);
+}
+
+bool RdmaManager::ProgressIdle() {
+  if (batches_.empty()) return false;
+
+  // A CQ-level failure (overrun, or an error with no attributable op_context)
+  // throws from PollCq, outside ProgressAll's per-batch handler. Swallowing it
+  // here would leave every batch unfinalized and every Work blocked forever, so
+  // attribute it to all of them: cq_fatal_ is unrecoverable for the process.
+  try {
+    ProgressAll();
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    std::vector<uint64_t> ids;
+    ids.reserve(batches_.size());
+    for (const auto& kv : batches_) ids.push_back(kv.first);
+    for (uint64_t id : ids) FinalizeBatch(id, msg);
+    return !batches_.empty();
+  }
+
+  std::vector<std::pair<uint64_t, std::string>> finished;
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& kv : batches_) {
+    const uint64_t id = kv.first;
+    BatchState& b = kv.second;
+
+    if (b.error) {
+      std::string msg = "unknown RDMA error";
+      try {
+        std::rethrow_exception(b.error);
+      } catch (const std::exception& e) {
+        msg = e.what();
+      } catch (...) {
+      }
+      finished.emplace_back(id, msg);
+      continue;
+    }
+
+    // BatchPending consumes recv completions and throws on a send CQ error. Run it before
+    // the batch is fully posted too: an arrival frees a ring slot that a later recv in the
+    // same batch can need.
+    try {
+      const bool pending = BatchPending(b);
+      if (b.FullyPosted() && !pending) {
+        finished.emplace_back(id, std::string{});
+        continue;
+      }
+    } catch (const std::exception& e) {
+      finished.emplace_back(id, e.what());
+      continue;
+    } catch (...) {
+      finished.emplace_back(id, "unknown RDMA error");
+      continue;
+    }
+
+    // A stalled batch is otherwise silent: the default timeout of 0 waits forever
+    // with nothing in the log. Name what it is waiting on, periodically.
+    if (b.last_progress.time_since_epoch().count() == 0) b.last_progress = now;
+    if (b.last_report.time_since_epoch().count() == 0) b.last_report = now;
+    if (now - b.last_report > std::chrono::milliseconds(kStallReportIntervalMs)) {
+      std::string stuck = DescribeUnfinished(b);
+      if (stuck.empty()) stuck = "all posted, awaiting completion";
+      TORCH_NEURONX_RDMA_INFO(
+          "Batch ", id, " has not advanced for ",
+          std::chrono::duration_cast<std::chrono::seconds>(now - b.last_progress).count(),
+          "s; waiting on [", stuck, "]");
+      b.last_report = now;
+    }
+
+    // Dead-peer backstop, armed on the first pass that found this batch pending.
+    if (b.timeout_ms > 0) {
+      if (!b.deadline) {
+        b.deadline = now + std::chrono::milliseconds(b.timeout_ms);
+      } else if (now > *b.deadline) {
+        std::string stuck = DescribeUnfinished(b);
+        if (stuck.empty()) stuck = "all posted, awaiting completion";
+        finished.emplace_back(id, "RDMA P2P timeout after " + std::to_string(b.timeout_ms) +
+                                      "ms; unfinished [" + stuck + "] (peer may have failed)");
+      }
+    }
+  }
+
+  for (const auto& [id, err] : finished) FinalizeBatch(id, err);
+  return !batches_.empty();
 }
 
 // ---------------------------------------------------------------------------
-// DrainAndPending
+// CQ polling + per-batch completion
 // ---------------------------------------------------------------------------
-bool RdmaManager::DrainAndPending(std::vector<P2PEntry>& entries) {
+void RdmaManager::PollCq() {
   // Runs on the HostWorkerPool worker thread (the kHost RunHost closure), same
-  // thread as PrepareBatch (see the single-owner-thread invariant in the header
+  // thread as the progress passes (see the single-owner-thread invariant in the header
   // and the static_assert in NeuronBackend.cpp). No lock needed: send_contexts_
   // / completed_recv_ids_ are touched only by this one worker while
   // kHostWorkerThreads == 1.
@@ -1061,7 +1215,7 @@ bool RdmaManager::DrainAndPending(std::vector<P2PEntry>& entries) {
             if (imm & kMailboxImmFlag) {
               // A peer's descriptor write landed. Consuming this completion is the
               // delivery barrier: the slot bytes are now fully visible. Record the
-              // arrival so PrepareBatch phase 2 knows it is safe to read that slot.
+              // arrival so TryProgressSend knows it is safe to read that slot.
               mailbox_arrived_.insert(imm);
               TORCH_NEURONX_RDMA_DEBUG("CQ: mailbox descriptor arrived imm=0x", std::hex, imm,
                                        std::dec);
@@ -1120,7 +1274,10 @@ bool RdmaManager::DrainAndPending(std::vector<P2PEntry>& entries) {
   TORCH_CHECK(!cq_fatal_,
               "RdmaManager: fatal CQ error with no attributable operation; aborting batch "
               "(see preceding fi_cq_read/readerr log lines)");
+}
 
+bool RdmaManager::BatchPending(BatchState& b) {
+  auto& entries = b.entries;
   bool pending = false;
   for (auto& e : entries) {
     if (e.kind == P2PEntry::Kind::kSend) {
@@ -1153,6 +1310,9 @@ bool RdmaManager::DrainAndPending(std::vector<P2PEntry>& entries) {
         pending = true;
       } else {
         e.recv_consumed = true;
+        // The peer-inbox slot this recv claimed is now free.
+        auto oit = open_recv_seqs_.find(TagChannelKey(e.peer, e.tag));
+        if (oit != open_recv_seqs_.end()) oit->second.erase(e.recv_seq);
       }
     }
   }

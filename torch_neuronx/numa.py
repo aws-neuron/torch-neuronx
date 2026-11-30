@@ -104,15 +104,12 @@ def _parse_range_list(range_list_str: str) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=1)
-def _discover_topology() -> dict[int, dict] | None:
-    """Call ``neuron-ls --json-output`` and return device topology.
+_UNSEEDED = object()
+_seeded_neuron_ls_output = _UNSEEDED
 
-    Returns ``{device_index: {"numa_node": int, "bdf": str,
-    "cpu_affinity": str, "neuroncore_ids": list[int]}}``
-    or ``None`` on failure (non-zero exit, not found, exception).
-    Callers treat ``None`` as "no topology" and skip NUMA pinning silently.
-    """
+
+def _run_neuron_ls() -> str | None:
+    """Return the stdout of ``neuron-ls --json-output``, or ``None`` on failure."""
     try:
         result = subprocess.run(
             ["neuron-ls", "--json-output"],
@@ -121,14 +118,55 @@ def _discover_topology() -> dict[int, dict] | None:
             timeout=30,
             start_new_session=True,
         )
-        if result.returncode != 0:
-            logger.warning(
-                "neuron-ls returned %d: %s",
-                result.returncode,
-                result.stderr.strip(),
-            )
-            return None
-        devices = json.loads(result.stdout)
+    except FileNotFoundError:
+        logger.warning("neuron-ls not found in PATH; NUMA optimizations disabled")
+        return None
+    except Exception as exc:
+        logger.warning("Failed to query neuron-ls: %s", exc)
+        return None
+    if result.returncode != 0:
+        logger.warning(
+            "neuron-ls returned %d: %s",
+            result.returncode,
+            result.stderr.strip(),
+        )
+        return None
+    return result.stdout
+
+
+def seed_topology(neuron_ls_output: str | None) -> None:
+    """Use *neuron_ls_output* as this process's ``neuron-ls --json-output`` result.
+
+    Args:
+        neuron_ls_output (str or None): Output captured by another process on the
+            same host, or ``None`` when that process could not query ``neuron-ls``.
+
+    Note:
+        Lets one rank per host run ``neuron-ls`` for all local ranks. Each
+        ``neuron-ls`` attaches to every device, and a device has a limit of
+        attached processes.
+    """
+    global _seeded_neuron_ls_output
+    _seeded_neuron_ls_output = neuron_ls_output
+    _discover_topology.cache_clear()
+
+
+@functools.lru_cache(maxsize=1)
+def _discover_topology() -> dict[int, dict] | None:
+    """Call ``neuron-ls --json-output`` and return device topology.
+
+    Returns ``{device_index: {"numa_node": int, "bdf": str,
+    "cpu_affinity": str, "neuroncore_ids": list[int]}}``
+    or ``None`` on failure (non-zero exit, not found, exception).
+    Callers treat ``None`` as "no topology" and skip NUMA pinning silently.
+    The output passed to :func:`seed_topology` is used instead of running ``neuron-ls``.
+    """
+    seeded = _seeded_neuron_ls_output
+    output = _run_neuron_ls() if seeded is _UNSEEDED else seeded
+    if not output:
+        return None
+    try:
+        devices = json.loads(output)
         return {
             d["neuron_device"]: {
                 # sysfs reports -1 when NUMA affinity is unknown
@@ -140,11 +178,8 @@ def _discover_topology() -> dict[int, dict] | None:
             }
             for d in devices
         }
-    except FileNotFoundError:
-        logger.warning("neuron-ls not found in PATH; NUMA optimizations disabled")
-        return None
     except Exception as exc:
-        logger.warning("Failed to query neuron-ls: %s", exc)
+        logger.warning("Failed to parse neuron-ls output: %s", exc)
         return None
 
 
@@ -177,6 +212,55 @@ def _get_visible_core(visible_core: int | None) -> int | None:
         except (ValueError, IndexError):
             logger.warning("Cannot parse NEURON_RT_VISIBLE_CORES=%r", vc_str)
             return None
+
+
+def _visible_core_of_local_rank(visible_cores: str | None, local_rank: int) -> int:
+    """Return the visible NeuronCore of a local rank.
+
+    Mirrors ``resolve_visible_cores`` in ``torch_neuronx/distributed/backend.py``,
+    which sets ``NEURON_RT_VISIBLE_CORES`` to this core when the first ``neuron``
+    process group starts. This function sets no environment variable and does
+    not import ``torch_neuronx.distributed``: ``neuron-numa-launch`` calls it
+    before it starts the Python process of the rank.
+
+    Args:
+        visible_cores (str or None): The value of ``NEURON_RT_VISIBLE_CORES``:
+            comma-separated core identifiers, an inclusive range ``a-b``, a
+            single identifier, or a falsey value.
+        local_rank (int): Local process rank.
+
+    Returns:
+        int: ``local_rank`` for a falsey value, element ``local_rank`` of a list,
+            ``a + local_rank`` for a range, or the single identifier.
+
+    Only the entry that ``local_rank`` selects is converted, as
+    ``_set_rt_visible_cores`` does: the other entries of a list are not
+    checked. A range is resolved by arithmetic on its two ends, so a very
+    large range costs no memory.
+
+    Raises:
+        ValueError: If ``local_rank`` exceeds the listed cores, or a range end
+            or the selected core identifier is not an integer.
+    """
+    if not visible_cores:
+        return local_rank
+
+    if "," in visible_cores:
+        cores = [c.strip() for c in visible_cores.split(",")]
+        count = len(cores)
+    elif "-" in visible_cores:
+        start_text, end_text = visible_cores.split("-", 1)
+        start, end = int(start_text), int(end_text)
+        count = max(0, end - start + 1)
+        if local_rank >= count:
+            raise ValueError(f"local_rank {local_rank} exceeds available visible cores ({count})")
+        return start + local_rank
+    else:
+        return int(visible_cores)
+
+    if local_rank >= count:
+        raise ValueError(f"local_rank {local_rank} exceeds available visible cores ({count})")
+    return int(cores[local_rank])
 
 
 def _get_device_info(visible_core: int | None) -> dict | None:
@@ -304,8 +388,11 @@ def numa_launch_main() -> None:
 
     Note:
         This console entry point binds CPU and memory for ``torchrun --no-python``.
-        It falls back to unbound Python when ``LOCAL_RANK``, ``numactl``, or device
-        topology is unavailable.
+        It binds to the NUMA node of the visible core of ``LOCAL_RANK`` in
+        ``NEURON_RT_VISIBLE_CORES``, the core that the first ``neuron`` process
+        group gives the rank. It falls back to unbound Python when
+        ``LOCAL_RANK``, ``numactl``, the visible core, or device topology is
+        unavailable.
     """
     import shutil
     import sys
@@ -319,16 +406,38 @@ def numa_launch_main() -> None:
         os.execvp("python", ["python", "-u"] + sys.argv[1:])
         return  # unreachable, but keeps linters happy
 
-    info = _get_device_info(rank)
+    visible_cores = os.environ.get("NEURON_RT_VISIBLE_CORES")
+    try:
+        core = _visible_core_of_local_rank(visible_cores, rank)
+    except ValueError as exc:
+        logger.warning(
+            "neuron-numa-launch: no visible core for local rank %d "
+            "(NEURON_RT_VISIBLE_CORES=%r: %s), skipping numactl",
+            rank,
+            visible_cores,
+            exc,
+        )
+        os.execvp("python", ["python", "-u"] + sys.argv[1:])
+        return
+
+    info = _get_device_info(core)
     if info is None:
         logger.warning(
-            "neuron-numa-launch: no topology for rank %d, skipping numactl",
+            "neuron-numa-launch: no topology for local rank %d (visible core %d), "
+            "skipping numactl",
             rank,
+            core,
         )
         os.execvp("python", ["python", "-u"] + sys.argv[1:])
         return
 
     numa_node = info["numa_node"]
+    logger.debug(
+        "neuron-numa-launch: local rank %d (visible core %d) binds to NUMA node %d",
+        rank,
+        core,
+        numa_node,
+    )
     try:
         os.execvp(
             "numactl",
@@ -343,5 +452,10 @@ def numa_launch_main() -> None:
             + sys.argv[1:],
         )
     except OSError as exc:
-        logger.error("neuron-numa-launch: execvp failed: %s", exc)
+        logger.error(
+            "neuron-numa-launch: execvp failed for local rank %d (visible core %d): %s",
+            rank,
+            core,
+            exc,
+        )
         raise

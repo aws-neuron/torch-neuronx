@@ -5,7 +5,11 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 import torch_neuronx
-from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from tests.utils.neuron_test_utils import (
+    assert_frobenius_ratio,
+    assert_op_runs_on_neuron,
+    track_neuron_ops,
+)
 
 
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
@@ -99,3 +103,25 @@ class TestMSELoss:
         )
         torch.testing.assert_close(result.cpu(), expected)
         torch.testing.assert_close(grad_input.cpu(), expected)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_mse_loss_mean_low_precision_accumulates_in_fp32(self, compiled, dtype):
+        """A long MSE mean has at most twice the same-dtype CPU error."""
+        input_cpu = torch.randn(32, 8192, generator=torch.Generator().manual_seed(20261035)).to(
+            dtype
+        )
+        target_cpu = torch.randn(32, 8192, generator=torch.Generator().manual_seed(20261036)).to(
+            dtype
+        )
+
+        def fn(x, target):
+            return F.mse_loss(x, target, reduction="mean")
+
+        call = torch.compile(fn, backend="neuron") if compiled else fn
+        actual = call(input_cpu.to("neuron"), target_cpu.to("neuron")).cpu()
+        cpu = fn(input_cpu, target_cpu)
+        truth = fn(input_cpu.double(), target_cpu.double())
+
+        assert actual.dtype == dtype
+        assert_frobenius_ratio(actual, cpu, truth, 2.0)

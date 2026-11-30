@@ -277,7 +277,7 @@ XFAIL_GROUPS: list[Group] = [
                 "bfloat16",
                 {
                     "dim": -1,
-                    "index": {"dtype": "int64", "shape": [1, 2048, 8]},
+                    "index": {"dtype": "int64", "high": 64, "low": 0, "shape": [1, 2048, 8]},
                     "self": [1, 2048, 64],
                     "src": [1, 2048, 8],
                 },
@@ -287,19 +287,9 @@ XFAIL_GROUPS: list[Group] = [
                 "bfloat16",
                 {
                     "dim": -1,
-                    "index": {"dtype": "int64", "shape": [1, 512, 8]},
+                    "index": {"dtype": "int64", "high": 64, "low": 0, "shape": [1, 512, 8]},
                     "self": [1, 512, 64],
                     "src": [1, 512, 8],
-                },
-            ),
-            (
-                "aten::scatter_add",
-                "bfloat16",
-                {
-                    "dim": 0,
-                    "index": {"dtype": "int64", "shape": [4096, 4096]},
-                    "self": [2048, 4096],
-                    "src": [4096, 4096],
                 },
             ),
             (
@@ -518,6 +508,66 @@ XFAIL_GROUPS: list[Group] = [
                 "aten::topk",
                 "float32",
                 {"dim": -1, "k": 8, "largest": True, "self": [1, 2048, 64], "sorted": False},
+                Metric.FROBENIUS,
+            ),
+        ),
+    ),
+    Group(
+        "With dynamic NKI kernels off, a dim-0 scatter_add whose int32 row index is broadcast "
+        "to (n, H) runs the static NKI scatter_add kernel, which loses part of the sum when "
+        "nearby src rows target the same output row (the MoE combine adds 8 rows per token). "
+        "Pre-existing on main; hits the qwen3_235b_ep64_tp4 combine shape [2048, 4096] <- "
+        "[4096, 4096] (index sent as int32) in bf16 and fp32. Pending a kernel fix.",
+        (
+            (
+                "aten::scatter_add",
+                "bfloat16",
+                {
+                    "dim": 0,
+                    "index": {
+                        "dtype": "int64",
+                        "expand": [4096, 4096],
+                        "high": 2048,
+                        "low": 0,
+                        "shape": [4096],
+                    },
+                    "self": [2048, 4096],
+                    "src": [4096, 4096],
+                },
+                Metric.RELATIVE,
+            ),
+            (
+                "aten::scatter_add",
+                "bfloat16",
+                {
+                    "dim": 0,
+                    "index": {
+                        "dtype": "int64",
+                        "expand": [4096, 4096],
+                        "high": 2048,
+                        "low": 0,
+                        "shape": [4096],
+                    },
+                    "self": [2048, 4096],
+                    "src": [4096, 4096],
+                },
+                Metric.FROBENIUS,
+            ),
+            (
+                "aten::scatter_add",
+                "float32",
+                {
+                    "dim": 0,
+                    "index": {
+                        "dtype": "int64",
+                        "expand": [4096, 4096],
+                        "high": 2048,
+                        "low": 0,
+                        "shape": [4096],
+                    },
+                    "self": [2048, 4096],
+                    "src": [4096, 4096],
+                },
                 Metric.FROBENIUS,
             ),
         ),

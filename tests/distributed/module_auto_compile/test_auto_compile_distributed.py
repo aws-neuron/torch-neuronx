@@ -21,6 +21,7 @@ import torch_neuronx
 import torch_neuronx.module_auto_compile as mac
 from tests.distributed.collective_ops.base_collective_op import BaseCollectiveOpTest
 from torch_neuronx.neuron_dynamo_backend import backend as neuron_backend
+from torch_neuronx.utils import get_platform_target, is_host_cc_enabled
 
 pytestmark = pytest.mark.neuron_cores(8)
 
@@ -408,6 +409,13 @@ def _run_post_promotion_matches_baseline(rank, world_size, kwargs):
 
 
 @pytest.mark.multi_device
+@pytest.mark.skipif(
+    is_host_cc_enabled()
+    and get_platform_target() == "trn2"
+    and os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") == "2",
+    reason="Trn2 HostCC cannot initialize this eight-core group at LNC=2: "
+    "Ring has no path and Mesh/RDH fallbacks are disabled.",
+)
 class TestAutoCompileDistributed(BaseCollectiveOpTest):
     """TP4/FSDP2 auto-compile tests over 8 ranks via DistributedTester."""
 

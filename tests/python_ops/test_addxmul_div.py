@@ -337,3 +337,24 @@ class TestAddCompositeOp:
         r_c = torch.addcmul(x.cpu(), t1.cpu(), t2.cpu(), value=value)
         assert r_n.dtype == r_c.dtype, f"dtype: {r_n.dtype} vs {r_c.dtype}"
         torch.testing.assert_close(r_n.cpu(), r_c)
+
+    @pytest.mark.parametrize(
+        "input_dtype, t1_dtype, t2_dtype",
+        [
+            (torch.int32, torch.bfloat16, torch.float32),
+            (torch.int8, torch.float16, torch.float32),
+            (torch.int32, torch.float32, torch.float32),
+            (torch.float16, torch.bfloat16, torch.float32),
+        ],
+    )
+    def test_addcmul_mixed_dtype_float_value(self, input_dtype, t1_dtype, t2_dtype):
+        """Promotion covers all three tensors, so a float value is not truncated
+        to an integer input's dtype when tensor1/tensor2 are floating point."""
+        torch.manual_seed(0)
+        x = torch.randint(-9, 9, (5, 5)).to(input_dtype)
+        t1 = (torch.randn(5, 5) * 5).to(t1_dtype)
+        t2 = (torch.randn(1, 5) * 5).to(t2_dtype)
+        r_c = torch.addcmul(x, t1, t2, value=3.14)
+        r_n = torch.addcmul(x.to("neuron"), t1.to("neuron"), t2.to("neuron"), value=3.14)
+        assert r_n.dtype == r_c.dtype, f"dtype: {r_n.dtype} vs {r_c.dtype}"
+        torch.testing.assert_close(r_n.cpu(), r_c)

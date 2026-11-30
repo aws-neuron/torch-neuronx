@@ -39,7 +39,6 @@ from torch_neuronx.neuron_dynamo_backend.fx.passes.neuron_fx_pass import (
     NeuronFXPass,
     NeuronFXPassState,
 )
-from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool
 from torch_neuronx.nki_hop import kernel_registry, nki_kernel_wrapper, wrap_nki
 from torch_neuronx.nki_kernel import backend_config_str, get_config, return_types_of
 from torch_neuronx.utils import get_logical_neuron_cores, map_external_dtype_to_torch
@@ -237,7 +236,6 @@ def _classify_tile(
     k_start: int,
     q_grp_sz: int,
     k_tile_sz: int,
-    extra_buffers: tuple = (),
 ) -> tuple[int, torch.Tensor]:
     """Evaluate mask_mod on a tile region and classify as SKIP/PARTIAL/FULL.
 
@@ -248,20 +246,11 @@ def _classify_tile(
     Args:
         mask_mod_module: FX submodule for the mask_mod closure.
         q_grp, k_start, q_grp_sz, k_tile_sz: tile region.
-        extra_buffers: concrete CPU tensors for any captured free variables
-            lifted into the submodule's positional args (e.g. ``document_id``
-            and ``offsets`` for ``document_mask``). Order must match the
-            submodule placeholders after the first 4 (index >= 4), since
-            mask_mod is called as ``mask_mod_module(b, h, q_idx, k_idx,
-            *extra_buffers)``. Empty when the mask_mod is a pure function of
-            (b, h, q_idx, kv_idx).
 
     Returns:
         (tile_type, mask_tensor) where mask_tensor is the evaluated boolean mask.
 
-    Raises if the mask_mod graph cannot be evaluated statically (e.g. it
-    depends on captured runtime buffers whose values are not provided in
-    ``extra_buffers``).
+    Raises if the mask_mod graph cannot be evaluated statically.
     """
     from torch._subclasses.fake_tensor import unset_fake_temporarily
 
@@ -271,7 +260,7 @@ def _classify_tile(
         b = torch.zeros_like(q_idx, device="cpu")
         h = torch.zeros_like(q_idx, device="cpu")
 
-        result = mask_mod_module(b, h, q_idx, k_idx, *extra_buffers)
+        result = mask_mod_module(b, h, q_idx, k_idx)
 
         mask = result.float().detach().numpy()
 
@@ -282,39 +271,29 @@ def _classify_tile(
         return _TILE_SKIP, mask
 
 
-def _resolve_other_buffers(gm: fx.GraphModule, buffer_nodes: tuple) -> tuple:
-    """Resolve FX node references to concrete CPU tensors for host replay.
+# Ops whose output does not depend on the values of their input tensor, e.g. new_ones in noop_mask.
+_INDEX_VALUE_FREE_OPS = {
+    torch.ops.aten.new_empty.default,
+    torch.ops.aten.new_full.default,
+    torch.ops.aten.new_ones.default,
+    torch.ops.aten.new_zeros.default,
+    torch.ops.aten.sym_size.int,
+}
 
-    ``mask_mod_other_buffers`` (and its score_mod twin) come in as a tuple of
-    FX nodes. To replay the mask_mod submodule on host (for tile classification)
-    we need real tensor values. There are two cases:
 
-    - ``op == "get_attr"``: tensor is baked onto the parent GraphModule as a
-      buffer/constant; ``getattr(gm, node.target)`` returns it directly.
-    - ``op == "placeholder"``: tensor is a runtime input to the parent graph;
-      its value is not available at FX-pass time. We raise so the caller can
-      gracefully fall back to graph-based lowering.
+def _mask_mod_varies_with_batch_or_head(
+    mask_mod_module: fx.GraphModule, batch: int, q_heads: int
+) -> bool:
+    """Return True when the mask_mod can give a different mask for a different (b, h) pair.
 
-    Raises:
-        RuntimeError: if a buffer is a placeholder (value unavailable) or an
-            otherwise unsupported node op.
+    _classify_tile replays the mask_mod with b = h = 0 only, and the kernel applies the
+    tile types to every (b, h) pair.
     """
-    resolved = []
-    for n in buffer_nodes:
-        if not hasattr(n, "op"):
-            # Already a tensor (defensive).
-            resolved.append(n)
-            continue
-        if n.op == "get_attr":
-            resolved.append(getattr(gm, n.target).cpu())
-        elif n.op == "placeholder":
-            raise RuntimeError(
-                f"mask_mod captures runtime tensor {n.name!r} (placeholder of "
-                "parent graph); concrete value unavailable at FX-pass time"
-            )
-        else:
-            raise RuntimeError(f"mask_mod captures unsupported node op {n.op!r} for {n.name!r}")
-    return tuple(resolved)
+    b, h = [n for n in mask_mod_module.graph.nodes if n.op == "placeholder"][:2]
+    return any(
+        size > 1 and any(user.target not in _INDEX_VALUE_FREE_OPS for user in index.users)
+        for index, size in ((b, batch), (h, q_heads))
+    )
 
 
 def _generate_tile_types(
@@ -324,14 +303,12 @@ def _generate_tile_types(
     k_tile_sz: int,
     d_head_qk: int = _D_TILE_SZ,
     d_head_v: int = _D_TILE_SZ,
-    extra_buffers: tuple = (),
 ) -> dict:
     """Generate tile type arrays and precomputed mask data from the mask_mod FX submodule.
 
-    If the mask_mod cannot be evaluated statically (e.g. it captures runtime
-    tensors or has ops unsupported by the interpreter), falls back to marking
-    all tiles as PARTIAL so the kernel still runs correctly — just without
-    tile skipping optimizations.
+    If the mask_mod cannot be evaluated statically (e.g. it has ops unsupported
+    by the interpreter), falls back to marking all tiles as PARTIAL so the kernel
+    still runs correctly — just without tile skipping optimizations.
 
     Returns a dict with keys:
         qk_tile_types: 2D list [q_group][k_tile_global]
@@ -377,7 +354,7 @@ def _generate_tile_types(
                 k_start = kt * k_tile_sz
                 actual_k_sz = min(seqlen_kv - k_start, k_tile_sz)
                 tile_type, mask_np = _classify_tile(
-                    mask_mod_module, g, k_start, _Q_GRP_SZ, actual_k_sz, extra_buffers
+                    mask_mod_module, g, k_start, _Q_GRP_SZ, actual_k_sz
                 )
                 type_row.append(tile_type)
                 if tile_type == _TILE_PARTIAL:
@@ -403,9 +380,7 @@ def _generate_tile_types(
             for vt in range(num_v_tiles):
                 k_start = vt * _V_TILE_SZ
                 actual_k_sz = min(seqlen_kv - k_start, _V_TILE_SZ)
-                tile_type, _ = _classify_tile(
-                    mask_mod_module, g, k_start, _Q_GRP_SZ, actual_k_sz, extra_buffers
-                )
+                tile_type, _ = _classify_tile(mask_mod_module, g, k_start, _Q_GRP_SZ, actual_k_sz)
                 row.append(tile_type)
             pv_types.append(row)
 
@@ -534,7 +509,7 @@ def _rescale_lse(graph: fx.Graph, lse: fx.Node, shape: list[int], scale: float) 
     return scaled
 
 
-def get_fwd_dumped_config(fwd_kernel, q, k, v, scale, other_buffers=None):
+def get_fwd_dumped_config(fwd_kernel, q, k, v, scale):
     """Build the dumped configuration for a forward NKI attention kernel.
 
     Args:
@@ -543,16 +518,12 @@ def get_fwd_dumped_config(fwd_kernel, q, k, v, scale, other_buffers=None):
         k (fx.Node): Key FX node with tensor metadata.
         v (fx.Node): Value FX node with tensor metadata.
         scale (float): Attention scale passed to the kernel configuration.
-        other_buffers (Sequence[fx.Node | torch.Tensor], optional): Captured buffers appended to
-            kernel arguments. Defaults to ``None``.
 
     Returns:
         tuple: Four elements containing backend configuration text, operand-output aliases,
             ``(dtype, shape)`` output specifications, and the logical Neuron core count
             (``0`` when the key batch size is odd).
     """
-    if other_buffers is None:
-        other_buffers = []
     kernel_idx = fwd_kernel.kernel_idx
     kernel = kernel_registry.get_kernel(kernel_idx)
     q_meta = torch.empty(q.meta["val"].shape, dtype=q.meta["val"].dtype, device="meta")
@@ -567,9 +538,6 @@ def get_fwd_dumped_config(fwd_kernel, q, k, v, scale, other_buffers=None):
     arg_names = list(sig.parameters.keys())
     # Build args dict matching the kernel's parameter order
     positional_values = [q_meta, k_meta, v_meta, scale]
-    for buf in other_buffers:
-        buf_val = buf.meta["val"] if hasattr(buf, "meta") else buf
-        positional_values.append(torch.empty(buf_val.shape, dtype=buf_val.dtype, device="meta"))
     meta_args = dict(zip(arg_names, positional_values))  # noqa: B905
 
     dconfig = get_config(kernel[lnc] if lnc else kernel, **meta_args)
@@ -582,7 +550,7 @@ def get_fwd_dumped_config(fwd_kernel, q, k, v, scale, other_buffers=None):
     )
 
 
-def get_bwd_dumped_config(bwd_kernel, q, k, v, o, dy, lse, scale, other_buffers=None, dlse=None):
+def get_bwd_dumped_config(bwd_kernel, q, k, v, o, dy, lse, scale, dlse=None):
     """Build the dumped configuration for a backward NKI attention kernel.
 
     Args:
@@ -594,18 +562,14 @@ def get_bwd_dumped_config(bwd_kernel, q, k, v, o, dy, lse, scale, other_buffers=
         dy (fx.Node): Output-gradient FX node with tensor metadata.
         lse (fx.Node): Log-sum-exp FX node with tensor metadata.
         scale (float): Softmax scale supplied when the kernel accepts it.
-        other_buffers (Sequence[fx.Node | torch.Tensor], optional): Captured buffers appended to
-            kernel arguments. Defaults to ``None``.
-        dlse (fx.Node, optional): Log-sum-exp gradient appended before captured buffers.
-            Defaults to ``None``.
+        dlse (fx.Node, optional): Log-sum-exp gradient appended after ``lse``. Defaults to
+            ``None``.
 
     Returns:
         tuple: Four elements containing backend configuration text, operand-output aliases,
             ``(dtype, shape)`` output specifications, and the logical Neuron core count
             (``0`` when the key batch size is odd).
     """
-    if other_buffers is None:
-        other_buffers = []
     kernel_idx = bwd_kernel.kernel_idx
     kernel = kernel_registry.get_kernel(kernel_idx)
     q_meta = torch.empty(q.meta["val"].shape, dtype=q.meta["val"].dtype, device="meta")
@@ -626,9 +590,6 @@ def get_bwd_dumped_config(bwd_kernel, q, k, v, o, dy, lse, scale, other_buffers=
         positional_values.append(
             torch.empty(dlse.meta["val"].shape, dtype=dlse.meta["val"].dtype, device="meta")
         )
-    for buf in other_buffers:
-        buf_val = buf.meta["val"] if hasattr(buf, "meta") else buf
-        positional_values.append(torch.empty(buf_val.shape, dtype=buf_val.dtype, device="meta"))
     meta_args = dict(zip(arg_names, positional_values))  # noqa: B905
     # Add softmax_scale if it's a recognized parameter
     if "softmax_scale" in arg_names:
@@ -650,16 +611,15 @@ class FlexAttentionNKILowering(NeuronFXPass):
     Args:
         state (NeuronFXPassState, optional): Shared FX-pass state used for artifact dumping.
             Defaults to ``None``.
-        static_tile_elimination (bool, optional): Whether to classify and eliminate static mask
-            tiles. Defaults to ``True``.
     """
 
-    def __init__(self, state: NeuronFXPassState | None = None, static_tile_elimination=True):
+    runs_on_region_bodies = True
+
+    def __init__(self, state: NeuronFXPassState | None = None):
         super().__init__(state)
         self.tile_shape = [128, 128]
-        self.static_tile_elimination = static_tile_elimination
-        # Tile info built by the cost estimate, keyed by node name. Host replay of the
-        # mask_mod is expensive, so the rewrite reuses it.
+        # Tile info (None when the kernels cannot use the mask), keyed by node name. Host
+        # replay of the mask_mod is expensive, so each node replays it once.
         self._tile_info = {}
 
     @property
@@ -672,62 +632,29 @@ class FlexAttentionNKILowering(NeuronFXPass):
         return "flex_attention_nki_lowering"
 
     @staticmethod
-    def _build_extra_buffer_args(score_mod_other_buffers, mask_mod_other_buffers):
-        """Build the deduplicated (nodes, names) for the captured free-variable
-        buffers passed as extra kernel args.
-
-        Names follow the score-then-mask ordering used by the dumped config
-        (``other_buf_0..`` for score, continuing for mask). Dedup is by FX node
-        identity so a buffer captured by both score_mod and mask_mod is passed
-        once.
-        """
-        extra_buf_nodes = []
-        extra_buf_names = []
-        seen_bufs = set()
-        for i, buf in enumerate(score_mod_other_buffers):
-            if id(buf) not in seen_bufs:
-                extra_buf_nodes.append(buf)
-                extra_buf_names.append(f"other_buf_{i}")
-                seen_bufs.add(id(buf))
-        for i, buf in enumerate(mask_mod_other_buffers):
-            if id(buf) not in seen_bufs:
-                extra_buf_nodes.append(buf)
-                extra_buf_names.append(f"other_buf_{len(score_mod_other_buffers) + i}")
-                seen_bufs.add(id(buf))
-        return extra_buf_nodes, extra_buf_names
-
-    @staticmethod
-    def _get_other_buffer_specs(other_buffers):
-        """Extract (name, dtype, shape) specs for free variable buffers.
-
-        Shape is the captured tensor's actual shape (e.g. [1024] for
-        document_mask's document_id) — needed by the index lowering to emit
-        a correct reshape, since the placeholder NKIArray it sees is fixed
-        to tile_shape (128, 128) regardless of capture rank.
-        """
-        specs = []
-        for i, buf in enumerate(other_buffers):
-            if hasattr(buf, "meta") and "val" in buf.meta:
-                v = buf.meta["val"]
-                specs.append((f"other_buf_{i}", v.dtype, tuple(v.shape)))
-        return specs
+    def _captures_tensors(node: fx.Node, buffer_args: tuple) -> bool:
+        """Return True, and log the reason, when score_mod or mask_mod captures a tensor."""
+        if not any(buffer_args):
+            return False
+        logger.info(
+            f"The score_mod or mask_mod of {node.name} captures a tensor. The NKI kernel does "
+            "not take captured tensors. The pass leaves the node for FlexAttentionLegalization."
+        )
+        return True
 
     def _apply_compile_budget(self, gm: fx.GraphModule, node: fx.Node, backward: bool):
         """Estimate the compile cost of one flex_attention node and apply the compile budget.
 
-        Returns (tile_info_entry, bail). tile_info_entry is the
-        (use_static_tile_elimination, tile_info) pair that the rewrite reuses, or None
-        when this method could not build it. bail is True when the budget stops the NKI
-        lowering of the whole graph.
+        Returns (tile_info, bail). tile_info is the tile classification that the rewrite
+        reuses, or None when this method could not build it. bail is True when the budget
+        stops the NKI lowering of the whole graph.
 
         Both directions share the same estimate.
         """
         direction = "backward" if backward else "forward"
         # The backward HOP inserts out, logsumexp, grad_out and grad_logsumexp before the
         # score_mod and a joint_graph after it, so every later argument shifts.
-        score_mod_idx, block_mask_idx, mask_buffers_idx, min_args = (
-            (7, 9, 13, 11) if backward else (3, 4, 8, 9)
-        )
+        score_mod_idx, block_mask_idx, min_args = (7, 9, 11) if backward else (3, 4, 9)
         if len(node.args) < min_args:
             # The rewrite reports the unexpected argument count and skips the node.
             return None, False
@@ -746,22 +673,11 @@ class FlexAttentionNKILowering(NeuronFXPass):
             return None, False
         self.tile_shape = [q_block_size, kv_block_size]
 
-        mask_mod_other_buffers = ()
-        if _getenv_bool("TORCH_NEURONX_ENABLE_NKI_FREE_VAR", False) and (
-            len(node.args) > mask_buffers_idx
-        ):
-            mask_mod_other_buffers = node.args[mask_buffers_idx]
-
         batch, q_heads = q_shape[:2]
-        use_static_tile_elimination, tile_info = self._maybe_build_tile_info(
-            gm, node, getattr(gm, block_mask_node[-1].target, None), mask_mod_other_buffers
-        )
+        tile_info = self._maybe_build_tile_info(node, getattr(gm, block_mask_node[-1].target, None))
         if tile_info is None:
-            logger.info(
-                f"Flex attention NKI {direction} compile cost for {node.name} is unknown, "
-                f"because the pass has no tile types. {_COMPILE_BUDGET_ENV} does not apply."
-            )
-            return (use_static_tile_elimination, tile_info), False
+            # The rewrite declines the node, so the budget does not apply.
+            return None, False
 
         estimate = _estimate_compile_cost(tile_info["qk_tile_types"], batch, q_heads, has_score_mod)
         logger.info(
@@ -781,28 +697,32 @@ class FlexAttentionNKILowering(NeuronFXPass):
                     f"{unsupported}. The pass keeps the NKI lowering and accepts the slow "
                     "compilation."
                 )
-                return (use_static_tile_elimination, tile_info), False
+                return tile_info, False
             logger.info(
                 f"The estimated {direction} compile time {estimate.est_seconds:.1f} s is more "
                 f"than {_COMPILE_BUDGET_ENV}={budget_s} s. The pass leaves the flex_attention "
                 "operators for FlexAttentionLegalization to decompose."
             )
             return None, True
-        return (use_static_tile_elimination, tile_info), False
+        return tile_info, False
 
-    def _maybe_build_tile_info(self, gm, node, fwd_mask_module, mask_mod_other_buffers, label=""):
-        """Return (use_static_tile_elimination, tile_info).
+    def _maybe_build_tile_info(self, node, fwd_mask_module, label=""):
+        """Return the tile classification of the mask_mod, or None when the kernels cannot use it.
 
-        Returns (True, tile_info) when static-tile-elimination is enabled and the
-        mask_mod can be replayed on host to classify tiles. Returns (False, None)
-        when STE is disabled, when mask_mod captures runtime placeholders (host
-        replay can't resolve them), or when host replay otherwise fails.
+        That is when the mask_mod reads b or h, or when the host cannot replay it. The kernels need
+        the classification. A node without one goes to FlexAttentionLegalization.
         """
-        if not self.static_tile_elimination:
-            return False, None
+        if node.name in self._tile_info:
+            return self._tile_info[node.name]
         q_shape, k_shape, v_shape = (arg.meta["val"].shape for arg in node.args[:3])
+        if _mask_mod_varies_with_batch_or_head(fwd_mask_module, *q_shape[:2]):
+            logger.debug(
+                f"{label}The mask_mod of {node.name} reads its batch or head index. The pass "
+                "leaves the node for FlexAttentionLegalization."
+            )
+            self._tile_info[node.name] = None
+            return None
         try:
-            extra_mask_buffers = _resolve_other_buffers(gm, mask_mod_other_buffers)
             tile_info = _generate_tile_types(
                 fwd_mask_module,
                 q_shape[-2],
@@ -810,19 +730,43 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 self.tile_shape[1],
                 q_shape[-1],
                 v_shape[-1],
-                extra_buffers=extra_mask_buffers,
             )
             logger.debug(
                 f"{label}Generated tile info: "
                 f"unique_masks={tile_info['num_unique_masks']}, "
                 f"max_large_tiles={tile_info['max_large_tiles_needed']}"
             )
-            return True, tile_info
         except RuntimeError as e:
             logger.info(
-                f"{label}Skipping static-tile-elimination ({e}); " "using runtime-mask kernel path."
+                f"{label}The host cannot replay the mask_mod of {node.name} ({e}). The pass "
+                "leaves the node for FlexAttentionLegalization."
             )
-            return False, None
+            tile_info = None
+        self._tile_info[node.name] = tile_info
+        return tile_info
+
+    @staticmethod
+    def _check_decomposition_takes_batch_or_head_mask(
+        node, fwd_mask_module, backward, has_score_mod
+    ):
+        """Raise when the mask_mod reads b or h and the decomposition cannot take the node.
+
+        The kernels apply the tile types of b = h = 0 to every (b, h) pair, so this node has no
+        correct lowering.
+        """
+        if not _mask_mod_varies_with_batch_or_head(
+            fwd_mask_module, *node.args[0].meta["val"].shape[:2]
+        ):
+            return
+        unsupported = decomposition_unsupported_reason(node, backward, has_score_mod)
+        if unsupported is not None:
+            raise NotImplementedError(
+                f"The mask_mod of {node.name} reads its batch or head index. The NKI flex "
+                "attention kernel cannot use such a mask_mod, and FlexAttentionLegalization "
+                f"cannot decompose {node.name}, because {unsupported.rstrip('.')}. Make the "
+                "mask_mod independent of b and h, or change the inputs so that the "
+                "decomposition can take them."
+            )
 
     def _render_fwd_kernel_template(
         self,
@@ -830,14 +774,9 @@ class FlexAttentionNKILowering(NeuronFXPass):
         tile_shape,
         fwd_score_module,
         fwd_mask_module,
-        score_mod_other_buffers=(),
-        mask_mod_other_buffers=(),
-        tile_info=None,
-        static_tile_elimination=None,
+        tile_info,
         nheads_q=None,
     ):
-        if static_tile_elimination is None:
-            static_tile_elimination = self.static_tile_elimination
         input_score = [
             ("score", kernel_rendering.SCORE_TILE_DTYPE),
             ("b", torch.int32),
@@ -851,25 +790,10 @@ class FlexAttentionNKILowering(NeuronFXPass):
             ("q_idx", torch.int32),
             ("kv_idx", torch.int32),
         ]
-        score_buf_specs = self._get_other_buffer_specs(score_mod_other_buffers)
-        mask_buf_specs = self._get_other_buffer_specs(mask_mod_other_buffers)
-        input_score.extend(score_buf_specs)
-        input_mask.extend(mask_buf_specs)
-
         score_graph_lowering = generate_graph_lowering(fwd_score_module, input_score, tile_shape)
         mask_graph_lowering = generate_graph_lowering(fwd_mask_module, input_mask, tile_shape)
 
         is_identity_score_mod = _is_identity_score_mod(fwd_score_module)
-
-        # Build extra buffer arg names for template rendering
-        score_extra_names = [s[0] for s in score_buf_specs]
-        mask_extra_names = [s[0] for s in mask_buf_specs]
-        all_extra_names = []
-        seen = set()
-        for name in score_extra_names + mask_extra_names:
-            if name not in seen:
-                all_extra_names.append(name)
-                seen.add(name)
 
         def render_score_function(score, b, h, q_idx, kv_idx, prefix):
             """Render the lowered forward score function.
@@ -894,8 +818,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 "kv_idx": kv_idx,
                 "prefix": prefix,
             }
-            for name in score_extra_names:
-                render_kwargs[name] = name
             return jinja_env.from_string(body_template).render(**render_kwargs)
 
         score_buffer_initializer = functools.partial(
@@ -924,8 +846,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 "kv_idx": kv_idx,
                 "prefix": prefix,
             }
-            for name in mask_extra_names:
-                render_kwargs[name] = name
             return jinja_env.from_string(body_template).render(**render_kwargs)
 
         mask_buffer_initializer = functools.partial(
@@ -943,7 +863,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
         ti = tile_info or {}
         return template.render(
             k_tile_size=self.tile_shape[1],
-            static_tile_elimination=static_tile_elimination,
             score_tile_dtype=kernel_rendering.nl_dtype_name(kernel_rendering.SCORE_TILE_DTYPE),
             qk_tile_types=ti.get("qk_tile_types"),
             pv_tile_types=ti.get("pv_tile_types"),
@@ -960,9 +879,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
             score_buffer_initializer=score_buffer_initializer,
             mask_buffer_allocator=mask_buffer_allocator,
             mask_buffer_initializer=mask_buffer_initializer,
-            score_extra_names=score_extra_names,
-            mask_extra_names=mask_extra_names,
-            all_extra_names=all_extra_names,
             nheads_q=nheads_q,
             is_identity_score_mod=is_identity_score_mod,
         )
@@ -973,14 +889,9 @@ class FlexAttentionNKILowering(NeuronFXPass):
         fwd_score_module,
         fwd_mask_module,
         joint_mod_module,
-        score_mod_other_buffers=(),
-        mask_mod_other_buffers=(),
-        tile_info=None,
-        static_tile_elimination=None,
+        tile_info,
         has_grad_lse=False,
     ):
-        if static_tile_elimination is None:
-            static_tile_elimination = self.static_tile_elimination
         # score is the bwd kernel's pre_mod_scores tile for both score_mod and joint_mod.
         # grad_score_mod is softmax_dx_local, which is allocated in the kernel dtype
         # (kernel_dtype = q_ref.dtype), so it does follow the query dtype.
@@ -1005,13 +916,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
             ("kv_idx", torch.int32),
             ("grad_score_mod", query_dtype),
         ]
-        score_buf_specs = self._get_other_buffer_specs(score_mod_other_buffers)
-        mask_buf_specs = self._get_other_buffer_specs(mask_mod_other_buffers)
-        input_score.extend(score_buf_specs)
-        input_mask.extend(mask_buf_specs)
-        # joint_graph also receives the same free variable buffers as score_mod
-        input_joint.extend(score_buf_specs)
-
         score_graph_lowering = generate_graph_lowering(
             fwd_score_module, input_score, self.tile_shape
         )
@@ -1019,15 +923,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
         joint_graph_lowering = generate_graph_lowering(
             joint_mod_module, input_joint, self.tile_shape
         )
-
-        score_extra_names = [s[0] for s in score_buf_specs]
-        mask_extra_names = [s[0] for s in mask_buf_specs]
-        all_extra_names = []
-        seen = set()
-        for name in score_extra_names + mask_extra_names:
-            if name not in seen:
-                all_extra_names.append(name)
-                seen.add(name)
 
         def render_score_function(score, b, h, q_idx, kv_idx, prefix):
             """Render the lowered backward score function.
@@ -1052,8 +947,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 "kv_idx": kv_idx,
                 "prefix": prefix,
             }
-            for name in score_extra_names:
-                render_kwargs[name] = name
             return jinja_env.from_string(body_template).render(**render_kwargs)
 
         def render_mask_function(b, h, q_idx, kv_idx, prefix):
@@ -1077,8 +970,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 "kv_idx": kv_idx,
                 "prefix": prefix,
             }
-            for name in mask_extra_names:
-                render_kwargs[name] = name
             return jinja_env.from_string(body_template).render(**render_kwargs)
 
         def render_joint_function(score, b, h, q_idx, kv_idx, grad_score_mod, prefix):
@@ -1106,8 +997,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                 "grad_score_mod": grad_score_mod,
                 "prefix": prefix,
             }
-            for name in score_extra_names:
-                render_kwargs[name] = name
             return jinja_env.from_string(body_template).render(**render_kwargs)
 
         score_buffer_allocator = functools.partial(generate_buffer_allocator, score_graph_lowering)
@@ -1124,7 +1013,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
         ti = tile_info or {}
         return template.render(
             k_tile_size=self.tile_shape[1],
-            static_tile_elimination=static_tile_elimination,
             score_tile_dtype=kernel_rendering.nl_dtype_name(kernel_rendering.SCORE_TILE_DTYPE),
             qk_tile_types=ti.get("qk_tile_types"),
             pv_tile_types=ti.get("pv_tile_types"),
@@ -1140,9 +1028,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
             score_buffer_allocator=score_buffer_allocator,
             mask_buffer_allocator=mask_buffer_allocator,
             joint_buffer_allocator=joint_buffer_allocator,
-            score_extra_names=score_extra_names,
-            mask_extra_names=mask_extra_names,
-            all_extra_names=all_extra_names,
             has_grad_lse=has_grad_lse,
         )
 
@@ -1186,14 +1071,8 @@ class FlexAttentionNKILowering(NeuronFXPass):
         score_mod_node = node.args[3]
         block_mask_node = node.args[4]
         scale = node.args[5]
-        # Free variable buffers, gated by TORCH_NEURONX_ENABLE_NKI_FREE_VAR;
-        # empty tuples when disabled.
-        if _getenv_bool("TORCH_NEURONX_ENABLE_NKI_FREE_VAR", False):
-            score_mod_other_buffers = node.args[7] if len(node.args) > 7 else ()
-            mask_mod_other_buffers = node.args[8] if len(node.args) > 8 else ()
-        else:
-            score_mod_other_buffers = ()
-            mask_mod_other_buffers = ()
+        if self._captures_tensors(node, node.args[7:9]):
+            return False
 
         (
             _,  # q_length
@@ -1230,6 +1109,9 @@ class FlexAttentionNKILowering(NeuronFXPass):
         logger.debug(f"Found mask_mod in block_mask: {mask_fn_node}")
         fwd_mask_module = getattr(gm, mask_fn_node.target, None)
         logger.debug(f"{fwd_mask_module.code}")
+        self._check_decomposition_takes_batch_or_head_mask(
+            node, fwd_mask_module, backward=False, has_score_mod=False
+        )
 
         query_dtype = query.meta["val"].dtype
 
@@ -1243,21 +1125,15 @@ class FlexAttentionNKILowering(NeuronFXPass):
             # combined batch*heads dim into (b_idx, h_idx) for score_mod/mask_mod.
             nheads_q = query.meta["val"].shape[1]
 
-            if node.name in self._tile_info:
-                use_static_tile_elimination, tile_info = self._tile_info[node.name]
-            else:
-                use_static_tile_elimination, tile_info = self._maybe_build_tile_info(
-                    gm, node, fwd_mask_module, mask_mod_other_buffers
-                )
+            tile_info = self._maybe_build_tile_info(node, fwd_mask_module)
+            if tile_info is None:
+                return False
             rendered_kernel = self._render_fwd_kernel_template(
                 query_dtype,
                 self.tile_shape,
                 fwd_score_module,
                 fwd_mask_module,
-                score_mod_other_buffers=score_mod_other_buffers,
-                mask_mod_other_buffers=mask_mod_other_buffers,
                 tile_info=tile_info,
-                static_tile_elimination=use_static_tile_elimination,
                 nheads_q=nheads_q,
             )
             temp_module = save_and_import_kernel(
@@ -1312,10 +1188,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                     k,
                     v,
                     scale,
-                    other_buffers=list(score_mod_other_buffers) + list(mask_mod_other_buffers),
-                )
-                extra_buf_nodes, extra_buf_names = self._build_extra_buffer_args(
-                    score_mod_other_buffers, mask_mod_other_buffers
                 )
 
                 nki_kernel_args = {
@@ -1323,8 +1195,8 @@ class FlexAttentionNKILowering(NeuronFXPass):
                     "grid": [lnc] if lnc else [],
                     "backend_config": backend_config,
                     "operand_output_aliases": operand_output_aliases,
-                    "args": [q, k, v, *extra_buf_nodes],
-                    "arg_names": ("q", "k", "v", *extra_buf_names),
+                    "args": [q, k, v],
+                    "arg_names": ("q", "k", "v"),
                     "constant_args_key": -1,
                 }
                 nki_node = graph.call_function(nki_kernel_wrapper, args=(), kwargs=nki_kernel_args)
@@ -1458,13 +1330,8 @@ class FlexAttentionNKILowering(NeuronFXPass):
         joint_mod_node = node.args[8]
         block_mask_node = node.args[9]
         scale = node.args[10]
-        # Free variable buffers (gated by TORCH_NEURONX_ENABLE_NKI_FREE_VAR).
-        if _getenv_bool("TORCH_NEURONX_ENABLE_NKI_FREE_VAR", False):
-            score_mod_other_buffers = node.args[12] if len(node.args) > 12 else ()
-            mask_mod_other_buffers = node.args[13] if len(node.args) > 13 else ()
-        else:
-            score_mod_other_buffers = ()
-            mask_mod_other_buffers = ()
+        if self._captures_tensors(node, node.args[12:14]):
+            return False
 
         q_shape = query.meta["val"].shape  # [bs, nheads, seqlen_q, d_head_qk]
         k_shape = key.meta["val"].shape  # [bs, nheads_kv, seqlen_k, d_head_qk]
@@ -1515,24 +1382,24 @@ class FlexAttentionNKILowering(NeuronFXPass):
             f"\n mask_mod={fwd_mask_module.code},"
             f"\n joint_mod={joint_mod_module.code}"
         )
+        self._check_decomposition_takes_batch_or_head_mask(
+            node,
+            fwd_mask_module,
+            backward=True,
+            has_score_mod=not _is_identity_score_mod(fwd_score_module),
+        )
 
         try:
-            if node.name in self._tile_info:
-                use_static_tile_elimination, tile_info = self._tile_info[node.name]
-            else:
-                use_static_tile_elimination, tile_info = self._maybe_build_tile_info(
-                    gm, node, fwd_mask_module, mask_mod_other_buffers, label="BWD: "
-                )
+            tile_info = self._maybe_build_tile_info(node, fwd_mask_module, label="BWD: ")
+            if tile_info is None:
+                return False
             has_grad_lse = isinstance(grad_logsumexp, fx.Node)
             rendered_kernel = self._render_bwd_kernel_template(
                 query_dtype,
                 fwd_score_module,
                 fwd_mask_module,
                 joint_mod_module,
-                score_mod_other_buffers=score_mod_other_buffers,
-                mask_mod_other_buffers=mask_mod_other_buffers,
                 tile_info=tile_info,
-                static_tile_elimination=use_static_tile_elimination,
                 has_grad_lse=has_grad_lse,
             )
             temp_module = save_and_import_kernel(
@@ -1588,11 +1455,7 @@ class FlexAttentionNKILowering(NeuronFXPass):
                     dy,
                     lse_transposed,
                     scale,
-                    other_buffers=list(score_mod_other_buffers) + list(mask_mod_other_buffers),
                     dlse=grad_lse_transposed,
-                )
-                extra_buf_nodes, extra_buf_names = self._build_extra_buffer_args(
-                    score_mod_other_buffers, mask_mod_other_buffers
                 )
                 grad_lse_args = [grad_lse_transposed] if has_grad_lse else []
                 grad_lse_names = ("dlse",) if has_grad_lse else ()
@@ -1602,7 +1465,7 @@ class FlexAttentionNKILowering(NeuronFXPass):
                     "grid": [lnc] if lnc else [],
                     "backend_config": backend_config,
                     "operand_output_aliases": operand_output_aliases,
-                    "args": [q, k, v, o, dy, lse_transposed, *grad_lse_args, *extra_buf_nodes],
+                    "args": [q, k, v, o, dy, lse_transposed, *grad_lse_args],
                     "arg_names": (
                         "q",
                         "k",
@@ -1611,7 +1474,6 @@ class FlexAttentionNKILowering(NeuronFXPass):
                         "dy",
                         "lse",
                         *grad_lse_names,
-                        *extra_buf_names,
                     ),
                     "constant_args_key": -1,
                 }
@@ -1734,14 +1596,12 @@ class FlexAttentionNKILowering(NeuronFXPass):
             if not backward and not self._is_flex_attention_forward(node):
                 continue
             try:
-                tile_info_entry, bail = self._apply_compile_budget(gm, node, backward)
+                _, bail = self._apply_compile_budget(gm, node, backward)
             except Exception as e:
                 logger.debug(f"Failed to estimate the compile cost of {node.name}: {e}")
                 continue
             if bail:
                 return PassResult(gm, modified=False)
-            if tile_info_entry is not None:
-                self._tile_info[node.name] = tile_info_entry
 
         for node in graph.nodes:
             if self._is_flex_attention_forward(node):

@@ -10,6 +10,56 @@
 namespace torch_neuronx {
 namespace dispatch {
 
+torch::Tensor CastViaHost(const torch::Tensor& t, c10::ScalarType target_dtype) {
+  auto orig_device = t.device();
+  TORCH_NEURONX_DISPATCH_DEBUG("[CastViaHost] CPU round-trip via NRT", " from=", t.scalar_type(),
+                               " to=", target_dtype, " device=", orig_device.str());
+
+  // Use NRT helpers directly instead of .to() to avoid re-dispatching
+  // through aten::_to_copy.  Matches Python convert_for_neuron() which
+  // calls cast_policy.copy_neuron_to_cpu + cast_policy.copy_cpu_to_neuron.
+  //
+  // IMPORTANT: Do NOT call t.contiguous() here — it dispatches through
+  // DispatchContiguousImpl → DowncastArgs → NeuronSafeCast → infinite
+  // recursion for non-contiguous int64 tensors.  Instead, copy the full
+  // storage to CPU via NRT and restride on the CPU side (same pattern as
+  // NeuronToContiguousCPU in NeuronDispatcher.cpp).
+  torch::Tensor cpu_tmp;
+  if (t.is_contiguous()) {
+    cpu_tmp =
+        torch::empty(t.sizes(), torch::TensorOptions().dtype(t.scalar_type()).device(torch::kCPU));
+    utils::copy_neuron_to_cpu(t, cpu_tmp, /*non_blocking=*/false);
+  } else {
+    // Non-contiguous: copy full storage to CPU, restride there.
+    auto storage_bytes = t.storage().nbytes();
+    auto elem_size = t.element_size();
+    int64_t storage_numel = static_cast<int64_t>(storage_bytes / elem_size);
+
+    auto flat_neuron = t.as_strided({storage_numel}, {1}, 0);
+    auto flat_cpu = torch::empty({storage_numel},
+                                 torch::TensorOptions().dtype(t.scalar_type()).device(torch::kCPU));
+    utils::copy_neuron_to_cpu(flat_neuron, flat_cpu, /*non_blocking=*/false);
+
+    cpu_tmp =
+        flat_cpu.as_strided(t.sizes().vec(), t.strides().vec(), t.storage_offset()).contiguous();
+  }
+
+  // Dtype cast on CPU (cheap)
+  if (cpu_tmp.scalar_type() != target_dtype) {
+    cpu_tmp = cpu_tmp.to(target_dtype);
+  }
+  if (!cpu_tmp.is_contiguous()) {
+    cpu_tmp = cpu_tmp.contiguous();
+  }
+
+  // Upload back to Neuron
+  auto result = torch::empty(
+      cpu_tmp.sizes(), torch::TensorOptions().dtype(cpu_tmp.scalar_type()).device(orig_device));
+  utils::copy_cpu_to_neuron(cpu_tmp, result, /*non_blocking=*/false);
+  torch_neuronx::markFallbackLogged("aten::_to_copy");
+  return result;
+}
+
 torch::Tensor NeuronSafeCast(const torch::Tensor& t, c10::ScalarType target_dtype) {
   if (t.scalar_type() == target_dtype) {
     return t;
@@ -102,54 +152,7 @@ torch::Tensor NeuronSafeCast(const torch::Tensor& t, c10::ScalarType target_dtyp
   bool needs_cpu_roundtrip = t.is_privateuseone() && (is_64bit_src || is_64bit_dst);
 
   if (needs_cpu_roundtrip) {
-    auto orig_device = t.device();
-    TORCH_NEURONX_DISPATCH_DEBUG("[NeuronSafeCast] CPU round-trip via NRT",
-                                 " from=", t.scalar_type(), " to=", target_dtype,
-                                 " device=", orig_device.str());
-
-    // Use NRT helpers directly instead of .to() to avoid re-dispatching
-    // through aten::_to_copy.  Matches Python convert_for_neuron() which
-    // calls cast_policy.copy_neuron_to_cpu + cast_policy.copy_cpu_to_neuron.
-    //
-    // IMPORTANT: Do NOT call t.contiguous() here — it dispatches through
-    // DispatchContiguousImpl → DowncastArgs → NeuronSafeCast → infinite
-    // recursion for non-contiguous int64 tensors.  Instead, copy the full
-    // storage to CPU via NRT and restride on the CPU side (same pattern as
-    // NeuronToContiguousCPU in NeuronDispatcher.cpp).
-    torch::Tensor cpu_tmp;
-    if (t.is_contiguous()) {
-      cpu_tmp = torch::empty(t.sizes(),
-                             torch::TensorOptions().dtype(t.scalar_type()).device(torch::kCPU));
-      utils::copy_neuron_to_cpu(t, cpu_tmp, /*non_blocking=*/false);
-    } else {
-      // Non-contiguous: copy full storage to CPU, restride there.
-      auto storage_bytes = t.storage().nbytes();
-      auto elem_size = t.element_size();
-      int64_t storage_numel = static_cast<int64_t>(storage_bytes / elem_size);
-
-      auto flat_neuron = t.as_strided({storage_numel}, {1}, 0);
-      auto flat_cpu = torch::empty(
-          {storage_numel}, torch::TensorOptions().dtype(t.scalar_type()).device(torch::kCPU));
-      utils::copy_neuron_to_cpu(flat_neuron, flat_cpu, /*non_blocking=*/false);
-
-      cpu_tmp =
-          flat_cpu.as_strided(t.sizes().vec(), t.strides().vec(), t.storage_offset()).contiguous();
-    }
-
-    // Dtype cast on CPU (cheap)
-    if (cpu_tmp.scalar_type() != target_dtype) {
-      cpu_tmp = cpu_tmp.to(target_dtype);
-    }
-    if (!cpu_tmp.is_contiguous()) {
-      cpu_tmp = cpu_tmp.contiguous();
-    }
-
-    // Upload back to Neuron
-    auto result = torch::empty(
-        cpu_tmp.sizes(), torch::TensorOptions().dtype(cpu_tmp.scalar_type()).device(orig_device));
-    utils::copy_cpu_to_neuron(cpu_tmp, result, /*non_blocking=*/false);
-    torch_neuronx::markFallbackLogged("aten::_to_copy");
-    return result;
+    return CastViaHost(t, target_dtype);
   }
 
   return t.to(target_dtype);
@@ -222,6 +225,40 @@ void ResizeOutputWithWarning(torch::Tensor& out, c10::IntArrayRef target_shape) 
                "t.resize_(0).");
   }
   out.resize_(target_shape);
+}
+
+bool IsBroadcastInt64(const torch::Tensor& t) {
+  if (!t.defined() || t.scalar_type() != c10::ScalarType::Long || !t.is_privateuseone() ||
+      t.numel() == 0 || t.is_contiguous()) {
+    return false;
+  }
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    if (t.size(d) > 1 && t.stride(d) == 0) return true;
+  }
+  return false;
+}
+
+torch::Tensor BroadcastInt64Base(const torch::Tensor& t) {
+  auto sizes = t.sizes().vec();
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    if (t.stride(d) == 0) sizes[d] = 1;
+  }
+  auto base = t.as_strided(sizes, t.strides(), t.storage_offset());
+  if (base.is_contiguous()) return base;
+  auto phys = torch_neuronx::packed_int64::physical_view(base);
+  auto phys_contig = torch_neuronx::ops::contiguous_internal(phys, c10::MemoryFormat::Contiguous);
+  return torch_neuronx::packed_int64::logical_view(phys_contig);
+}
+
+void BindBroadcastInt64Bases(const std::vector<int>& positions,
+                             std::vector<torch::Tensor>& inputs) {
+  for (int i : positions) {
+    TORCH_CHECK(i >= 0 && static_cast<size_t>(i) < inputs.size() && IsBroadcastInt64(inputs[i]),
+                "[BindBroadcastInt64Bases] IR input ", i,
+                " needs a broadcast int64 base, but the bound input is not a broadcast int64 "
+                "tensor. Report this dispatcher bug.");
+    inputs[i] = BroadcastInt64Base(inputs[i]);
+  }
 }
 
 }  // namespace dispatch

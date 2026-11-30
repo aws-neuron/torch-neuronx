@@ -14,16 +14,27 @@ production compile path is C++.
 
 ## Contracts
 
-**NEFF cache has two tiers and normally coordinates compilers.** `CompilationCache`
+**NEFF cache has two tiers and coordinates compilers.** `CompilationCache`
 uses an in-memory check, a persistent-cache check, `FileLock`, and a post-lock
 persistent-cache check. It then compiles and uses an atomic write. Atomic writes
-prevent readers from seeing a partial NEFF.
+prevent readers from seeing a partial NEFF. The lock is taken only when a persistent
+cache exists. With `TORCH_NEURONX_NEFF_DISABLE_CACHE`, a waiter can read no result,
+so the lock would only serialize the processes.
 
-`TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT` controls the lock timeout. After this
-timeout, `FileLock` replaces the lock path without checking if the owner process is
-active. Two processes can compile the same key if a compile exceeds this timeout.
-Set the timeout above the longest expected compile. Keep the post-lock check and
-atomic write order.
+A waiter also checks the persistent cache after each unsuccessful `FileLock` try. The
+backoff cap is 1 s. The waiter reads a stored NEFF without the lock. If that read is not
+satisfactory, the waiter continues the wait and checks the cache again.
+
+`TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT` is the total time a waiter waits. `FileLockGuard`
+makes one acquisition, so the value is the time until the error. A waiter never unlinks
+the lock file, so two live processes can never lock different inodes. A dead holder frees
+the lock when the kernel closes its last file descriptor. `FileLock::Acquire()` moves to a
+replacement lock file on its own, so the wait needs no second acquisition. After the
+timeout, the waiter throws `LockTimeoutError`. The cache reports that error but stores no
+failed entry, so a later request for the same key can compile or read the published NEFF.
+Set the timeout above the longest expected compile. A holder has no time limit of its own,
+so a hung holder blocks a waiter for the whole timeout. Keep the post-lock check and atomic
+write order.
 
 **The persistent NEFF key is content-addressed.**
 `CompilationCacheKey::ComputePersistentKey` = `XXH3_128(hlo_bytes || 0xFF || compiler_config)`,
@@ -92,8 +103,8 @@ NEFF cache: stores StableHLO bytes + IO spec so AOTAutograd's
   inspect `neuronx-cc/{hash}/log-neuron-cc.txt`.
 - **Force recompile**: `TORCH_NEURONX_NEFF_DISABLE_CACHE=1`.
 - **Lock timeout**: `CompilationCache::GetLockPath` places each lock at
-  `{local_cache_dir}/locks/{persistent_cache_key}.lock`. On timeout,
-  `FileLock` deletes and recreates the lock path, then retries acquisition.
+  `{local_cache_dir}/locks/{persistent_cache_key}.lock`. On timeout, `FileLock`
+  closes its own descriptor and returns false. It leaves the lock file in place.
 - **Spurious cache miss**: the persistent key hashes the IR bytes and
   `BuildCompilerExtension()`. Compare the two across the runs: if the IR bytes match,
   a compiler flag, the platform, the LNC count, or the compiler version moved.

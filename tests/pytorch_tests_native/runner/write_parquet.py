@@ -41,6 +41,7 @@ from aggregate_upstream_results import (
     _calc_pass_rate,
     _file_from_row,
     _get_run_metadata,
+    _with_execution_mode,
 )
 from persistent_cache import CACHE_METRICS_FILE_NAME
 
@@ -87,23 +88,26 @@ _STATUS_FIELDS = (
 )
 
 
-def _component_for(test_file: str) -> str:
+def _component_for(test_file: str, artifact_label: str | None = None) -> str:
     """Map a test file path to its dashboard component bucket.
 
     Subdirectory tests (``dynamo/test_x.py``, ``distributed/test_y.py``,
     ``profiler/test_z.py``) collapse to their top-level directory. Root
     files split between 'aten_ops' (OpInfo-iterating files) and
     'aten_core' (everything else).
+    Overlap artifact labels select a separate component.
     """
     if test_file.startswith("dynamo/"):
-        return "dynamo"
-    if test_file.startswith("distributed/"):
-        return "distributed"
-    if test_file.startswith("profiler/"):
-        return "profiler"
-    if test_file in _ATEN_OPS_FILES:
-        return "aten_ops"
-    return "aten_core"
+        component = "dynamo"
+    elif test_file.startswith("distributed/"):
+        component = "distributed"
+    elif test_file.startswith("profiler/"):
+        component = "profiler"
+    elif test_file in _ATEN_OPS_FILES:
+        component = "aten_ops"
+    else:
+        component = "aten_core"
+    return _with_execution_mode(component, artifact_label)
 
 
 def _normalize_status(status: str) -> str:
@@ -122,7 +126,7 @@ def _component_aggregates(test_rows: list[dict]) -> dict[str, dict]:
     agg: dict[str, dict] = defaultdict(lambda: defaultdict(int))
     for row in test_rows:
         test_file = _file_from_row(row)
-        component = _component_for(test_file)
+        component = _component_for(test_file, row.get("artifact_label"))
         status = _normalize_status(row.get("status") or "unknown")
         agg[component][status] += 1
         with contextlib.suppress(TypeError, ValueError):
@@ -235,7 +239,9 @@ def _make_run_metrics_table(
     # Emit a row for every defined real component, even when the run
     # hit zero tests in that component. Stable schema across runs lets
     # Grafana panels assume the row exists.
-    for component in _COMPONENTS:
+    # Preserve default rows. Add overlap components only when reports contain them.
+    components = (*_COMPONENTS, *sorted(set(per_component) - set(_COMPONENTS)))
+    for component in components:
         if component == "overall":
             continue
         rows.append(
@@ -285,15 +291,13 @@ def _make_test_failures_table(
     failures = sorted(
         (r for r in test_rows if r.get("status") in FAILURE_STATUSES),
         key=lambda r: (
-            _component_for(_file_from_row(r)),
+            _component_for(_file_from_row(r), r.get("artifact_label")),
             r.get("test_id") or r.get("nodeid") or "",
         ),
     )
 
-    # ``test_id`` (full pytest nodeid: file::class::method) is the only
-    # test-identity column we store. File / class / method are derivable
-    # from it via string ops in the dashboard query; storing them
-    # separately just duplicates information and risks drift.
+    # The artifact label distinguishes execution modes without changes to test_id.
+    # File, class, and method remain derivable from test_id.
     schema = pa.schema(
         [
             ("commit_sha", pa.string()),
@@ -306,6 +310,7 @@ def _make_test_failures_table(
             ("status", pa.string()),
             ("failure_reason", pa.string()),
             ("duration_sec", pa.float64()),
+            ("artifact_label", pa.string()),
         ]
     )
 
@@ -323,11 +328,12 @@ def _make_test_failures_table(
         _append_run_metadata(columnar, metadata, run_timestamp)
         # ``component`` IS NOT derivable from test_id without re-running
         # the file→component mapping, so we keep it as its own column.
-        columnar["component"].append(_component_for(_file_from_row(row)))
+        columnar["component"].append(_component_for(_file_from_row(row), row.get("artifact_label")))
         columnar["test_id"].append(row.get("test_id") or row.get("nodeid") or "")
         columnar["status"].append(row.get("status") or "")
         columnar["failure_reason"].append(first_line)
         columnar["duration_sec"].append(duration)
+        columnar["artifact_label"].append(row.get("artifact_label"))
 
     return pa.table(columnar, schema=schema)
 
@@ -382,7 +388,7 @@ def _make_test_aggregated_table(
     rows = sorted(
         (r for r in test_rows if r.get("status") not in SKIPPED_STATUSES),
         key=lambda r: (
-            _component_for(_file_from_row(r)),
+            _component_for(_file_from_row(r), r.get("artifact_label")),
             r.get("test_id") or r.get("nodeid") or "",
         ),
     )
@@ -403,6 +409,7 @@ def _make_test_aggregated_table(
             ("failure_reason", pa.string()),
             ("error_signature", pa.string()),
             ("error_category", pa.string()),
+            ("artifact_label", pa.string()),
         ]
     )
 
@@ -419,7 +426,7 @@ def _make_test_aggregated_table(
         category = _normalize_signature(signature)
 
         _append_run_metadata(columnar, metadata, run_timestamp)
-        columnar["component"].append(_component_for(_file_from_row(row)))
+        columnar["component"].append(_component_for(_file_from_row(row), row.get("artifact_label")))
         columnar["test_id"].append(row.get("test_id") or row.get("nodeid") or "")
         columnar["test_class"].append(row.get("test_class") or "")
         columnar["test_method"].append(row.get("test_method") or "")
@@ -428,6 +435,7 @@ def _make_test_aggregated_table(
         columnar["failure_reason"].append(reason)
         columnar["error_signature"].append(signature)
         columnar["error_category"].append(category)
+        columnar["artifact_label"].append(row.get("artifact_label"))
 
     return pa.table(columnar, schema=schema)
 

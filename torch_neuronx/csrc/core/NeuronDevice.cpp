@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "utils/PlatformUtils.h"
+
 extern "C" {
 #include <nrt/nrt.h>
 }
@@ -244,7 +246,14 @@ bool get_vnc_memory_stats(int device_id, uint64_t* bytes_limit, uint64_t* bytes_
                                &out_size) != NRT_SUCCESS) {
     return false;
   }
-  if (bytes_limit) *bytes_limit = stats.bytes_limit;
+  // NRT reports bytes_limit for the platform default LNC, not the active one, so
+  // scale it. bytes_used is already per-active-vNC; do not scale it.
+  // Process constant: compute once, after the NRT query succeeds.
+  static const double vnc_hbm_limit_scale = at::neuron::utils::GetVncHbmLimitScale();
+  if (bytes_limit) {
+    *bytes_limit =
+        static_cast<uint64_t>(static_cast<double>(stats.bytes_limit) * vnc_hbm_limit_scale);
+  }
   if (bytes_used) *bytes_used = stats.bytes_used;
   return true;
 }

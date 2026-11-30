@@ -8,18 +8,40 @@
 namespace at::neuron {
 namespace {
 
+void RethrowIfSet(const std::exception_ptr& error) {
+  if (error) {
+    std::rethrow_exception(error);
+  }
+}
+
 void SynchronizeRecord(const std::shared_ptr<EventImpl>& record) {
-  if (!record->is_recorded.load(std::memory_order_acquire)) return;
+  if (!record->is_recorded.load(std::memory_order_acquire) && !record->get_error()) return;
+  std::exception_ptr error;
   try {
     std::unique_lock<std::mutex> lock(record->sync_mutex);
     record->sync_cv.wait(
         lock, [&record] { return record->is_completed.load(std::memory_order_acquire); });
+    error = record->error;
   } catch (const std::exception& e) {
     TORCH_CHECK(false, "Event synchronization failed: ", e.what());
   }
+  RethrowIfSet(error);
 }
 
 }  // namespace
+
+void EventImpl::complete_event_with_error(std::exception_ptr err) {
+  TORCH_CHECK(err, "The event error is empty. Pass an exception.");
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex);
+    if (is_completed.load(std::memory_order_relaxed)) {
+      return;
+    }
+    error = std::move(err);
+    is_completed.store(true, std::memory_order_release);
+  }
+  sync_cv.notify_all();
+}
 
 void NeuronEvent::record(const NeuronStream& stream) {
   const auto previous = get_impl();
@@ -45,12 +67,16 @@ void NeuronEvent::record(const NeuronStream& stream) {
   }
 }
 
-void NeuronEvent::block(const NeuronStream& stream) {
-  const auto captured = capture();
-  if (!captured.query()) stream.SubmitEventWait(captured);
-}
+void NeuronEvent::block(const NeuronStream& stream) { stream.wait_event(*this); }
 
-bool NeuronEvent::query() const { return get_impl()->query(); }
+bool NeuronEvent::query() const {
+  const auto record = get_impl();
+  if (!record->query()) {
+    return false;
+  }
+  RethrowIfSet(record->get_error());
+  return true;
+}
 
 void NeuronEvent::synchronize() const { SynchronizeRecord(get_impl()); }
 
@@ -58,6 +84,8 @@ float NeuronEvent::elapsed_time(const NeuronEvent& end_event) const {
   // Read the same records even if a public alias records either event again.
   const auto start = get_impl();
   const auto end = handle_ == end_event.handle_ ? start : end_event.get_impl();
+  RethrowIfSet(start->get_error());
+  RethrowIfSet(end->get_error());
   TORCH_CHECK(start->enable_timing, "Event was not created with timing enabled");
   TORCH_CHECK(end->enable_timing, "End event was not created with timing enabled");
   TORCH_CHECK(start->is_recorded.load(), "Event has not been recorded");

@@ -1027,6 +1027,93 @@ LogicalResult ConvertAtenOp<AtenWhereSelfOp>::matchAndRewrite(
   return success();
 }
 
+// AtenLgammaOp
+// chlo.lgamma uses a Lanczos sum. Near the roots x = 1 and x = 2 the terms are
+// about 5 and cancel to about 0, so the relative error is unbounded. On
+// [0.75, 2.5] use a Taylor series (Abramowitz and Stegun 6.1.33):
+//   lgamma(1 + e) = -gamma e + sum_{k>=2} (-1)^k zeta(k) e^k / k
+//   lgamma(2 + e) = (1 - gamma) e + sum_{k>=2} (-1)^k (zeta(k) - 1) e^k / k
+// Each series is proportional to e, so it keeps the relative accuracy. Do not
+// use log1p to get one series from the other: Neuron log1p is not accurate for
+// a small argument.
+template <>
+LogicalResult ConvertAtenOp<AtenLgammaOp>::matchAndRewrite(
+    AtenLgammaOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Location loc = op.getLoc();
+  auto outTy =
+      cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+  if (!isa<mlir::FloatType>(outTy.getElementType()))
+    return op.emitError(
+        "only result to be floating-point datatype legalization supported");
+
+  Value x = hlo::promoteType(rewriter, loc, adaptor.getSelf(),
+                             outTy.getElementType());
+  // Evaluate in at least f32. chlo.lgamma also upcasts internally.
+  bool upcast = outTy.getElementType().getIntOrFloatBitWidth() < 32;
+  if (upcast)
+    x = hlo::promoteType(rewriter, loc, x, rewriter.getF32Type());
+
+  Value lanczos = chlo::LgammaOp::create(rewriter, loc, x);
+
+  // Coefficients of e^1 ... e^16 for the series about 1 and about 2.
+  static constexpr double kCoeffsAboutOne[] = {
+      -5.77215664901532866e-01, 8.22467033424113203e-01,
+      -4.00685634386531264e-01, 2.70580808427784536e-01,
+      -2.07385551028674009e-01, 1.69557176997408188e-01,
+      -1.44049896768846108e-01, 1.25509669524743045e-01,
+      -1.11334265869564686e-01, 1.00099457512781820e-01,
+      -9.09540171458290414e-02, 8.33538405461090037e-02,
+      -7.69325164113521948e-02, 7.14329462953613298e-02,
+      -6.66687058824204648e-02, 6.25009551412130382e-02};
+  static constexpr double kCoeffsAboutTwo[] = {
+      4.22784335098467134e-01,  3.22467033424113218e-01,
+      -6.73523010531979355e-02, 2.05808084277845429e-02,
+      -7.38555102867398568e-03, 2.89051033074152336e-03,
+      -1.19275391170326102e-03, 5.09669524743042450e-04,
+      -2.23154758453579359e-04, 9.94575127818085310e-05,
+      -4.49262367381331420e-05, 2.05072127756706945e-05,
+      -9.43948827526839502e-06, 4.37486678990748733e-06,
+      -2.03921575380136619e-06, 9.55141213040741935e-07};
+  auto cst = [&](double v) {
+    return hlo::getConstantLike(rewriter, loc, v, x);
+  };
+  auto cmp = [&](Value a, double b, stablehlo::ComparisonDirection dir) {
+    return stablehlo::CompareOp::create(rewriter, loc, a, cst(b), dir);
+  };
+  auto series = [&](ArrayRef<double> coeffs, double center) {
+    Value e = stablehlo::SubtractOp::create(rewriter, loc, x, cst(center));
+    Value poly = cst(coeffs.back());
+    for (double c : llvm::reverse(coeffs.drop_back()))
+      poly = stablehlo::AddOp::create(
+          rewriter, loc, stablehlo::MulOp::create(rewriter, loc, poly, e),
+          cst(c));
+    return stablehlo::MulOp::create(rewriter, loc, poly, e);
+  };
+
+  // Use the series about 1 on [0.75, 1.25), about 2 on [1.25, 2.5].
+  Value aboveOne = cmp(x, 1.25, stablehlo::ComparisonDirection::GE);
+  Value nearRoot = stablehlo::SelectOp::create(rewriter, loc, aboveOne,
+                                               series(kCoeffsAboutTwo, 2.0),
+                                               series(kCoeffsAboutOne, 1.0));
+  // At x = 1 the series is -0.577 * (+0) = -0.0. Return +0.0 at both roots,
+  // as ATen does.
+  Value atRoot = stablehlo::OrOp::create(
+      rewriter, loc, cmp(x, 1.0, stablehlo::ComparisonDirection::EQ),
+      cmp(x, 2.0, stablehlo::ComparisonDirection::EQ));
+  nearRoot =
+      stablehlo::SelectOp::create(rewriter, loc, atRoot, cst(0.0), nearRoot);
+  Value inRange = stablehlo::AndOp::create(
+      rewriter, loc, cmp(x, 0.75, stablehlo::ComparisonDirection::GE),
+      cmp(x, 2.5, stablehlo::ComparisonDirection::LE));
+  Value result =
+      stablehlo::SelectOp::create(rewriter, loc, inRange, nearRoot, lanczos);
+  if (upcast)
+    result = hlo::promoteType(rewriter, loc, result, outTy.getElementType());
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
 // AtenBroadcastToOp
 template <>
 LogicalResult ConvertAtenOp<AtenBroadcastToOp>::matchAndRewrite(
@@ -1529,6 +1616,39 @@ LogicalResult ConvertAtenOp<AtenNextafterOp>::matchAndRewrite(
       hlo::promoteType(rewriter, op.getLoc(), adaptor.getOther(),
                        outTy.getElementType());
   rewriter.replaceOpWithNewOp<chlo::NextAfterOp>(op, outTy, lhs, rhs);
+  return success();
+}
+
+// AtenDigammaOp -> chlo::DigammaOp, but -1 / x at +-0 like ATen (chlo: NaN).
+// A divide, since neuronx-cc saturates -inf constants; fp16/bf16 run in fp32,
+// since their device divide by +-0 loses the sign of zero.
+template <>
+LogicalResult ConvertAtenOp<AtenDigammaOp>::matchAndRewrite(
+    AtenDigammaOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  auto outTy = cast<TensorType>(getTypeConverter()->convertType(op.getType()));
+  if (!isa<mlir::FloatType>(outTy.getElementType()))
+    return op.emitError(
+        "only result to be floating-point datatype legalization supported");
+  Location loc = op.getLoc();
+  Value x = hlo::promoteType(rewriter, loc, adaptor.getSelf(),
+                             outTy.getElementType());
+  Type elemTy = outTy.getElementType().getIntOrFloatBitWidth() < 32
+                    ? rewriter.getF32Type()
+                    : outTy.getElementType();
+  auto ty = cast<TensorType>(outTy.clone(elemTy));
+  x = hlo::promoteType(rewriter, loc, x, elemTy);
+  Value digamma = chlo::DigammaOp::create(rewriter, loc, ty, x);
+  Value zero = hlo::getConstantLike(rewriter, loc, 0.0, x);
+  Value minusOne = hlo::getConstantLike(rewriter, loc, -1.0, x);
+  Value isZero = stablehlo::CompareOp::create(
+      rewriter, loc, x, zero, stablehlo::ComparisonDirection::EQ);
+  Value atZero = stablehlo::DivOp::create(rewriter, loc, minusOne, x);
+  Value result =
+      stablehlo::SelectOp::create(rewriter, loc, ty, isZero, atZero, digamma);
+  if (ty != outTy)
+    result = stablehlo::ConvertOp::create(rewriter, loc, outTy, result);
+  rewriter.replaceOp(op, result);
   return success();
 }
 
@@ -3110,8 +3230,6 @@ void mlir::torch::torch_to_stablehlo::populateBasicOpPatternsAndLegality(
   INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenAtanhOp, chlo::AtanhOp);
   INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenErfcOp, chlo::ErfcOp);
   INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenErfinvOp, chlo::ErfInvOp);
-  INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenLgammaOp, chlo::LgammaOp);
-  INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenDigammaOp, chlo::DigammaOp);
   INSERT_UNARY_PROMOTE_TO_FP_PATTERN(AtenSpecial_i1eOp, chlo::BesselI1eOp);
 #undef INSERT_UNARY_PROMOTE_TO_FP_PATTERN
 
@@ -3202,6 +3320,7 @@ void mlir::torch::torch_to_stablehlo::populateBasicOpPatternsAndLegality(
   INSERT_ATENOP_PATTERN(AtenBroadcastToOp);
   INSERT_ATENOP_PATTERN(AtenPermuteOp);
   INSERT_ATENOP_PATTERN(AtenNextafterOp);
+  INSERT_ATENOP_PATTERN(AtenDigammaOp);
   INSERT_ATENOP_PATTERN(AtenSpecial_zetaOp);
 
   INSERT_ATENOP_PATTERN(ValueTensorLiteralOp);
@@ -3234,6 +3353,7 @@ void mlir::torch::torch_to_stablehlo::populateBasicOpPatternsAndLegality(
   INSERT_ATENOP_PATTERN(AtenSizeIntOp);
   INSERT_ATENOP_PATTERN(AtenToDtypeOp);
   INSERT_ATENOP_PATTERN(AtenWhereSelfOp);
+  INSERT_ATENOP_PATTERN(AtenLgammaOp);
 
   INSERT_ATENOP_PATTERN(AtenEmptyMemoryFormatOp);
   INSERT_ATENOP_PATTERN(AtenFillScalarOp);

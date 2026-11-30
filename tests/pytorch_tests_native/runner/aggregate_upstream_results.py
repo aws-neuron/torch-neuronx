@@ -33,6 +33,7 @@ from convert_reports import (
     apply_retry_outcomes,
     extract_test_data_from_json,
 )
+from pytorch_crcr_result import write_pytorch_crcr_result
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -69,6 +70,13 @@ def _artifact_label(json_file: str, results_dir: Path) -> str:
     return node_dir[len(prefix) :] if node_dir.startswith(prefix) else node_dir
 
 
+def _with_execution_mode(name: str, artifact_label: str | None) -> str:
+    """Keep overlap results separate without changes to canonical test IDs."""
+    if (artifact_label or "").endswith(("-collective-overlap", "-hostcc")):
+        return name.rstrip("/") + "-collective-overlap"
+    return name
+
+
 def _soft_fail_labels(config_path: Path | None = None) -> set[str]:
     """Matrix labels of suites flagged ``soft_fail`` in the distribution config.
 
@@ -87,15 +95,11 @@ def _soft_fail_labels(config_path: Path | None = None) -> set[str]:
     labels: set[str] = set()
     try:
         from distribution_config import expand_distribution_config
+        from execution_config import matrix_label
 
         cfg = _json.loads(Path(config_path).read_text())
-        for node in expand_distribution_config(cfg):
-            if not node.get("soft_fail"):
-                continue
-            label = node["items"][0].replace("/", "-").replace(".py", "")
-            if node.get("shard_id") is not None:
-                label += f"-shard{node['shard_id']}"
-            labels.add(label)
+        nodes = expand_distribution_config(cfg)
+        labels.update(matrix_label(node) for node in nodes if node.get("soft_fail"))
     except Exception as exc:
         logger.warning("Could not resolve soft-fail labels for report exclusion: %s", exc)
     return labels
@@ -339,6 +343,8 @@ def aggregate_summary(
             "file_durations": {},
             "group_stats": {},
             "group_durations": {},
+            "suite_stats": {},
+            "suite_durations": {},
             "total_stats": {},
             "failures_by_label": {},
             "excluded_report_count": excluded_report_count,
@@ -365,6 +371,8 @@ def aggregate_summary(
     file_durations = defaultdict(float)  # {file: total_duration}
     group_stats = defaultdict(lambda: defaultdict(int))  # {group: {status: count}}
     group_durations = defaultdict(float)  # {group: total_duration}
+    suite_stats = defaultdict(lambda: defaultdict(int))
+    suite_durations = defaultdict(float)
     all_statuses = set()
     all_test_rows = []
     failures_by_label: dict[str, int] = defaultdict(int)
@@ -381,21 +389,27 @@ def aggregate_summary(
             main_rows = apply_retry_outcomes(main_rows, retry_rows)
 
         for row in main_rows:
+            row["artifact_label"] = artifact_label
             cls = row.get("test_class") or "unknown"
             test_file = _file_from_row(row)
             group = _group_from_file(test_file)
+            cls = _with_execution_mode(cls, artifact_label)
+            test_file = _with_execution_mode(test_file, artifact_label)
+            group = _with_execution_mode(group, artifact_label)
             status = row.get("status") or "unknown"
             stats[cls][status] += 1
             if status in FAILURE_STATUSES:
                 failures_by_label[artifact_label] += 1
             file_stats[test_file][status] += 1
             group_stats[group][status] += 1
+            suite_stats[artifact_label][status] += 1
             all_statuses.add(status)
             with contextlib.suppress(ValueError):
                 duration = float(row.get("duration(sec)", 0))
                 durations[cls] += duration
                 file_durations[test_file] += duration
                 group_durations[group] += duration
+                suite_durations[artifact_label] += duration
             all_test_rows.append(row)
 
     # Create summary CSV with dynamic columns
@@ -430,6 +444,8 @@ def aggregate_summary(
         "file_durations": dict(file_durations),
         "group_stats": {g: dict(s) for g, s in group_stats.items()},
         "group_durations": dict(group_durations),
+        "suite_stats": {label: dict(s) for label, s in suite_stats.items()},
+        "suite_durations": dict(suite_durations),
         "total_stats": dict(total_stats),
         "failures_by_label": dict(failures_by_label),
         "excluded_report_count": excluded_report_count,
@@ -466,6 +482,7 @@ def write_all_tests_csv(test_rows: list, output_csv: Path) -> None:
         "duration(sec)",
         "failure_reason",
         "timestamp",
+        "artifact_label",
     ]
     rows = [r for r in test_rows if r.get("status") not in SKIPPED_STATUSES]
     output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -491,6 +508,7 @@ def write_skipped_csv(test_rows: list, output_csv: Path) -> int:
         "duration(sec)",
         "failure_reason",
         "timestamp",
+        "artifact_label",
     ]
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(output_csv, "w", newline="") as f:
@@ -529,6 +547,7 @@ def write_failures_only_csv(test_rows: list, output_csv: Path) -> int:
         "duration(sec)",
         "failure_reason",
         "timestamp",
+        "artifact_label",
     ]
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     # Always write the file (even when empty) so downstream consumers
@@ -564,6 +583,7 @@ def write_flaky_csv(test_rows: list, output_csv: Path) -> int:
         "duration(sec)",
         "failure_reason",
         "timestamp",
+        "artifact_label",
     ]
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(output_csv, "w", newline="") as f:
@@ -738,6 +758,7 @@ def main(argv: list | None = None) -> int:
     skipped_csv = results_dir / f"upstream_pytorch_skipped_{run_timestamp}.csv"
     metadata_csv = results_dir / f"upstream_pytorch_run_metadata_{run_timestamp}.csv"
     benchmark_jsonl = results_dir / "benchmark_results.jsonl"
+    pytorch_crcr_result = results_dir / "pytorch_crcr_result.json"
 
     # Parquet files for the dashboard pipeline are written into a
     # partitioned subdirectory whose layout mirrors the S3 prefix the
@@ -786,6 +807,7 @@ def main(argv: list | None = None) -> int:
 
     if not results_dir.exists():
         logger.error(f"Results directory not found: {results_dir}")
+        write_pytorch_crcr_result(pytorch_crcr_result, [], data_found=False)
         return 1
 
     soft_labels = _soft_fail_labels(args.dist_config)
@@ -794,10 +816,12 @@ def main(argv: list | None = None) -> int:
     if not result["test_rows"]:
         if result["excluded_report_count"]:
             logger.info("No reportable test data found. All reports came from soft-fail suites.")
+            write_pytorch_crcr_result(pytorch_crcr_result, [])
             exit_code, outputs = evaluate_gate(0, max_failures)
             emit_github_outputs(**outputs)
             return exit_code
         logger.warning("No test data found — skipping summary")
+        write_pytorch_crcr_result(pytorch_crcr_result, [], data_found=False)
         # Fail closed when gating: no data usually means the run broke.
         if max_failures is not None:
             logger.error(
@@ -811,6 +835,7 @@ def main(argv: list | None = None) -> int:
 
     write_all_tests_csv(result["test_rows"], all_tests_csv)
     failure_count = write_failures_only_csv(result["test_rows"], failures_csv)
+    write_pytorch_crcr_result(pytorch_crcr_result, result["test_rows"])
     write_flaky_csv(result["test_rows"], flaky_csv)
     write_skipped_csv(result["test_rows"], skipped_csv)
     write_run_metadata_csv(result, metadata_csv)

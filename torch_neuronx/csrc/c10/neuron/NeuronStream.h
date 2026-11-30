@@ -121,6 +121,10 @@ class NeuronStream {
   /// Create a new stream on a device
   static NeuronStream createStream(c10::DeviceIndex device_index = -1, int priority = 0);
 
+  /// Get the stream for RDMA P2P post ops on a device, with own FIFO.
+  /// Returns the default stream when streams are disabled.
+  static NeuronStream getP2PStream(c10::DeviceIndex device_index = -1);
+
   /// Submit an event signal primitive to this stream
   void SubmitEventSignal(const NeuronEvent& event) const;
 
@@ -150,6 +154,13 @@ c10::DeviceIndex current_device();
 /// Synchronize all streams on a device
 void synchronize(c10::DeviceIndex device_index = -1);
 
+/// Wait for work that completes off-stream, such as RDMA P2P, on a device. Only the
+/// user-facing device syncs call it. An internal sync can run before this rank enqueues the
+/// work that the peer's matching send needs. NeuronBackend installs the function.
+using OffStreamSyncFn = void (*)(c10::DeviceIndex device_index);
+void SetOffStreamSyncFn(OffStreamSyncFn fn);
+void synchronize_off_stream(c10::DeviceIndex device_index);
+
 /// Drain all streams on every visible device, swallowing any exceptions.
 /// Intended for teardown paths where there is no reasonable exception
 /// handler. This does NOT acquire the GIL. Callers that hold Python state
@@ -164,10 +175,13 @@ void SubmitOperationContext(const NeuronStream& stream,
                             std::unique_ptr<OperationContext> operation_context);
 
 /// Stream pool configuration
-constexpr int kStreamPoolSize = 1;
-// Non-default streams must match the number of hardware queues for collectives.
-static_assert(kStreamPoolSize == nrt::kCollectivesQueues,
-              "Stream pool size must match COLLECTIVES HW queue count");
+constexpr int kUserStreamPoolSize = 1;
+// User streams must match the number of hardware queues for collectives.
+static_assert(kUserStreamPoolSize == nrt::kCollectivesQueues,
+              "User stream pool size must match COLLECTIVES HW queue count");
+// One more slot for getP2PStream(). createStream() never returns it.
+constexpr int kP2PStreamPoolIndex = kUserStreamPoolSize;
+constexpr int kStreamPoolSize = kUserStreamPoolSize + 1;
 constexpr int kMaxDevices = 128;
 
 /// Initialize all stream pools (called by NeuronResourceManager)

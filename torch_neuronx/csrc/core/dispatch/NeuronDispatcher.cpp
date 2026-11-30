@@ -11,10 +11,13 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
@@ -25,6 +28,7 @@
 #include "torch_neuronx/csrc/core/NeuronOpsApi.h"
 #include "torch_neuronx/csrc/core/OperationContext.h"
 #include "torch_neuronx/csrc/core/cache/CacheKeyGenerator.h"
+#include "torch_neuronx/csrc/core/dispatch/DispatchCacheRecord.h"
 #include "torch_neuronx/csrc/core/dispatch/DispatchUtils.h"
 #include "torch_neuronx/csrc/core/dispatch/DtypeUtils.h"
 #include "torch_neuronx/csrc/core/dispatch/Int64Policy.h"
@@ -38,6 +42,7 @@
 #include "torch_neuronx/csrc/core/streams/StreamConfig.h"
 #include "torch_neuronx/csrc/core/utils/CopyUtils.h"
 #include "torch_neuronx/csrc/core/utils/DtypeCastVec.h"
+#include "torch_neuronx/csrc/core/utils/Environment.h"
 #include "torch_neuronx/csrc/core/utils/HostChain.h"
 #include "torch_neuronx/csrc/core/utils/PackedInt64Utils.h"
 #include "torch_neuronx/csrc/ops/InternalOps.h"
@@ -60,6 +65,39 @@ struct DispatchContextGuard {
     ctx_.attr("use_complex_decomposition") = py::bool_(false);
   }
 };
+
+// Returns global_version_hash() of this process, or an empty string when Python cannot
+// compute it. The first call takes the GIL, and the GIL serializes the computation. The
+// hash is never freed, because it lives for the process.
+static const std::string& VersionHash() {
+  static std::atomic<const std::string*> cached{nullptr};
+  if (const std::string* hash = cached.load(std::memory_order_acquire)) return *hash;
+
+  py::gil_scoped_acquire gil;
+  if (const std::string* hash = cached.load(std::memory_order_acquire)) return *hash;
+  std::string value;
+  try {
+    value = py::module_::import("torch_neuronx.utils")
+                .attr("global_version_hash")()
+                .cast<std::string>();
+  } catch (const py::error_already_set& e) {
+    TORCH_NEURONX_WARN("global_version_hash() failed. Dispatch records are off: ", e.what());
+  }
+  const auto* hash = new std::string(std::move(value));
+  cached.store(hash, std::memory_order_release);
+  return *hash;
+}
+
+// Persists the entry that a lowering produced. The caller holds the GIL, and this
+// releases it for the disk access.
+static void PersistEntry(const std::string& cache_key, DispatchCacheEntry& entry) {
+  if (!IsDispatchRecordStoreEnabled()) return;
+  const std::string& version_hash = VersionHash();
+  if (version_hash.empty()) return;
+
+  py::gil_scoped_release release;
+  StoreDispatchRecord(DispatchRecordName(cache_key, version_hash), entry);
+}
 
 // Flag: when set, ops that cannot run on Neuron raise an error instead of
 // falling back to CPU.  Used in multiple dispatch functions.
@@ -112,18 +150,32 @@ torch::Library& NeuronDispatcher::GetDispatchLib() {
 //  Registration
 // ═══════════════════════════════════════════════════════════════
 
+static bool HasMixedDeviceSlowPath(const std::string& op_name);  // defined below
+
 void NeuronDispatcher::RegisterOp(const std::string& op_name, py::object python_wrapper,
                                   py::object lower_func, std::vector<int64_t> static_argnums_vec,
                                   std::vector<std::string> static_argnames_vec, bool skip_cache,
-                                  py::object lowering_result_transform) {
+                                  py::object lowering_result_transform,
+                                  std::vector<std::string> cache_if_set_argnames_vec,
+                                  py::object broadcast_fn, py::object cpu_fallback_if,
+                                  py::object validate_inputs) {
   std::unordered_set<size_t> sa_set(static_argnums_vec.begin(), static_argnums_vec.end());
   std::unordered_set<std::string> sn_set(static_argnames_vec.begin(), static_argnames_vec.end());
+
+  std::unordered_set<std::string> cs_set(cache_if_set_argnames_vec.begin(),
+                                         cache_if_set_argnames_vec.end());
+  for (const auto& name : cs_set) {
+    TORCH_CHECK(skip_cache && sn_set.count(name), op_name, ": cache_if_set_argnames name '", name,
+                "' is not a static argname of a skip_cache op. Add it to static_argnames.");
+  }
 
   bool has_lower = !lower_func.is_none();
   auto reg = std::make_shared<OpRegistration>(OpRegistration{
       std::move(python_wrapper), std::move(lower_func), std::move(sa_set), std::move(sn_set),
-      skip_cache, has_lower, std::move(lowering_result_transform)});
+      skip_cache, has_lower, std::move(lowering_result_transform), std::move(cs_set),
+      std::move(broadcast_fn), std::move(cpu_fallback_if), std::move(validate_inputs)});
 
+  reg->has_mixed_device_slow_path = HasMixedDeviceSlowPath(op_name);
   op_registrations_[op_name] = reg;
 
   auto& lib = GetDispatchLib();
@@ -417,6 +469,10 @@ static bool IsCopyMlirDtypeSupported(c10::ScalarType dt) {
   return IsSupportedDtype(dt) && !c10::isComplexType(dt);
 }
 
+static bool IsNarrowIntDtype(c10::ScalarType dt) {
+  return dt == c10::ScalarType::Char || dt == c10::ScalarType::Byte || dt == c10::ScalarType::Short;
+}
+
 /// Dtype pair the MLIR aten::copy_ lowering can carry. int64 to or from a float
 /// needs all 64 bits, and the device convert keeps the low word only, so that
 /// pair stays on the CPU bounce.
@@ -594,16 +650,149 @@ static void RunNrtTensorCast(const at::Tensor& src, at::Tensor& dst) {
   torch_neuronx::utils::cast_neuron_to_neuron(src_prepared, dst);
 }
 
+// How the default-stream _to_copy converts a dtype pair on one device.
+// int8/uint8/int16 have no other on-device cast. The convert kernel takes
+// them natively (DowncastArgs keeps them for _to_copy): widening is exact,
+// and narrowing from int32 wraps like CPU, so these are one device kernel
+// instead of a CPU round trip. A narrow int narrows to a smaller one through
+// int32 (a direct int16 -> int8/uint8 convert does not wrap). A float source
+// keeps the CPU bounce: out-of-int32-range values convert to INT_MIN on CPU
+// but saturate on device, so the low bits would differ.
+struct ToCopyCastRoute {
+  bool int_or_bool;
+  bool narrow_int_narrow;
+  bool mlir_can_handle;
+};
+
+static ToCopyCastRoute GetToCopyCastRoute(c10::ScalarType src_dt, c10::ScalarType target_dt) {
+  ToCopyCastRoute route;
+  route.int_or_bool = src_dt == c10::ScalarType::Int || src_dt == c10::ScalarType::Bool;
+  // int8/uint8 -> int16 is a widening too, so it converts directly.
+  const bool narrow_to_int16 = target_dt == c10::ScalarType::Short &&
+                               (src_dt == c10::ScalarType::Char || src_dt == c10::ScalarType::Byte);
+  const bool narrow_int_widen =
+      IsNarrowInt(src_dt) && ((!IsNarrowInt(target_dt) && IsToCopyMlirDtypeSupported(target_dt) &&
+                               target_dt != c10::ScalarType::Long) ||
+                              narrow_to_int16);
+  route.narrow_int_narrow =
+      !narrow_to_int16 && IsNarrowInt(target_dt) && (route.int_or_bool || IsNarrowInt(src_dt));
+  route.mlir_can_handle =
+      (IsToCopyMlirDtypeSupported(src_dt) && IsToCopyMlirDtypeSupported(target_dt)) ||
+      narrow_int_widen || (route.narrow_int_narrow && route.int_or_bool);
+  return route;
+}
+
+/// Whether the default-stream _to_copy casts this pair on device rather than on the host.
+static bool ToCopyCastsOnDevice(c10::ScalarType src_dt, c10::ScalarType target_dt) {
+  if (src_dt == target_dt) return true;
+  if (UsePackedInt64() && (src_dt == c10::ScalarType::Long || target_dt == c10::ScalarType::Long)) {
+    return (target_dt == c10::ScalarType::Long && !c10::isFloatingType(src_dt)) ||
+           target_dt == c10::ScalarType::Int;
+  }
+  const auto route = GetToCopyCastRoute(src_dt, target_dt);
+  return route.mlir_can_handle || route.narrow_int_narrow;
+}
+
+/// Flat contiguous view from the first to the last element of `t`.
+static at::Tensor StorageSpan(const at::Tensor& t) {
+  int64_t span = 1;
+  for (int64_t d = 0; d < t.dim(); ++d) span += (t.size(d) - 1) * t.stride(d);
+  return t.as_strided({span}, {1}, t.storage_offset());
+}
+
+/// Copies `src` into `dst` when they are on different Neuron devices. The runtime
+/// has no copy between devices, so the bytes go through the host: one read of
+/// `src` and one write of `dst`. A dtype pair is cast on the source device when
+/// _to_copy casts it on device there, and on the host otherwise.
+static void CopyAcrossNeuronDevices(const at::Tensor& src, const at::Tensor& dst, bool non_blocking,
+                                    const std::string& op_name) {
+  TORCH_NEURONX_DISPATCH_DEBUG("[CopyAcrossNeuronDevices]", " op=", op_name,
+                               " src_device=", src.device(), " src_dtype=", src.scalar_type(),
+                               " dst_device=", dst.device(), " dst_dtype=", dst.scalar_type(),
+                               " non_blocking=", non_blocking);
+  torch_neuronx::markFallbackLogged(op_name + "[cross_device_host_bounce]");
+  if (dst.numel() == 0) return;
+
+  at::Tensor from = src;
+  if (from.scalar_type() != dst.scalar_type() &&
+      ToCopyCastsOnDevice(from.scalar_type(), dst.scalar_type())) {
+    from = from.to(dst.scalar_type());
+  }
+  at::Tensor from_physical = WithoutConjNeg(from);
+  const bool dense_dst = dst.is_non_overlapping_and_dense();
+  // A HostCC non-default stream does not lower a device copy of a strided source.
+  const bool device_restride = !IsNonDefaultStreamWithHostCC(from.device().index());
+  if (device_restride && dense_dst && from.scalar_type() == dst.scalar_type() &&
+      from.sizes() == dst.sizes() && from_physical.strides() != dst.strides() &&
+      IsCopyMlirDtypeSupported(dst.scalar_type())) {
+    // A device copy restrides faster than the host.
+    auto restrided = at::empty_strided(dst.sizes(), dst.strides(), from_physical.options());
+    restrided.copy_(from_physical);
+    from_physical = restrided;
+  }
+  // Read the span of `from`. Pack a view with gaps on its device first if one
+  // device copy can do it. Otherwise the host gathers from the span.
+  auto from_span = StorageSpan(from_physical);
+  if (device_restride && from_span.numel() > from.numel()) {
+    auto packed = at::empty(from.sizes(), from_physical.options());
+    const bool mlir_pack = IsCopyMlirDtypeSupported(packed.scalar_type());
+    if (mlir_pack || torch_neuronx::utils::IsNkiStridedCopyEligible(from_physical, packed)) {
+      if (mlir_pack) {
+        packed.copy_(from_physical);
+      } else {
+        torch_neuronx::utils::nki_copy_strided_neuron_to_neuron(from_physical, packed);
+      }
+      from_physical = packed;
+      from_span = StorageSpan(packed);
+    }
+  }
+  auto host_from_flat = at::empty({from_span.numel()}, from_physical.options().device(at::kCPU));
+  torch_neuronx::utils::copy_neuron_to_cpu(from_span, host_from_flat, /*non_blocking=*/false);
+  at::Tensor host_from = host_from_flat.as_strided(from.sizes(), from_physical.strides(), 0);
+  if (from.is_conj()) host_from = at::_conj(host_from);
+  if (from.is_neg()) host_from = at::_neg_view(host_from);
+
+  at::Tensor dst_physical = WithoutConjNeg(dst);
+  auto dst_span = StorageSpan(dst_physical);
+  at::Tensor host_dst_flat;
+  if (dense_dst && host_from.scalar_type() == dst.scalar_type() &&
+      host_from.sizes() == dst.sizes() && host_from.strides() == dst.strides() &&
+      host_from.is_conj() == dst.is_conj() && host_from.is_neg() == dst.is_neg()) {
+    host_dst_flat = host_from_flat;
+  } else {
+    host_dst_flat = at::empty({dst_span.numel()}, dst_physical.options().device(at::kCPU));
+    if (!dense_dst) {
+      // The write covers the gaps of a strided dst, so start from its current bytes.
+      torch_neuronx::utils::copy_neuron_to_cpu(dst_span, host_dst_flat, /*non_blocking=*/false);
+    }
+    at::Tensor host_dst = host_dst_flat.as_strided(dst.sizes(), dst.strides(), 0);
+    if (dst.is_conj()) host_dst = at::_conj(host_dst);
+    if (dst.is_neg()) host_dst = at::_neg_view(host_dst);
+    host_dst.copy_(host_from);
+  }
+  torch_neuronx::utils::copy_cpu_to_neuron(host_dst_flat, dst_span, non_blocking);
+}
+
 // ═══════════════════════════════════════════════════════════════
 //  aten::copy_ — CPU↔Neuron via NRT, Neuron→Neuron via MLIR or NRT
 // ═══════════════════════════════════════════════════════════════
 
 // Feature flag, read once. The env var is process-fixed, so when the feature is
 // off this is a single cached bool test on the hot path (no getenv, no GIL).
-static const bool kDynNkiEnabled = []() {
-  const char* env = std::getenv("TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS");
-  return env != nullptr && std::string(env) == "1";
-}();
+static const bool kDynNkiEnabled = IsDynamicNkiEnabled();
+
+// With the allow list on (unless TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST=0), only allow-listed ops
+// and shape-gated ops at a gated shape can get a dynamic kernel, so every other op skips the GIL
+// and the Python call.
+static bool DynNkiMayHandle(const std::string& lookup_name, const std::vector<c10::IValue>& args) {
+  const std::string_view name = DynNkiBaseName(lookup_name);
+  if (DynNkiListHas(kDynNkiAllowList, name) || DynNkiShapeGateMayHandle(name, args) ||
+      g_dyn_nki_unrestricted) {
+    return true;
+  }
+  const char* env = std::getenv("TORCH_NEURONX_DYNAMIC_NKI_ALLOW_LIST");
+  return env != nullptr && std::strcmp(env, "0") == 0;
+}
 
 // Dtypes the dynamic copy/cast kernels can move: adapter_utils._SUPPORTED_DTYPES plus
 // int32, which has no cast kernel but rides the strided kernel's passthrough variant.
@@ -678,6 +867,15 @@ void NeuronDispatcher::DispatchCopyImpl(const c10::OperatorHandle& op,
   bool src_is_neuron = src.is_privateuseone();
   bool dst_is_neuron = self_tensor.is_privateuseone();
 
+  if (src_is_neuron && dst_is_neuron && src.device().index() != self_tensor.device().index()) {
+    const bool async_write =
+        non_blocking || IsNonDefaultStreamWithHostCC(self_tensor.device().index());
+    CopyAcrossNeuronDevices(src, self_tensor, async_write, "aten::copy_");
+    logOperationExecuted("aten::copy_");
+    torch::jit::push(*stack, self_tensor);
+    return;
+  }
+
   // ── Dynamic-NKI pre-check ── runs first so the kernel's access pattern reads the
   // strided source directly; .contiguous() here would let the prologue bake the row count.
   if (kDynNkiEnabled && src_is_neuron && dst_is_neuron && !needs_broadcast &&
@@ -730,6 +928,7 @@ void NeuronDispatcher::DispatchCopyImpl(const c10::OperatorHandle& op,
 
   // ── Neuron → Neuron ──
   //   0. Complex          — via the interleaved real view, conj/neg on device
+  //   0.5. Narrow int     - same-dtype byte copy: NKI stride-S kernel or raw NRT
   //   1. MLIR pipeline    — contiguous dst, supported dtypes, default stream
   //   2. NRT on-device    — non-contiguous dst, same dtype, same shape
   //   2.5. Raw NRT N→N    — same dtype, contiguous src, non-default stream + hostCC
@@ -746,6 +945,28 @@ void NeuronDispatcher::DispatchCopyImpl(const c10::OperatorHandle& op,
       logOperationExecuted("aten::copy_");
       torch::jit::push(*stack, self_tensor);
       return;
+    }
+
+    // 0.5. MLIR rejects narrow ints, but a same-dtype copy only moves bytes.
+    if (IsNarrowIntDtype(src.scalar_type()) && src.scalar_type() == self_tensor.scalar_type() &&
+        !needs_broadcast && src.device().index() == self_tensor.device().index() && !src.is_neg() &&
+        !self_tensor.is_neg() && !src.storage().is_alias_of(self_tensor.storage())) {
+      // The NKI kernel is a NEFF, so it follows the MLIR rule for hostCC streams.
+      const bool strided = !IsNonDefaultStreamWithHostCC(self_tensor.device().index()) &&
+                           torch_neuronx::utils::IsNkiStridedCopyEligible(src, self_tensor);
+      if (strided || (self_tensor.is_contiguous() && src.is_contiguous())) {
+        if (strided) {
+          torch_neuronx::utils::nki_copy_strided_neuron_to_neuron(src, self_tensor);
+        } else {
+          torch_neuronx::utils::copy_neuron_to_neuron(src, self_tensor);
+        }
+        TORCH_NEURONX_DISPATCH_DEBUG("[DispatchCopy] narrow-int on device",
+                                     " dtype=", src.scalar_type(), " src_strides=", src.strides(),
+                                     " dst_strides=", self_tensor.strides());
+        logOperationExecuted("aten::copy_");
+        torch::jit::push(*stack, self_tensor);
+        return;
+      }
     }
 
     const bool is_non_default_hostcc = IsNonDefaultStreamWithHostCC(self_tensor.device().index());
@@ -1059,6 +1280,28 @@ void NeuronDispatcher::DispatchToCopyImpl(const c10::OperatorHandle& op,
     const bool same_dtype = (target_dtype == self_tensor.scalar_type());
     const bool same_index = (self_tensor.device().index() == target_device.index());
 
+    if (!same_index) {
+      std::vector<int64_t> strides;
+      if (preserve_fmt) {
+        strides = self_tensor.is_non_overlapping_and_dense()
+                      ? self_tensor.strides().vec()
+                      : at::infer_dense_strides(self_tensor.sizes(), self_tensor.strides());
+      } else {
+        strides = at::empty(self_tensor.sizes(),
+                            at::TensorOptions().device(at::kMeta).memory_format(*memory_format_opt))
+                      .strides()
+                      .vec();
+      }
+      auto result =
+          at::empty_strided(self_tensor.sizes(), strides,
+                            at::TensorOptions().dtype(target_dtype).device(target_device));
+      CopyAcrossNeuronDevices(self_tensor, result, non_blocking || is_non_default_hostcc,
+                              "aten::_to_copy");
+      logOperationExecuted("aten::_to_copy");
+      torch::jit::push(*stack, result);
+      return;
+    }
+
     // ── host-CC, non-default stream: preserved as-is ──
     // On a non-default stream with host-CC, MLIR lowering is disabled and these
     // copies have stream-specific (async) semantics. Keep the original behavior
@@ -1098,7 +1341,7 @@ void NeuronDispatcher::DispatchToCopyImpl(const c10::OperatorHandle& op,
     }
 
     // ── Dynamic-NKI pre-check ── same reason as DispatchCopyImpl.
-    if (kDynNkiEnabled && src_is_neuron && dst_is_neuron && same_index && preserve_fmt &&
+    if (kDynNkiEnabled && src_is_neuron && dst_is_neuron && preserve_fmt &&
         self_tensor.numel() > 0 && DynNkiCopyDtype(target_dtype) && !self_tensor.is_contiguous()) {
       TORCH_NEURONX_DISPATCH_DEBUG("[DispatchToCopy] dynamic-NKI pre-check",
                                    " src_shape=", self_tensor.sizes(),
@@ -1122,14 +1365,22 @@ void NeuronDispatcher::DispatchToCopyImpl(const c10::OperatorHandle& op,
     // `converted` can be non-contiguous. The same-dtype passthrough keeps self's
     // layout, and the MLIR lowering keeps the ATen output layout of a permuted
     // input. Phase 2 applies the requested memory_format.
-    const bool mlir_can_handle = IsToCopyMlirDtypeSupported(self_tensor.scalar_type()) &&
-                                 IsToCopyMlirDtypeSupported(target_dtype);
+    const auto src_dt = self_tensor.scalar_type();
+    const auto route = GetToCopyCastRoute(src_dt, target_dtype);
+    const bool int_or_bool = route.int_or_bool;
+    const bool narrow_int_narrow = route.narrow_int_narrow;
+    const bool mlir_can_handle = route.mlir_can_handle;
+    const bool narrow_via_int32 = narrow_int_narrow && IsNarrowInt(src_dt);
+    // neuronx-cc saturates a narrowing convert that is fused with the strided-input
+    // prologue for a non-dense source (expanded or sliced), so narrow from a
+    // contiguous copy. Dense permuted sources narrow correctly as they are.
+    const bool narrow_strided_int =
+        narrow_int_narrow && int_or_bool && !self_tensor.is_non_overlapping_and_dense();
     torch::Tensor converted;
     bool converted_contiguous = true;
 
-    if (packed_int64 && same_index &&
-        (target_dtype == c10::ScalarType::Long ||
-         self_tensor.scalar_type() == c10::ScalarType::Long)) {
+    if (packed_int64 && (target_dtype == c10::ScalarType::Long ||
+                         self_tensor.scalar_type() == c10::ScalarType::Long)) {
       // Packed int64 — bypass MLIR (it can't carry int64)
       TORCH_NEURONX_DISPATCH_DEBUG("[DispatchToCopy] N2N phase1 packed int64",
                                    " src_dtype=", self_tensor.scalar_type(),
@@ -1167,6 +1418,14 @@ void NeuronDispatcher::DispatchToCopyImpl(const c10::OperatorHandle& op,
       // into Phase 2.
       converted = self_tensor;
       converted_contiguous = self_tensor.is_contiguous();
+    } else if (narrow_strided_int) {
+      converted = self_tensor.contiguous().to(target_dtype);
+      converted_contiguous = converted.is_contiguous();
+    } else if (narrow_via_int32) {
+      // int16 -> int8/uint8 and int8 <-> uint8: widen to int32, then narrow.
+      // Both converts are exact or wrap like CPU.
+      converted = self_tensor.to(c10::ScalarType::Int).to(target_dtype);
+      converted_contiguous = converted.is_contiguous();
     } else if (mlir_can_handle) {
       // MLIR _to_copy. It ignores memory_format and returns the ATen output
       // layout, so Phase 2 applies the requested layout.
@@ -1453,7 +1712,7 @@ void NeuronDispatcher::DispatchForeachCopyImpl(const c10::OperatorHandle& op,
 static bool TryDynNkiDispatch(const c10::OperatorHandle& op, torch::jit::Stack* stack,
                               const std::string& lookup_name, const std::vector<c10::IValue>& args,
                               const c10::FunctionSchema& schema, const std::string& op_name) {
-  if (!kDynNkiEnabled) {
+  if (!kDynNkiEnabled || !DynNkiMayHandle(lookup_name, args)) {
     return false;
   }
   py::gil_scoped_acquire gil;
@@ -1489,9 +1748,113 @@ static bool TryDynNkiDispatch(const c10::OperatorHandle& op, torch::jit::Stack* 
   }
 }
 
+// Calls reg.broadcast_fn when a tensor argument has a broadcast dim, before
+// PreprocessArgs makes it dense. Returns true when the callback handled the op.
+static bool TryBroadcastDispatch(torch::jit::Stack* stack, const std::vector<c10::IValue>& args,
+                                 const c10::FunctionSchema& schema, const OpRegistration& reg,
+                                 const std::string& op_name) {
+  if (reg.broadcast_fn.is_none() || schema.is_mutable()) {
+    return false;
+  }
+  bool has_broadcast = false;
+  for (const auto& a : args) {
+    if (!a.isTensor() || !a.toTensor().defined()) continue;
+    const auto& t = a.toTensor();
+    for (int64_t d = 0; d < t.dim() && !has_broadcast; ++d) {
+      has_broadcast = t.stride(d) == 0 && t.size(d) > 1;
+    }
+    if (has_broadcast) break;
+  }
+  if (!has_broadcast) {
+    return false;
+  }
+  py::gil_scoped_acquire gil;
+  auto py = IValuesToPyArgsKwargs(args, schema);
+  py::object result = reg.broadcast_fn(*py.args, **py.kwargs);
+  if (result.is_none()) {
+    return false;
+  }
+  PushOutputsToStack(stack, {py::cast<torch::Tensor>(result)}, schema);
+  logOperationExecuted(op_name);
+  return true;
+}
+
 // ═══════════════════════════════════════════════════════════════
 //  Main Dispatch Pipeline
 // ═══════════════════════════════════════════════════════════════
+
+// True when the Tensor[] arguments hold tensors on more than one device, so the
+// call cannot run as one Neuron kernel.
+//
+// A CPU 0-dim tensor in a list the op only reads is a scalar operand when another
+// list holds a tensor on another device at the same position (the i-th elements
+// of a foreach op's lists go together): the dispatch path moves it to that device,
+// as CPU and CUDA do, so it does not count. Anywhere else it is a real CPU input or
+// destination and counts: with no partner (torch._foreach_mul([n, torch.tensor(3.)],
+// 2.) has a CPU result, torch.stack([n, torch.tensor(1.)]) a CPU input), with a CPU
+// partner, or in a list the op writes.
+static bool TensorListsSpanDevices(const c10::FunctionSchema& schema,
+                                   const std::vector<c10::IValue>& args) {
+  struct List {
+    c10::List<at::Tensor> tensors;
+    bool written;
+  };
+  std::vector<List> lists;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (!args[i].isTensorList()) continue;
+    const auto* alias = schema.arguments()[i].alias_info();
+    lists.push_back({args[i].toTensorList(), alias != nullptr && alias->isWrite()});
+  }
+  auto partner_on_other_device = [&lists](const List& own, size_t pos) {
+    for (const List& other : lists) {
+      if (&other == &own || pos >= other.tensors.size()) continue;
+      const at::Tensor t = other.tensors[pos];
+      if (t.defined() && !t.device().is_cpu()) return true;
+    }
+    return false;
+  };
+  c10::optional<c10::Device> device;
+  for (const List& list : lists) {
+    for (size_t pos = 0; pos < list.tensors.size(); ++pos) {
+      const at::Tensor t = list.tensors[pos];
+      if (!t.defined()) continue;
+      if (!list.written && t.device().is_cpu() && t.dim() == 0 &&
+          partner_on_other_device(list, pos)) {
+        continue;  // a scalar operand
+      }
+      if (!device) {
+        device = t.device();
+      } else if (t.device() != *device) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// True for an op whose Tensor[] arguments may span devices and that has a
+// per-tensor slow path for that case: a CompositeExplicitAutograd kernel, a
+// Tensor[] argument, and no Tensor[] out= argument. Fixed per op, so RegisterOp
+// computes it once. An out= list is left to the regular path, which raises when it
+// spans devices: the slow path would copy into each out tensor without a device
+// check (the CompositeExplicitAutograd .out wrappers only copy_).
+static bool HasMixedDeviceSlowPath(const std::string& op_name) {
+  const std::string qualified = op_name.rfind("aten::", 0) == 0 ? op_name : "aten::" + op_name;
+  const auto dot = qualified.find('.');
+  const std::string name = qualified.substr(0, dot);
+  const std::string overload = dot == std::string::npos ? "" : qualified.substr(dot + 1);
+  const auto op = c10::Dispatcher::singleton().findSchema({name, overload});
+  if (!op || !op->hasKernelForDispatchKey(c10::DispatchKey::CompositeExplicitAutograd)) {
+    return false;
+  }
+  bool has_list = false;
+  for (const auto& arg : op->schema().arguments()) {
+    if (!arg.type()->isSubtypeOf(*c10::ListType::ofTensors())) continue;
+    has_list = true;
+    if (arg.kwarg_only() && arg.alias_info() && arg.alias_info()->isWrite()) return false;
+  }
+  return has_list;
+}
 
 void NeuronDispatcher::DispatchImpl(const c10::OperatorHandle& op,
                                     c10::DispatchKeySet dispatch_keys, torch::jit::Stack* stack,
@@ -1514,6 +1877,23 @@ void NeuronDispatcher::DispatchImpl(const c10::OperatorHandle& op,
 
   TORCH_NEURONX_DISPATCH_DEBUG("[NeuronDispatcher::Dispatch] popped args", " op=", op_name,
                                " num_args=", num_args, " has_lower=", !reg.lower_func.is_none());
+
+  // A Tensor[] argument that spans devices cannot run as one Neuron kernel. When the
+  // op has a CompositeExplicitAutograd kernel (every foreach op does: it is the
+  // per-tensor slow path CUDA falls back to for such lists), run that kernel: it
+  // calls the regular op per element, which dispatches by that element's device.
+  // This applies to any op with such a kernel, not only foreach. An op without one
+  // (the fused optimizers, cat) continues below and raises a device error, though
+  // not always CUDA's message.
+  if (reg.has_mixed_device_slow_path && TensorListsSpanDevices(schema, args)) {
+    TORCH_NEURONX_DISPATCH_DEBUG("[NeuronDispatcher::Dispatch] Tensor[] spans devices, running ",
+                                 "the CompositeExplicitAutograd kernel per element",
+                                 " op=", op_name);
+    logOperationExecuted(op_name + "[mixed_device_slow_path]");
+    for (auto& a : args) stack->push_back(std::move(a));
+    op.callBoxedForDispatchKey(c10::DispatchKey::CompositeExplicitAutograd, *stack);
+    return;
+  }
 
   {
     // A python-number operand arrives as a wrapped-number float64 0-dim tensor.
@@ -1580,6 +1960,10 @@ void NeuronDispatcher::DispatchImpl(const c10::OperatorHandle& op,
   // Dynamic-NKI pre-check. Runs before the lower_func TORCH_CHECK below because
   // the dynamic path has no lower_func. No-op (single bool test) when off.
   if (TryDynNkiDispatch(op, stack, lookup_name, args, schema, op_name)) {
+    return;
+  }
+
+  if (TryBroadcastDispatch(stack, args, schema, reg, op_name)) {
     return;
   }
 
@@ -1817,6 +2201,17 @@ void NeuronDispatcher::DispatchContiguousImpl(const c10::OperatorHandle& op,
     torch::jit::push(*stack, result);
     return;
   }
+  if (IsNarrowIntDtype(self_dt) && memory_format == c10::MemoryFormat::Contiguous) {
+    auto output = at::empty(self_tensor.sizes(), self_tensor.options());
+    if (torch_neuronx::utils::IsNkiStridedCopyEligible(self_tensor, output)) {
+      TORCH_NEURONX_DISPATCH_DEBUG("[DispatchContiguous] NKI strided gather", " op=", op_name,
+                                   " dtype=", self_dt, " strides=", self_tensor.strides());
+      torch_neuronx::utils::nki_copy_strided_neuron_to_neuron(self_tensor, output);
+      logOperationExecuted(op_name);
+      torch::jit::push(*stack, output);
+      return;
+    }
+  }
   // Unsupported dtypes (float64) and int64 in modes that don't run it on-device
   // (cpu_bounce) → CPU roundtrip. (Contiguous int64 already fast-exited above.)
   if (!IsSupportedDtype(self_dt) || self_dt == c10::ScalarType::Long) {
@@ -1841,12 +2236,21 @@ void NeuronDispatcher::DispatchContiguousImpl(const c10::OperatorHandle& op,
 
   auto original_args = args;
 
+  std::vector<int64_t> flat_sizes, flat_strides;
+  const bool coalesced = memory_format == c10::MemoryFormat::Contiguous &&
+                         CoalesceSmallRowView(self_tensor, flat_sizes, flat_strides);
+  if (coalesced) {
+    TORCH_NEURONX_DISPATCH_DEBUG("[DispatchContiguous] coalesced view", " op=", op_name,
+                                 " shape=", self_tensor.sizes(), " -> ", flat_sizes);
+    args[0] =
+        c10::IValue(self_tensor.as_strided(flat_sizes, flat_strides, self_tensor.storage_offset()));
+  }
+
   std::string cache_key = GenerateCacheKey(lookup_name, schema, args, reg);
 
-  // Append storage_offset to cache key: two views with identical shape/strides
-  // but different offsets need distinct NEFFs (the prologue's slice transformation
-  // uses offset).
-  if (self_tensor.storage_offset() != 0) {
+  // An anchored transpose reads from its view offset, so only other offset views key on the offset.
+  if (self_tensor.storage_offset() != 0 &&
+      !c10_neuron::lazy::IsOffsetAnchoredTranspose(args[0].toTensor())) {
     cache_key += ":so=" + std::to_string(self_tensor.storage_offset());
   }
 
@@ -1859,6 +2263,10 @@ void NeuronDispatcher::DispatchContiguousImpl(const c10::OperatorHandle& op,
     // to the kernel. The kernel itself is a simple clone.
     DispatchWithCasting(op, dispatch_keys, stack, args, schema, reg, dispatcher, op_name, cache_key,
                         /*skip_contiguous=*/true);
+    if (coalesced) {
+      auto output = torch::jit::pop(*stack).toTensor();
+      torch::jit::push(*stack, at::_unsafe_view(output, self_tensor.sizes()));
+    }
   } catch (const std::exception& e) {
     static bool fatal = std::getenv("TORCH_NEURONX_CONTIGUOUS_FALLBACK_FATAL") != nullptr;
     if (fatal) {
@@ -1872,7 +2280,7 @@ void NeuronDispatcher::DispatchContiguousImpl(const c10::OperatorHandle& op,
       torch::jit::push(*stack, arg);
     }
     at::native::cpu_fallback(op, stack);
-    logOperationExecuted(op_name);
+    torch_neuronx::markFallbackLogged(op_name);
     return;
   }
 }
@@ -2248,6 +2656,30 @@ void NeuronDispatcher::DispatchIndexImpl(const c10::OperatorHandle& op,
   DispatchWithCasting(op, dispatch_keys, stack, args, schema, reg, dispatcher, op_name, cache_key);
 }
 
+// Must match auto_registration.PYTHON_FALLBACK.
+static constexpr const char* kPythonFallback = "python_fallback";
+
+// Run the op's Python wrapper (its implementation chain) and push its results by the schema's
+// return types. The Python implementation logs the op itself.
+static void RunPythonWrapper(const OpRegistration& reg, torch::jit::Stack* stack,
+                             const std::vector<c10::IValue>& args,
+                             const c10::FunctionSchema& schema) {
+  py::gil_scoped_acquire gil;
+  auto py = IValuesToPyArgsKwargs(args, schema);
+  py::object result = reg.python_wrapper(*py.args, **py.kwargs);
+  const auto& returns = schema.returns();
+  if (returns.size() == 1) {
+    torch::jit::push(*stack, torch::jit::toIValue(result, returns[0].type()));
+  } else if (returns.size() > 1) {
+    auto items = py::cast<py::sequence>(result);
+    TORCH_CHECK(items.size() == returns.size(), "NeuronDispatcher: the Python implementation of ",
+                schema.name(), " returned ", items.size(), " values, expected ", returns.size());
+    for (size_t i = 0; i < returns.size(); ++i) {
+      torch::jit::push(*stack, torch::jit::toIValue(items[i], returns[i].type()));
+    }
+  }
+}
+
 // ═══════════════════════════════════════════════════════════════
 //  NKI dispatch core — shared pipeline for SDPA ops
 //
@@ -2302,8 +2734,12 @@ SdpaCoreResult NeuronDispatcher::DispatchSdpaCore(const c10::OperatorHandle& op,
 
   // GetOrLower
   auto entry = dispatcher.GetOrLowerOperation(cache_key, reg, args, original_args, schema);
-  if (!entry) {
-    if (kFallbackOnlyForUnimplemented) {
+  if (entry && entry->run_python_wrapper) {
+    RunPythonWrapper(reg, stack, original_args, schema);
+    return {{}, {}, ExtractDevice(original_args), true, true};
+  }
+  if (!entry || entry->cpu_fallback) {
+    if (!entry && kFallbackOnlyForUnimplemented) {
       TORCH_CHECK(false,
                   "NeuronDispatcher: CPU fallback disabled because "
                   "TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1. Operation '",
@@ -2350,13 +2786,14 @@ SdpaCoreResult NeuronDispatcher::DispatchSdpaCore(const c10::OperatorHandle& op,
                              reg.static_argnames, entry->ir_input_count);
 
   auto exec_outputs = AllocateExecutionOutputs(*entry, args, filtered_inputs, device, schema);
+  BindBroadcastInt64Bases(entry->broadcast_int64_inputs, filtered_inputs);
 
   int device_id = c10_neuron::GetTargetDeviceId(filtered_inputs, exec_outputs);
   auto fallback_ctx = BuildCPUFallbackContext(original_args, schema);
 
   EnqueueXlaOperation(entry->op_name, filtered_inputs, exec_outputs, entry->stablehlo_bytes,
                       entry->neff_cache_key, entry->has_collectives, device_id,
-                      std::move(fallback_ctx));
+                      std::move(fallback_ctx), /*hierarchy_string=*/"", entry->deferred_hlo);
 
   auto final_outputs = ReconstructOutputs(exec_outputs, *entry, args, device);
 
@@ -2602,8 +3039,16 @@ std::vector<torch::Tensor> NeuronDispatcher::DispatchCore(
 
   if (out_entry) *out_entry = entry;
 
-  if (!entry) {
-    if (kFallbackOnlyForUnimplemented) {
+  if (entry && entry->run_python_wrapper) {
+    RunPythonWrapper(reg, stack,
+                     !raw_fallback_args.empty() ? raw_fallback_args
+                                                : (original_args.empty() ? args : original_args),
+                     schema);
+    return {};
+  }
+
+  if (!entry || entry->cpu_fallback) {
+    if (!entry && kFallbackOnlyForUnimplemented) {
       TORCH_CHECK(false,
                   "NeuronDispatcher: CPU fallback disabled because "
                   "TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1. "
@@ -2653,11 +3098,13 @@ std::vector<torch::Tensor> NeuronDispatcher::DispatchCore(
     return ReconstructOutputs(/*exec_outputs=*/{}, *entry, args, device);
   }
 
-  TORCH_CHECK(!entry->stablehlo_bytes.empty(),
+  // A persisted entry defers its HLO to the HLO cache.
+  TORCH_CHECK(!entry->stablehlo_bytes.empty() || entry->deferred_hlo,
               "[DispatchCore] StableHLO bytes are empty for non-empty-tensor op '", op_name,
               "' — lowering produced no HLO");
 
-  if (NeuronLogger::shouldLog(LogLevel::DEBUG) || dispatch_debug_enabled()) {
+  if (!entry->stablehlo_bytes.empty() &&
+      (NeuronLogger::shouldLog(LogLevel::DEBUG) || dispatch_debug_enabled())) {
     std::string hlo_str(reinterpret_cast<const char*>(entry->stablehlo_bytes.data()),
                         entry->stablehlo_bytes.size());
     TORCH_NEURONX_DISPATCH_DEBUG("[DispatchCore] StableHLO for ", op_name, ":\n", hlo_str);
@@ -2675,6 +3122,7 @@ std::vector<torch::Tensor> NeuronDispatcher::DispatchCore(
   LogTensors("[DispatchCore] filtered_inputs", filtered_inputs);
 
   auto exec_outputs = AllocateExecutionOutputs(*entry, args, filtered_inputs, device, schema);
+  BindBroadcastInt64Bases(entry->broadcast_int64_inputs, filtered_inputs);
 
   LogTensors("[DispatchCore] exec_outputs", exec_outputs);
 
@@ -2713,7 +3161,7 @@ std::vector<torch::Tensor> NeuronDispatcher::DispatchCore(
 
   EnqueueXlaOperation(entry->op_name, filtered_inputs, exec_outputs, entry->stablehlo_bytes,
                       entry->neff_cache_key, entry->has_collectives, device_id,
-                      std::move(fallback_ctx), hierarchy_str);
+                      std::move(fallback_ctx), hierarchy_str, entry->deferred_hlo);
 
   auto final_outputs = ReconstructOutputs(exec_outputs, *entry, args, device);
 
@@ -2887,29 +3335,55 @@ static void ApplyAtenOutputLayouts(DispatchCacheEntry& entry, const c10::Functio
 //  GetOrLowerOperation (cache hit or miss)
 // ═══════════════════════════════════════════════════════════════
 
+bool NeuronDispatcher::SkipCache(const OpRegistration& reg, const c10::FunctionSchema& schema,
+                                 const std::vector<c10::IValue>& args) {
+  const auto& names = reg.cache_if_set_argnames;
+  if (!reg.skip_cache || names.empty()) return reg.skip_cache;
+  size_t found = 0;
+  const auto& sa = schema.arguments();
+  for (size_t i = 0; i < sa.size(); ++i) {
+    if (!names.count(sa[i].name())) continue;
+    if (i >= args.size() || args[i].isNone()) return true;
+    ++found;
+  }
+  return found != names.size();
+}
+
 std::shared_ptr<DispatchCacheEntry> NeuronDispatcher::GetOrLowerOperation(
     const std::string& cache_key, const OpRegistration& reg, const std::vector<c10::IValue>& args,
     const std::vector<c10::IValue>& original_args, const c10::FunctionSchema& schema,
     bool use_complex_decomposition) {
+  const bool skip_cache = SkipCache(reg, schema, args);
   TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] looking up cache", " cache_key=", cache_key,
-                               " skip_cache=", reg.skip_cache);
+                               " skip_cache=", skip_cache);
 
-  if (!reg.skip_cache) {
+  std::shared_ptr<DispatchCacheEntry> persisted;
+  if (!skip_cache) {
     auto entry = CacheLookup(cache_key);
     if (entry) {
       TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] CACHE HIT (no GIL)",
                                    " cache_key=", cache_key);
       return entry;
     }
+    // A record from an earlier process replaces the lowering. The entry then has no HLO,
+    // and its kernel reads the HLO cache only on a NEFF cache miss. An op with a Python check
+    // runs the check below first, because the check can read a value that the key does not hold.
+    persisted = LoadPersistedEntry(cache_key);
+    if (persisted && reg.cpu_fallback_if.is_none() && reg.validate_inputs.is_none()) {
+      TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] PERSISTED ENTRY HIT (no lowering)",
+                                   " cache_key=", cache_key);
+      CacheInsert(cache_key, persisted);
+      return persisted;
+    }
   }
 
   TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] ",
-                               reg.skip_cache ? "skip_cache set" : "CACHE MISS", ", acquiring GIL",
+                               skip_cache ? "skip_cache set" : "CACHE MISS", ", acquiring GIL",
                                " cache_key=", cache_key);
 
   py::gil_scoped_acquire gil;
 
-  if (!reg.skip_cache) {
+  if (!skip_cache) {
     auto entry = CacheLookup(cache_key);
     if (entry) {
       TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] CACHE HIT (after GIL)",
@@ -2932,6 +3406,39 @@ std::shared_ptr<DispatchCacheEntry> NeuronDispatcher::GetOrLowerOperation(
     py_kwargs["original_kwargs"] = orig_py_kwargs;
   }
 
+  if (!reg.cpu_fallback_if.is_none()) {
+    bool to_cpu = false;
+    try {
+      to_cpu = py::cast<bool>(reg.cpu_fallback_if(*logical_args, **logical_kwargs));
+    } catch (const std::exception& e) {
+      TORCH_NEURONX_WARN("[GetOrLowerOperation] cpu_fallback_if failed: ", e.what(),
+                         " cache_key=", cache_key, ", lowering to Neuron");
+    }
+    if (to_cpu) {
+      auto entry = std::make_shared<DispatchCacheEntry>();
+      entry->cpu_fallback = true;
+      if (!skip_cache) CacheInsert(cache_key, entry);
+      return entry;
+    }
+  }
+
+  if (persisted) {
+    try {
+      // lower_func validates the original args only, so do the same.
+      if (!reg.validate_inputs.is_none() && !original_args.empty()) {
+        reg.validate_inputs(*logical_args, **logical_kwargs);
+      }
+      TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] PERSISTED ENTRY HIT (checked)",
+                                   " cache_key=", cache_key);
+      CacheInsert(cache_key, persisted);
+      return persisted;
+    } catch (const py::error_already_set& e) {
+      // lower_func raises the same error, and its caller handles it as for any lowering.
+      TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] persisted entry failed validation",
+                                   " cache_key=", cache_key, " error=", e.what());
+    }
+  }
+
   // Set the dispatch cache key on Python threading.local so the lowering code
   // can reuse it.  RAII guard guarantees cleanup on all exit paths.
   py::module_ tnx = py::module_::import("torch_neuronx");
@@ -2945,7 +3452,15 @@ std::shared_ptr<DispatchCacheEntry> NeuronDispatcher::GetOrLowerOperation(
   try {
     py::object result = reg.lower_func(*py_args, **py_kwargs);
 
-    if (result.is_none()) {
+    if (py::isinstance<py::str>(result) && result.cast<std::string>() == kPythonFallback &&
+        !reg.python_wrapper.is_none()) {
+      // Not cached: the choice comes from can_handle, which can read values.
+      auto entry = std::make_shared<DispatchCacheEntry>();
+      entry->run_python_wrapper = true;
+      return entry;
+    }
+
+    if (result.is_none() || py::isinstance<py::str>(result)) {
       // Composite lower signals no impl could lower — the caller (DispatchCore)
       // catches the nullptr and falls back to CPU or raises based on the flag.
       TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] lower_func returned None",
@@ -2963,10 +3478,11 @@ std::shared_ptr<DispatchCacheEntry> NeuronDispatcher::GetOrLowerOperation(
 
     if (entry) {
       ApplyAtenOutputLayouts(*entry, schema, original_args);
-      if (!reg.skip_cache) {
+      if (!skip_cache) {
         TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] caching result",
                                      " cache_key=", cache_key, " op_name=", entry->op_name,
                                      " neff_key=", entry->neff_cache_key);
+        PersistEntry(cache_key, *entry);
         CacheInsert(cache_key, entry);
       } else {
         TORCH_NEURONX_DISPATCH_DEBUG("[GetOrLowerOperation] skip_cache, not caching",
@@ -3031,6 +3547,42 @@ void NeuronDispatcher::CacheInsert(const std::string& cache_key,
                                    std::shared_ptr<DispatchCacheEntry> entry) {
   std::unique_lock lock(cache_mutex_);
   dispatch_cache_[cache_key] = std::move(entry);
+}
+
+void NeuronDispatcher::CacheEraseIfSame(const std::string& cache_key,
+                                        const DispatchCacheEntry* entry) {
+  std::unique_lock lock(cache_mutex_);
+  auto it = dispatch_cache_.find(cache_key);
+  if (it != dispatch_cache_.end() && it->second.get() == entry) {
+    dispatch_cache_.erase(it);
+  }
+}
+
+std::shared_ptr<DispatchCacheEntry> NeuronDispatcher::LoadPersistedEntry(
+    const std::string& cache_key) {
+  if (!IsDispatchRecordStoreEnabled()) return nullptr;
+  const std::string& version_hash = VersionHash();
+  if (version_hash.empty()) return nullptr;
+
+  const std::string record_name = DispatchRecordName(cache_key, version_hash);
+  auto entry = LoadDispatchRecord(record_name);
+  if (!entry) {
+    TORCH_NEURONX_COUNTER("DispatchCache.PersistentMisses", 1);
+    return nullptr;
+  }
+  TORCH_NEURONX_COUNTER("DispatchCache.PersistentHits", 1);
+
+  if (!entry->hlo_cache_key.empty()) {
+    // The entry owns the DeferredHlo, so the callback holds only a weak reference to it.
+    std::weak_ptr<DispatchCacheEntry> weak_entry = entry;
+    auto drop_stale_entry = [this, cache_key, record_name, weak_entry]() {
+      if (auto stale = weak_entry.lock()) CacheEraseIfSame(cache_key, stale.get());
+      RemoveDispatchRecord(record_name);
+    };
+    entry->deferred_hlo = std::make_shared<const at::neuron::DeferredHlo>(
+        entry->op_name, entry->hlo_cache_key, entry->hlo_hash, std::move(drop_stale_entry));
+  }
+  return entry;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -3367,6 +3919,17 @@ bool NeuronDispatcher::TryHandleEmptyTensors(
   //  Each op category checks a different subset of args.
   // ════════════════════════════════════════════════════════════
 
+  // Ops that receive an empty tensor as a "reconstruct me" sentinel opt out —
+  // their decomposition rebuilds it from other args, so normal lowering must run.
+  if (IsEmptySentinelOp(op_name)) return false;
+
+  // The scaled-matmul decomposition validates scales and preserves bias for K=0.
+  const auto base_op = ExtractBaseOpName(op_name);
+  if ((base_op == "_scaled_mm" || base_op == "_scaled_mm_v2") && !args.empty() &&
+      args[0].isTensor() && args[0].toTensor().dim() == 2 && args[0].toTensor().size(1) == 0) {
+    return false;
+  }
+
   auto* index_cfg = GetIndexOpConfig(op_name);
 
   if (index_cfg) {
@@ -3476,6 +4039,18 @@ bool NeuronDispatcher::TryHandleEmptyTensors(
         TORCH_CHECK(false, "Expected out tensor to have device ", in_device, ", but got ",
                     out_t.device(), " instead");
       }
+    }
+  }
+
+  // A functional call with an input on another device is an error too, as ATen's
+  // same-device check raises it before any work. Schemas with a written argument
+  // (copy_ takes its source from any device) or a Tensor[] argument (a foreach op's
+  // packed scalars are a CPU vector) keep their own device rules.
+  if (!HasWrittenArgument(schema) && !HasTensorListArgument(schema)) {
+    auto in_device = ExtractDevice(args);
+    if (auto other = FindInputOnOtherDevice(args, schema, in_device)) {
+      TORCH_CHECK(false, "Expected all tensors to be on the same device, but found at least two ",
+                  "devices, ", in_device, " and ", *other, "!");
     }
   }
 
@@ -3778,7 +4353,8 @@ void NeuronDispatcher::EnqueueXlaOperation(
     const std::string& op_name, const std::vector<torch::Tensor>& inputs,
     std::vector<torch::Tensor>& outputs, const std::vector<uint8_t>& stablehlo_bytes,
     const std::string& neff_cache_key, bool has_collectives, int device_id,
-    at::neuron::CPUFallbackContext fallback_ctx, const std::string& hierarchy_string) {
+    at::neuron::CPUFallbackContext fallback_ctx, const std::string& hierarchy_string,
+    std::shared_ptr<const at::neuron::DeferredHlo> deferred_hlo) {
   TORCH_NEURONX_DISPATCH_DEBUG("[EnqueueXlaOperation] op=", op_name, " inputs=", inputs.size(),
                                " outputs=", outputs.size(), " neff_key=", neff_cache_key,
                                " has_collectives=", has_collectives, " device_id=", device_id);
@@ -3821,9 +4397,14 @@ void NeuronDispatcher::EnqueueXlaOperation(
   auto [output_refs, output_contexts] =
       torch_neuronx::PrepareKernelTensors(output_transform_result.final_outputs);
 
+  // The kernel and its compile key read several settings. Compare environ one time for the op.
+  at::neuron::utils::EnvironmentScope environment_scope;
   auto xla_kernel = std::make_unique<at::neuron::XLACompilableKernelExecution>(
       op_name, std::move(input_refs), std::move(output_refs), input_contexts, output_contexts,
       neff_cache_key, stablehlo_bytes, has_collectives, device_id);
+  if (stablehlo_bytes.empty() && deferred_hlo) {
+    xla_kernel->SetDeferredHlo(std::move(deferred_hlo));
+  }
 
   if (transform_result.has_input_transforms) {
     xla_kernel->SetInputTransformations(std::move(transform_result.kernel_transforms));

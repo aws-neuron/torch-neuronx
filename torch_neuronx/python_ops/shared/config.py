@@ -210,6 +210,22 @@ class IndexOps:
         return op_name.split("::")[-1].split(".")[0].lower()
 
 
+class EmptySentinelOps:
+    """Ops that receive an empty tensor as a "reconstruct me" sentinel; the empty-input
+    short-circuit must not fire for these."""
+
+    OPS: ClassVar[set] = {
+        "_embedding_bag",
+        "_embedding_bag_forward_only",
+        "_embedding_bag_backward",
+        "_embedding_bag_per_sample_weights_backward",
+    }
+
+    @classmethod
+    def contains(cls, op_name: str) -> bool:
+        return IndexOps.extract_base_name(op_name) in cls.OPS
+
+
 class CompilationConfig:
     """List PyTorch-specific keyword names considered during compilation filtering."""
 

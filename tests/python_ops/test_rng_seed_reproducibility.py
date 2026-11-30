@@ -20,7 +20,7 @@ runtime is lazily initialized, so seeding is reproducible from a cold process.
 import pytest
 import torch
 
-from torch_neuronx.python_ops.nki_kernels.rng_state import rand
+from torch_neuronx.python_ops.nki_kernels.rng_state import get_rng_state, rand
 
 
 def _draw(seed, shape, dtype=torch.float32):
@@ -57,6 +57,25 @@ class TestRngSeedReproducibility:
 
     def test_different_seeds_differ(self):
         assert not torch.equal(_draw(1, [512]), _draw(2, [512]))
+
+    @pytest.mark.parametrize(
+        "seed_a, seed_b",
+        [
+            (2**24 + 1, 2**24),
+            (2**30 + 7, 2**30),
+            (2**31 + 5, 2**31 + 4),
+            (3_000_000_000, 2**31),
+            (2**32 + 7, 7),
+        ],
+    )
+    def test_large_seeds_differ(self, seed_a, seed_b):
+        assert not torch.equal(_draw(seed_a, [512]), _draw(seed_b, [512]))
+
+    @pytest.mark.parametrize("seed", [1, 2**24 + 1, 2**31, 0xFFFFFFFF, 2**32 + 7])
+    def test_seed_reaches_engine_exactly(self, seed):
+        torch.neuron.manual_seed(seed)
+        words = [w & 0xFFFFFFFF for w in get_rng_state().cpu().view(torch.int32).tolist()]
+        assert words[:2] == [seed & 0xFFFFFFFF, seed >> 32]
 
     @pytest.mark.parametrize("shape", [[4096], [64, 64], [16, 256], [2, 2, 1024]])
     def test_uniform_range_and_mean(self, shape):

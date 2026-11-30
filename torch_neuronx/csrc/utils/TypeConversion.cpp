@@ -45,6 +45,8 @@ py::object ScalarTypeToPyDtype(c10::ScalarType scalar_type) {
       return torch_module.attr("int8");
     case c10::ScalarType::Byte:
       return torch_module.attr("uint8");
+    case c10::ScalarType::UInt64:
+      return torch_module.attr("uint64");
     case c10::ScalarType::Bool:
       return torch_module.attr("bool");
     case c10::ScalarType::ComplexFloat:
@@ -61,6 +63,14 @@ py::object ScalarTypeToPyDtype(c10::ScalarType scalar_type) {
       return torch_module.attr("float8_e5m2");
     case c10::ScalarType::Float8_e4m3fn:
       return torch_module.attr("float8_e4m3fn");
+    case c10::ScalarType::Float8_e4m3fnuz:
+      return torch_module.attr("float8_e4m3fnuz");
+    case c10::ScalarType::Float8_e5m2fnuz:
+      return torch_module.attr("float8_e5m2fnuz");
+    case c10::ScalarType::UInt16:
+      return torch_module.attr("uint16");
+    case c10::ScalarType::Float8_e8m0fnu:
+      return torch_module.attr("float8_e8m0fnu");
     default:
       throw std::runtime_error("Unsupported ScalarType: " +
                                std::to_string(static_cast<int>(scalar_type)));

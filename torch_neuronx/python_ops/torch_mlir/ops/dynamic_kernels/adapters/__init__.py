@@ -17,13 +17,16 @@ def register_all():
         concat,
         div,
         elementwise,
+        fused_adamw,
         gather,
         logical,
         matmul,
         matmul_k,
         reduction,
+        row_split,
         scatter,
         silu_bwd,
+        strided_lane,
         where,
     )
 
@@ -41,3 +44,6 @@ def register_all():
     comparison.register()
     logical.register()
     div.register()
+    row_split.register()
+    strided_lane.register()
+    fused_adamw.register()

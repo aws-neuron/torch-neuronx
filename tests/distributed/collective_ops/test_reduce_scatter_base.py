@@ -1,9 +1,11 @@
 import os
+import time
 
 import pytest
 import torch
 import torch.distributed as dist
 
+import torch_neuronx
 from tests.utils.neuron_test_utils import assert_raises
 
 from .base_collective_op import BaseCollectiveOpTest
@@ -19,6 +21,19 @@ def run_different_dtype_test(rank, world_size, kwargs):
     # Each rank gets sum of corresponding portions
     expected = torch.ones(10, dtype=kwargs["dtype"]) * (1 + 2)
     assert torch.allclose(output_tensor.cpu(), expected)
+
+
+def run_fp8_sum_test(rank, world_size, kwargs):
+    """Test that reduce_scatter_tensor keeps fp8 values that are not integers."""
+    dtype = kwargs["dtype"]
+    chunk = torch.tensor([0.375, 1.75, -2.5, 0.125, 3.0, -0.25])
+    input_tensor_neuron = chunk.repeat(world_size).to(dtype).to("neuron")
+    output_tensor = torch.zeros(chunk.numel(), dtype=dtype, device="neuron")
+
+    dist.reduce_scatter_tensor(output_tensor, input_tensor_neuron, op=dist.ReduceOp.SUM)
+
+    expected = (chunk.to(dtype).float() * world_size).to(dtype)
+    assert torch.equal(output_tensor.cpu().view(torch.uint8), expected.view(torch.uint8))
 
 
 def run_different_shape_test(rank, world_size, kwargs):
@@ -143,6 +158,29 @@ def run_async_operation_test(rank, world_size, kwargs):
 
     expected = torch.ones(10) * 2
     assert torch.allclose(output_tensor.cpu(), expected)
+
+
+def run_future_wait_releases_tensors_test(rank, world_size, kwargs):
+    numel = 1024 * 1024
+    torch_neuronx.synchronize()
+    baseline = torch_neuronx.memory_allocated()
+    input_tensor = torch.ones(numel, device="neuron") * (rank + 1)
+    output_tensor = torch.zeros(numel // world_size, device="neuron")
+    dist.reduce_scatter_tensor(
+        output_tensor, input_tensor, op=dist.ReduceOp.SUM, async_op=True
+    ).get_future().wait()
+    expected = torch.ones(numel // world_size) * sum(r + 1 for r in range(world_size))
+    assert torch.allclose(output_tensor.cpu(), expected)
+    output_bytes = output_tensor.numel() * output_tensor.element_size()
+    del input_tensor, output_tensor
+
+    # No collective or allocation follows. The watchdog must release the completed
+    # work's tensors. The limit allows for small cached scalars.
+    deadline = time.monotonic() + 10
+    while torch_neuronx.memory_allocated() - baseline >= output_bytes:
+        assert time.monotonic() < deadline, "the completed work still holds its tensors"
+        time.sleep(0.1)
+        torch_neuronx.synchronize()
 
 
 def run_group_argument_test(rank, world_size, kwargs):
@@ -291,6 +329,10 @@ class TestReduceScatterTensor(BaseCollectiveOpTest):
     def test_different_dtypes(self, dtype):
         self.distributed_tester.run_test(run_different_dtype_test, dtype=dtype)
 
+    @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    def test_fp8_sum(self, dtype):
+        self.distributed_tester.run_test(run_fp8_sum_test, dtype=dtype)
+
     @pytest.mark.parametrize("shape", [(10,), (10, 20), (5, 5, 5), (2, 3, 4, 5)])
     def test_different_shapes(self, shape):
         self.distributed_tester.run_test(run_different_shape_test, shape=shape)
@@ -323,6 +365,9 @@ class TestReduceScatterTensor(BaseCollectiveOpTest):
 
     def test_async_operation(self):
         self.distributed_tester.run_test(run_async_operation_test)
+
+    def test_future_wait_releases_tensors(self):
+        self.distributed_tester.run_test(run_future_wait_releases_tensors_test)
 
     def test_group_operation(self):
         self.distributed_tester.run_test(run_group_argument_test)

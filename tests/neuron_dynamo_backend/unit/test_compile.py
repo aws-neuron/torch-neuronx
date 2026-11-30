@@ -2,11 +2,17 @@
 Unit tests for neuron_dynamo_backend.compile module
 """
 
+import shlex
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from torch_neuronx.neuron_dynamo_backend.compile import CompileGraph, _parse_wrapped_neff_hlo
+from torch_neuronx.neuron_dynamo_backend.compile import (
+    CompileGraph,
+    _compiler_args_text,
+    _graph_key,
+    _parse_wrapped_neff_hlo,
+)
 
 
 def _wlo_mlir(has_wlo: bool):
@@ -294,6 +300,66 @@ class TestCompileGraphWLO:
         non_wlo_key = mock_compile.call_args_list[0].args[0]
         wlo_key = mock_compile.call_args_list[1].args[0]
         assert wlo_key == non_wlo_key + "|wlo"
+
+
+class TestCompileGraphCompilerArgs:
+    """The torch.compile option compiler_args reaches compile_graph and the in-memory NEFF key."""
+
+    @patch("torch_neuronx._C.compile_graph", return_value="h")
+    def test_compiler_args_reach_compile_graph_and_key(self, mock_compile, hlo_content_key_enabled):
+        CompileGraph(b"same_mlir", "m", "s", "g").compile()
+        CompileGraph(
+            b"same_mlir", "m", "s", "g", compiler_args="-O1 --model-type=generic"
+        ).compile()
+        CompileGraph(b"same_mlir", "m", "s", "g", compiler_args="-O3").compile()
+
+        plain, flags_a, flags_b = mock_compile.call_args_list
+        assert "compiler_args" not in plain.kwargs
+        assert flags_a.kwargs["compiler_args"] == "-O1 --model-type=generic"
+        assert flags_b.kwargs["compiler_args"] == "-O3"
+        # The same MLIR with other flags must not reuse the in-memory NEFF of the plain graph.
+        assert flags_a.args[0].startswith(plain.args[0] + "|cc=")
+        assert len({plain.args[0], flags_a.args[0], flags_b.args[0]}) == 3
+
+    @patch("torch_neuronx.neuron_dynamo_backend.compile._parse_wrapped_neff_hlo", return_value=[])
+    @patch("torch_neuronx._C.get_wrapped_neff_hlo", return_value=b"")
+    @patch("torch_neuronx._C.compile_graph", return_value="h")
+    def test_wlo_suffix_stays_last(self, mock_compile, mock_get_sidecar, mock_parse):
+        with patch("io.BytesIO", return_value=MagicMock(getvalue=lambda: b"same_mlir")):
+            CompileGraph(_wlo_mlir(has_wlo=False), "m", "s", "g", compiler_args="-O1").compile()
+            CompileGraph(_wlo_mlir(has_wlo=True), "m", "s", "g", compiler_args="-O1").compile()
+
+        plain, wlo = mock_compile.call_args_list
+        assert wlo.args[0] == plain.args[0] + "|wlo"
+        assert wlo.kwargs == {"compiler_args": "-O1", "wlo": True}
+
+    def test_compiler_args_text(self):
+        """The flags pass as they are: neuronx-cc parses and checks them."""
+        assert _compiler_args_text(None) == ""
+        assert _compiler_args_text([]) == ""
+        assert _compiler_args_text(" -O1 --flag 'a b' ") == "-O1 --flag 'a b'"
+        assert _compiler_args_text(("--model-type=generic", "-O1")) == "--model-type=generic -O1"
+
+    def test_a_sequence_item_with_a_space_stays_one_argument(self):
+        """Each item of a sequence is one neuronx-cc argument, also when its value has a space."""
+        args = ["-O1", "--internal-hlo2tensorizer-options=--a=1 --b", "--flag", "a b"]
+        text = _compiler_args_text(args)
+        assert text == "-O1 '--internal-hlo2tensorizer-options=--a=1 --b' --flag 'a b'"
+        # compile_graph splits the text at spaces outside single quotes, as shlex does here
+        assert shlex.split(text) == args
+
+    def test_one_item_with_a_space_and_two_items_have_different_keys(self):
+        """["--x=a b"] is one argument and ["--x=a", "b"] two, so they must not share a NEFF."""
+        one = _compiler_args_text(["--x=a b"])
+        two = _compiler_args_text(["--x=a", "b"])
+        assert _graph_key(b"mlir", one) != _graph_key(b"mlir", two)
+        assert shlex.split(one) == ["--x=a b"]
+        assert shlex.split(two) == ["--x=a", "b"]
+
+    def test_a_sequence_item_the_split_cannot_keep_is_refused(self):
+        for item in ("", "--x='a b'"):
+            with pytest.raises(ValueError, match="single quote"):
+                _compiler_args_text(["-O1", item])
 
 
 class TestParseWrappedNeffHlo:

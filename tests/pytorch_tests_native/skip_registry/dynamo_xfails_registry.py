@@ -2,15 +2,15 @@ from tests.pytorch_tests_native.neuron_test_registry import SkipGroup
 from tests.pytorch_tests_native.skip_registry import xfail_tests as x
 
 XFAIL_GROUPS: list[SkipGroup] = [
-    # TODO: Remove this XFAIL after the compiler error is fixed.
     SkipGroup(
         reason=(
-            "Compiler error: the compiler rejects the itemgetter slice graph with NCC_INLA001. "
-            "The DMA copy has a one-dimensional access pattern."
+            "[test inputs] Optimized NKL RNG exposes input-sensitive numerical"
+            " comparisons. TODO: stabilize test inputs and review reference precision, then"
+            " remove these xfails."
         ),
         tests=[
-            "test_functions.py::FunctionTests::test_itemgetter",
-            "test_nested_graph_breaks_wrapped.py::NestedGraphBreaksFunctionTests::test_itemgetter_nested_graph_breaks",
+            "test_dynamo_ops.py::TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_div_no_rounding_mode_neuron_float32",
+            "test_dynamo_ops.py::TestTensorMetaPropNEURON::test_inplace_ops_propagate_requires_grad_metadata_true_divide_neuron_float32",
         ],
     ),
     SkipGroup(
@@ -41,21 +41,9 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=x.DYNAMO_ERROR_LOG_FORMAT_MISMATCH,
     ),
     SkipGroup(
-        reason=("Inductor-specific logging/output tests fail on " "Neuron backend"),
-        tests=[
-            "LoggingTests::test_inductor_error",
-            "LoggingTests::test_inductor_info",
-            "LoggingTests::test_kernel_code",
-            "LoggingTests::test_output_code",
-            "StructuredTraceTest::test_dump_file",
-            "TestBackendOverrideIntegrationNEURON::test_multiple_rules_neuron",
-        ],
-    ),
-    SkipGroup(
         reason=("Test output includes device='neuron:0' in string " "representation"),
         tests=[
             "ReorderLogsTests::test_constant_mutation",
-            "TpReprTests::test_structseq_repr_with_tensor_graph_breaks",
         ],
     ),
     # TODO: Upstream fix needed - test input/output devices will mismatch
@@ -75,11 +63,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "(autocast cpu graph break)"
         ),
         tests=[
-            "CtxManagerTests::test_autocast_cpu_graph_break",
-            "CtxManagerTests::test_autocast_cpu_graph_break_inner_fn",
-            "NestedGraphBreaksCtxManagerTests::test_autocast_cpu_graph_break_nested_graph_breaks",
-            "NestedGraphBreaksCtxManagerTests::test_autocast_cpu_graph_break_inner_fn_nested_graph_breaks",
-            "*CtxManagerTests::test_autocast_cpu_graph_break_inner_fn*",
             "DynamicShapesCtxManagerTests::test_autocast_cpu_graph_break_inner_fn_dynamic_shapes",
         ],
     ),
@@ -104,14 +87,12 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=[
             "TestStreams::test_record_stream_problem_basic",
             "TestStreams::test_record_stream_problem_interleaved",
-            "TestStreams::test_stream_backward_simple",
         ],
     ),
     SkipGroup(
         reason="Hardcoded CUDA device reference: test uses .to('cuda') directly",
         tests=[
             "DynamicShapesFunctionTests::test_get_device_properties_tensor_device_dynamic_shapes",
-            "*FunctionTests::test_get_device_properties_tensor_device*",
         ],
     ),
     SkipGroup(
@@ -137,19 +118,12 @@ XFAIL_GROUPS: list[SkipGroup] = [
         reason=("Torch-MLIR reduction region element-type mismatch in select_scatter"),
         tests=[
             "DynamicShapesReproTests::test_select_scatter_mixed_dtype_dynamic_shapes",
-            "*ReproTests::test_select_scatter_mixed_dtype*",
         ],
     ),
     SkipGroup(
         reason=("Torch-MLIR stablehlo.scatter dimension bounds mismatch"),
         tests=[
             "DynamicShapesReproTests::test_setitem_tensor_prop_dynamic_shapes",
-        ],
-    ),
-    SkipGroup(
-        reason=("Torch-MLIR stablehlo.concatenate inferred type incompatibility"),
-        tests=[
-            "*MiscTests::test_scalar_tensor_is_equivalent_to_symint_list_argument*",
         ],
     ),
     SkipGroup(
@@ -261,7 +235,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason=("Torch-MLIR failed to legalize: aten.eq"),
         tests=[
-            "HigherOrderOpVmapGuardTests::test_vmap_guard_fail_different_state",
             "DynamicShapesMiscTests::test_ne_operator_with_custom_graphbreak_eq_dynamic_shapes",
         ],
     ),
@@ -275,23 +248,21 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ],
     ),
     SkipGroup(
-        reason=("HOP 'invoke_subgraph' not implemented in the FxImporter"),
+        reason=(
+            "The Neuron backend returns a neuron:0 gradient for a CPU input:"
+            " CompiledFunctionBackward expected device cpu but got neuron:0"
+        ),
         tests=[
-            "AOTAutogradCacheBundledTests::test_invoke_subgraph",
-            "AOTAutogradCacheTests::test_invoke_subgraph",
-            "GraphDededuplicationTests::test_param_transfer_to_submodule",
-            "GraphDededuplicationTests::test_tuple_return",
             "*ActivationCheckpointingViaTagsTestsNEURON::test_region_activation_memory_budget_distinct_per_invoke_subgraph_raises_neuron*",
-            "RegionalInductorInvokeSubgraphTests::test_invoke_subgraph_functionalize_schema_cache",
         ],
     ),
     SkipGroup(
         reason=("HOP 'control_deps' not implemented in the FxImporter"),
         tests=[
-            "TestStreams::test_event_synchronize_control_deps_e2e",
-            "TestStreams::test_event_synchronize_e2e",
-            "TestStreams::test_event_synchronize_inductor_lowering",
-            "TestStreams::test_inductor_lowering",
+            "TestStreams*::test_event_synchronize_control_deps_e2e*",
+            "TestStreams*::test_event_synchronize_e2e*",
+            "TestStreams*::test_event_synchronize_inductor_lowering*",
+            "TestStreams*::test_inductor_lowering*",
         ],
     ),
     SkipGroup(
@@ -324,7 +295,10 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=x.DYNAMO_NUMERICAL_PRECISION_INPLACE_OPS,
     ),
     SkipGroup(
-        reason="aten._to_copy.default dispatch failure for tensor subclass on Neuron",
+        reason=(
+            "No recompile after a change to an overridden subclass method on Neuron. "
+            "The expected TypeError does not occur."
+        ),
         tests=x.DYNAMO_TO_COPY_DISPATCH_FAILURE,
     ),
     SkipGroup(
@@ -334,22 +308,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason="vmap recompile guard tests: RecompileError not raised on Neuron",
         tests=x.DYNAMO_VMAP_RECOMPILE_GUARD,
-    ),
-    SkipGroup(
-        reason="vmap guard recompilation count is 0 on Neuron",
-        tests=[
-            "HigherOrderOpVmapGuardTests::test_vmap_grad_vmap_guard_fail",
-            "HigherOrderOpVmapGuardTests::test_vmap_guard_fail",
-            "HigherOrderOpVmapGuardTests::test_vmap_recompile_different_states",
-        ],
-    ),
-    SkipGroup(
-        reason="Stream sync_dealloc not emitted by Neuron backend",
-        tests=[
-            "TestStreams::test_del_attr_multi_stream_sync_dealloc",
-            "TestStreams::test_del_multi_stream_sync_dealloc",
-            "TestStreams::test_del_subscr_multi_stream_sync_dealloc",
-        ],
     ),
     SkipGroup(
         reason=("Test expects BackendCompilerFailed but Neuron backend " "does not raise it"),
@@ -369,11 +327,9 @@ XFAIL_GROUPS: list[SkipGroup] = [
     SkipGroup(
         reason="Neuron backend error: name 'sparsity' is not defined",
         tests=[
-            "GetItemTests::test_opaque_object_getitem",
             "*HooksTests::test_functools_arg_vary*",
             "*HooksTests::test_intermediary_hooks_same_on_aot_eager*",
             "*HooksTests::test_intermediary_hooks_same_on_inductor*",
-            "*HooksTests::test_intermediate_hook_with_closure_aot*",
         ],
     ),
     SkipGroup(
@@ -504,18 +460,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ],
     ),
     SkipGroup(
-        reason="FunctionalTensor usage without FunctionalTensorMode",
-        tests=[
-            "*ReproTests::test_trace_functional_tensor_with*",
-        ],
-    ),
-    SkipGroup(
-        reason="Invalid device argument on Neuron",
-        tests=[
-            "*ReproTests::test_mem_leak_guards*",
-        ],
-    ),
-    SkipGroup(
         reason="Neuron backend compilation failure for NestedTensor unbind",
         tests=[
             "TestNestedTensor::test_unbind",
@@ -539,12 +483,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
         ],
     ),
     SkipGroup(
-        reason="autograd.Function with functorch transforms requires setup_context",
-        tests=[
-            "AutogradFunctionFunctorchTests::test_old_style_autograd_function_with_grad_compiled",
-        ],
-    ),
-    SkipGroup(
         reason="Unsupported: Failed to convert args/kwargs to proxy",
         tests=[
             "*ReproTests::test_issue164247_backend_eager*",
@@ -554,6 +492,15 @@ XFAIL_GROUPS: list[SkipGroup] = [
         reason="Numerical precision mismatch on Neuron for float rounding",
         tests=[
             "UnspecTests::test_unspec_roundtrip_float_input",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Neuron computes float64 in float32, so 1e20 * 1e20 overflows to inf. The"
+            " compiled float64 output is a CPU tensor, so the comparison shows the overflow."
+        ),
+        tests=[
+            "*UnspecTests::test_tensorfiy_python_scalars_2*",
         ],
     ),
     SkipGroup(
@@ -596,11 +543,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " aten.ones_like dispatch failure. No complex support in the backend."
         ),
         tests=[
-            "test_complex.py::ComplexTests::test_simple",
-            "test_complex.py::ComplexTests::test_list_out",
-            "test_complex.py::ComplexTests::test_aliasing_semantics",
-            "test_complex.py::ComplexTests::test_view_as_real",
-            "test_complex.py::ComplexTests::test_rope",
             "test_complex.py::ComplexTests::test_conj_alias",
             "test_complex.py::ComplexTests::test_neg_alias",
             "test_repros.py::*ReproTests::test_issue183886_istft_length_pads_in_fake_tensor*",
@@ -637,35 +579,11 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "[PT2.13] torch._dynamo.exc.Unsupported: Unsupported functorch tracing" " attempt."
-        ),
-        tests=[
-            "test_ctx_manager.py::*CtxManagerTests::test_functorch_get_dynamic_layer_stack_depth*",
-            "test_higher_order_ops.py::FuncTorchHigherOrderOpTests::test_compile_vmap_compiled_fn_jacrev_has_aux",
-            "test_nested_graph_breaks_wrapped.py::NestedGraphBreaksCtxManagerTests::test_functorch_get_dynamic_layer_stack_depth_nested_graph_breaks",
-        ],
-    ),
-    SkipGroup(
-        reason=(
             "[PT2.13] functorch low-level / autocast decorator: expected behavior"
             " not observed on Neuron ('False is not true')."
         ),
         tests=[
-            "test_ctx_manager.py::*CtxManagerTests::test_functorch_low_level_gb_True*",
-            "test_ctx_manager.py::*CtxManagerTests::test_functorch_low_level_gb_False*",
             "test_ctx_manager.py::CtxManagerTestsDeviceNEURON::test_autocast_decorator_neuron",
-            "test_nested_graph_breaks_wrapped.py::NestedGraphBreaksCtxManagerTests::test_functorch_low_level_gb_True_nested_graph_breaks",
-            "test_nested_graph_breaks_wrapped.py::NestedGraphBreaksCtxManagerTests::test_functorch_low_level_gb_False_nested_graph_breaks",
-        ],
-    ),
-    SkipGroup(
-        reason=(
-            "[PT2.13] Default-device factory functions under TorchFunctionMode:"
-            " output device is 'neuron' but test asserts 'cpu'."
-        ),
-        tests=[
-            "test_modes.py::TorchFunctionModeTests::test_default_device_factory_functions",
-            "test_modes.py::TorchFunctionModeTests::test_default_device_factory_functions_priority",
         ],
     ),
     SkipGroup(
@@ -699,19 +617,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
     ),
     SkipGroup(
         reason=(
-            "[PT 2.14] Compiled backward returns gradient on neuron:0"
-            " but test expects cpu. Tests use backend='eager' or"
-            " 'aot_eager' with CPU tensors."
-        ),
-        tests=[
-            "dynamo/test_activation_checkpointing.py::ActivationCheckpointingViaTagsTestsNEURON::test_nonlocal_mutation_neuron",
-            "dynamo/test_autograd_function.py::AutogradFunctionTests::test_apply_kwargs_old_style",
-            "dynamo/test_autograd_function.py::AutogradFunctionTests::test_apply_kwargs_setup_context",
-            "dynamo/test_autograd_function.py::AutogradFunctionTests::test_mark_dirty_discarded_output_grad",
-        ],
-    ),
-    SkipGroup(
-        reason=(
             "[PT 2.14] Dynamo graph structure assertion mismatch:"
             " Neuron backend generates different FX graph structure"
             " than what the test asserts."
@@ -724,9 +629,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             "dynamo/test_aot_autograd.py::AotAutogradFallbackTestsDeviceNEURON::test_partitioner_filters_symbool_saved_for_bw_neuron",
             "dynamo/test_nb_power.py::TestNbPower::test_pow_symnode_negative_exponent",
             "dynamo/test_subclasses.py::TestIssubclass::test_wrapper_subclass_vmap_compile",
-            "dynamo/test_activation_checkpointing.py::RematerializeACNodesPassTests::test_attr_compile_submodules_in_checkpoint_wrapper",
-            "dynamo/test_misc.py::MiscTests::test_tensor_share_memory",
-            "dynamo/test_wrap_inductor_compiled_regions.py::TestWrapInductorCompiledRegions::test_sac_cached_value_fifo_mismatch",
         ],
     ),
     SkipGroup(
@@ -735,16 +637,6 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " CUDA-specific tests, device guard, logging, numerical."
         ),
         tests=x.DYNAMO_MISC_FAILURES,
-    ),
-    SkipGroup(
-        reason=(
-            "[PT 2.14] Compiled backward returns gradient on neuron:0"
-            " but test expects cpu — device mismatch from fork patch #74"
-            " device-generalization (inputs on CPU, compiled output on device)."
-        ),
-        tests=[
-            "dynamo/test_repros.py::ReproTests::test_intermediate_leaf_requires_grad",
-        ],
     ),
     SkipGroup(
         reason=(
@@ -762,18 +654,7 @@ XFAIL_GROUPS: list[SkipGroup] = [
             " mismatch on device-generalized ReproTests methods."
         ),
         tests=[
-            "dynamo/test_repros.py::ReproTests::test_gather_out_dynamic_shapes",
             "dynamo/test_repros.py::ReproTests::test_out_overload_channels_last",
-            "dynamo/test_repros.py::ReproTests::test_metaclass_descriptor",
-        ],
-    ),
-    SkipGroup(
-        reason=(
-            "[PT 2.14] Higher-order operation 'invoke_subgraph' not"
-            " implemented in the Neuron FxImporter."
-        ),
-        tests=[
-            "dynamo/test_regional_inductor.py::RegionalInductorInvokeSubgraphTests::test_normal_inductor_hop_subgraph_uses_nested_post_grad_config",
         ],
     ),
     SkipGroup(
@@ -806,6 +687,35 @@ XFAIL_GROUPS: list[SkipGroup] = [
         tests=[
             "dynamo/test_error_messages.py::ErrorMessagesTest::test_data_dependent_operator2",
             "dynamo/test_error_messages.py::ErrorMessagesTest::test_dynamic_shape_operator_no_meta_kernel",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "NCC_EMOD023 after an automatic-dynamic recompile. Passes with"
+            " automatic_dynamic_shapes=False."
+        ),
+        tests=[
+            "dynamo/test_functions.py::FunctionTests::test_elipsis",
+            "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksFunctionTests::test_elipsis_nested_graph_breaks",
+            "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksFunctionTests::test_callable_class_nested_graph_breaks",
+            "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_functools_partial_graph_break_preserves_structure",
+            "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_no_grad_nested_fn_graph_break_preserves_structure",
+            "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_no_grad_wrapped_graph_break_preserves_structure",
+            "dynamo/test_nested_graph_breaks.py::NestedGraphBreakTests::test_tree_map_only_graph_break_preserves_structure",
+        ],
+    ),
+    SkipGroup(
+        reason=(
+            "Fork test defect: NameError from a mis-merged test body in the" " fork (83f0242ff9)."
+        ),
+        tests=[
+            "dynamo/test_nested_graph_breaks_wrapped.py::NestedGraphBreaksReproTests::test_preserve_stride_with_clone_nested_graph_breaks",
+        ],
+    ),
+    SkipGroup(
+        reason=("pytest assertion rewriting adds graph breaks. Passes with" " --assert=plain."),
+        tests=[
+            "dynamo/test_error_messages.py::ErrorMessagesTest::test_assert_failure_in_generic_ctx_mgr",
         ],
     ),
 ]

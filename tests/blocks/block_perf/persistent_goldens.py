@@ -22,20 +22,44 @@ STORAGE_PREFIX_ENV = "PERSISTENT_STORAGE_PREFIX"
 REFRESH_REF_PATTERN = re.compile(
     r"main|release-[0-9]+\.[0-9]+(?:\.[0-9]+)?|contribute-[0-9]+\.[0-9]+(?:\.[0-9]+)?"
 )
+# A release branch freezes its gates at the branch cut. It uses the checked-in seeds only.
+FROZEN_REF_PREFIX = "release-"
 SCHEMA_VERSION = 3
 HISTORY_WINDOW = 5
+MAX_RECORDED_RUN_IDS = 256
+MFU_STATISTICS = {"mfu": "third-fastest", "mfu_hostcc": "median"}
 # The namespace identifies the storage layout, not the payload schema.
-CACHE_NAMESPACE = "block-perf-goldens/v1"
+CACHE_NAMESPACE = "block-perf-goldens/v2"
 TRANSFER_TIMEOUT = 60
 CANONICAL_TOLERANCE_RATIOS = (
     Decimal("0.91"),
+    Decimal("0.93"),
+    Decimal("0.935"),
     Decimal("0.94"),
     Decimal("0.96"),
+    Decimal("0.97"),
+    Decimal("0.975"),
+    Decimal("0.98"),
+    Decimal("0.985"),
+    Decimal("0.99"),
+    Decimal("0.995"),
 )
 
 
 class PersistentGoldenError(RuntimeError):
     """Raised when a requested persistent-golden write cannot be completed."""
+
+
+def _valid_run_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]*", value) is not None
+
+
+def _bounded_run_ids(run_ids: set[str], cutoff: int) -> tuple[set[str], int]:
+    """Keep the largest IDs and reject discarded IDs through a cutoff (-1 initially)."""
+    ordered = sorted((value for value in run_ids if int(value) > cutoff), key=int)
+    if len(ordered) > MAX_RECORDED_RUN_IDS:
+        cutoff = int(ordered[-MAX_RECORDED_RUN_IDS - 1])
+    return set(ordered[-MAX_RECORDED_RUN_IDS:]), cutoff
 
 
 def _round_mfu(value) -> float:
@@ -52,6 +76,14 @@ def _threshold_for(baseline: float, ratio: Decimal) -> float:
 def _tolerance_ratio(golden: dict) -> Decimal:
     baseline = Decimal(str(golden["baseline"]))
     threshold = _round_mfu(golden["threshold"])
+    if "tolerance_percent" in golden:
+        tolerance = Decimal(str(golden["tolerance_percent"]))
+        if not tolerance.is_finite() or not 0 < tolerance < 100:
+            raise ValueError("MFU tolerance_percent must be between 0 and 100.")
+        ratio = 1 - tolerance / 100
+        if _threshold_for(float(baseline), ratio) != threshold:
+            raise ValueError("MFU threshold does not match baseline and tolerance_percent.")
+        return ratio
     for ratio in CANONICAL_TOLERANCE_RATIOS:
         if _threshold_for(float(baseline), ratio) == threshold:
             return ratio
@@ -71,19 +103,31 @@ def _normalize_golden(test_id: str, golden: dict) -> dict:
         raise ValueError(f"Invalid golden for '{test_id}': values must be finite")
     if baseline <= 0 or threshold <= 0 or threshold > baseline:
         raise ValueError(f"Invalid golden for '{test_id}': expected 0 < threshold <= baseline")
-    return {
+    normalized = {
         "baseline": baseline,
         "baseline_date": baseline_date,
         "threshold": threshold,
     }
+    if "tolerance_percent" in golden:
+        try:
+            _tolerance_ratio(golden)
+        except (ValueError, ArithmeticError) as exc:
+            raise ValueError(f"Invalid MFU tolerance for '{test_id}': {exc}") from exc
+        normalized["tolerance_percent"] = float(golden["tolerance_percent"])
+    return normalized
 
 
-def read_result_mfu(path: Path) -> float:
+def read_result_mfu(path: Path, expected_statistic: str) -> float:
     try:
         payload = json.loads(path.read_text())
-        value = payload["results"]["metrics"]["mfu_metrics"]["mfu_percent"]
+        metrics = payload["results"]["metrics"]
+        value = metrics["mfu_metrics"]["mfu_percent"]
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise PersistentGoldenError(f"Could not read MFU from {path}: {exc}") from exc
+    if metrics.get("mfu_statistic") != expected_statistic:
+        raise PersistentGoldenError(
+            f"MFU statistic in {path} must be '{expected_statistic}'. Golden refresh stopped."
+        )
     try:
         return _round_mfu(value)
     except (ValueError, ArithmeticError) as exc:
@@ -107,6 +151,13 @@ class PersistentMfuGoldens:
         self.hydration_status = "not-hydrated"
         self.refresh_safe = False
         self.refresh_safe_tests: set[str] = set()
+        self.recorded_run_ids: set[str] = set()
+        self.run_id_cutoff = -1
+        self.advisory_tests = {
+            test["id"]
+            for test in tests
+            if mfu_key == "mfu_hostcc" and test.get("mfu_hostcc_advisory", {}).get(platform)
+        }
 
         self.seed_digests: dict[str, str] = {}
         for test in tests:
@@ -124,13 +175,14 @@ class PersistentMfuGoldens:
             normalized = _normalize_golden(test_id, platform_golden)
             self.source_goldens[test_id] = normalized
             self.tolerance_ratios[test_id] = _tolerance_ratio(normalized)
-            self.history[test_id] = [normalized["baseline"]]
+            self.history[test_id] = []
             seed_test = {
                 key: value
                 for key, value in test.items()
-                if key not in ("mfu", "mfu_hostcc", "host_cc")
+                if key not in ("mfu", "mfu_hostcc", "host_cc", "mfu_hostcc_advisory")
             }
             seed_test[mfu_key] = normalized
+            seed_test["mfu_statistic"] = MFU_STATISTICS[mfu_key]
             seed_json = json.dumps(seed_test, sort_keys=True, separators=(",", ":"))
             self.seed_digests[test_id] = hashlib.sha256(seed_json.encode()).hexdigest()
         self.effective_goldens = copy.deepcopy(self.source_goldens)
@@ -141,6 +193,11 @@ class PersistentMfuGoldens:
     @property
     def has_goldens(self) -> bool:
         return bool(self.source_goldens)
+
+    @staticmethod
+    def _frozen_branch() -> str | None:
+        branch = os.environ.get("GITHUB_REF_NAME", "")
+        return branch if branch.startswith(FROZEN_REF_PREFIX) else None
 
     def _s3_base(self) -> str | None:
         bucket = os.environ.get(STORAGE_BUCKET_ENV)
@@ -204,6 +261,16 @@ class PersistentMfuGoldens:
         if not self.has_goldens:
             self.hydration_status = "not-applicable"
             print(f"=== Persistent goldens: {self.group}/{self.platform} has no MFU gates ===")
+            return self.effective_goldens
+
+        frozen_branch = self._frozen_branch()
+        if frozen_branch is not None:
+            # Do not read S3. The main nightly raises the shared golden.
+            self.hydration_status = "frozen"
+            print(
+                f"=== Persistent goldens: frozen for release branch '{frozen_branch}' "
+                "(checked-in seeds) ==="
+            )
             return self.effective_goldens
 
         uri = self._s3_uri()
@@ -273,6 +340,23 @@ class PersistentMfuGoldens:
         self.cached_goldens = copy.deepcopy(cached_goldens)
         self.cached_history = copy.deepcopy(cached_history)
         self.cached_seed_digests = copy.deepcopy(cached_seed_digests)
+        recorded_run_ids = payload.get("recorded_run_ids", [])
+        run_id_cutoff = payload.get("run_id_cutoff", -1)
+        previous_run_id = payload.get("run_id", "unknown")
+        if (
+            not isinstance(recorded_run_ids, list)
+            or any(not _valid_run_id(value) for value in recorded_run_ids)
+            or type(run_id_cutoff) is not int
+            or run_id_cutoff < -1
+            or (previous_run_id != "unknown" and not _valid_run_id(previous_run_id))
+        ):
+            self.hydration_status = "invalid"
+            print("WARNING: invalid recorded run IDs; using checked-in seed")
+            return self.effective_goldens
+        run_ids = set(recorded_run_ids)
+        if previous_run_id != "unknown":
+            run_ids.add(previous_run_id)
+        self.recorded_run_ids, self.run_id_cutoff = _bounded_run_ids(run_ids, run_id_cutoff)
         self.refresh_safe = True
         stale_tests = set()
         for test_id, source in self.source_goldens.items():
@@ -358,21 +442,25 @@ class PersistentMfuGoldens:
                 test[self.mfu_key][self.platform] = copy.deepcopy(golden)
 
     def refresh(self, output_dir: Path, results: dict[str, bool]) -> bool:
-        if not self.has_goldens:
+        """Record first-attempt outcomes. A failed first attempt breaks the history."""
+        if not self.has_goldens or self._frozen_branch() is not None:
             return False
 
         branch = os.environ.get("GITHUB_REF_NAME", "")
         if not REFRESH_REF_PATTERN.fullmatch(branch):
             print(f"=== Persistent goldens: skip refresh (branch '{branch}' cannot refresh) ===")
             return False
+        run_id = os.environ.get("GITHUB_RUN_ID")
+        if run_id:
+            if not _valid_run_id(run_id):
+                raise PersistentGoldenError("GITHUB_RUN_ID must be a nonnegative integer")
+            if run_id in self.recorded_run_ids or int(run_id) <= self.run_id_cutoff:
+                print("=== Persistent goldens: workflow run already recorded or too old ===")
+                return False
 
-        passed_tests = {
-            test_id
-            for test_id, passed in results.items()
-            if passed and test_id in self.source_goldens
-        }
-        if not passed_tests:
-            print("=== Persistent goldens: skip refresh because no MFU test passed ===")
+        tested = set(results) & self.source_goldens.keys()
+        if not tested:
+            print("=== Persistent goldens: skip refresh because no MFU test ran ===")
             return False
 
         uri = self._s3_uri()
@@ -385,9 +473,9 @@ class PersistentMfuGoldens:
                 "Persistent golden cache was not safely hydrated; refusing to overwrite it"
             )
 
-        refreshable_tests = passed_tests & self.refresh_safe_tests
+        refreshable_tests = tested & self.refresh_safe_tests
         if not refreshable_tests:
-            print("=== Persistent goldens: skip refresh because no passed test is refresh-safe ===")
+            print("=== Persistent goldens: skip refresh because no test is refresh-safe ===")
             return False
 
         now = datetime.now(timezone.utc)
@@ -399,42 +487,39 @@ class PersistentMfuGoldens:
         log_records = {}
         for test_id, current in self.effective_goldens.items():
             old = copy.deepcopy(current)
-            if not results.get(test_id, False):
-                history = self.history[test_id]
-                observations[test_id] = {"outcome": "skipped-failed"}
-                log_records[test_id] = {
-                    "observed": None,
-                    "history": history,
-                    "median": _round_mfu(statistics.median(history)),
-                    "old": old,
-                    "new": old,
-                    "outcome": "skipped-failed",
-                }
-                continue
             if test_id not in self.refresh_safe_tests:
                 history = self.history[test_id]
                 observations[test_id] = {"outcome": "skipped-unsafe"}
                 log_records[test_id] = {
                     "observed": None,
                     "history": history,
-                    "median": _round_mfu(statistics.median(history)),
+                    "median": _round_mfu(statistics.median(history)) if history else None,
                     "old": old,
                     "new": old,
                     "outcome": "skipped-unsafe",
                 }
                 continue
 
-            observed = read_result_mfu(Path(output_dir) / f"{test_id}.json")
-            test_history = (self.history[test_id] + [observed])[-HISTORY_WINDOW:]
+            observed = None
+            test_history = []
+            if results.get(test_id, False) and test_id not in self.advisory_tests:
+                observed = read_result_mfu(
+                    Path(output_dir) / f"{test_id}.json", MFU_STATISTICS[self.mfu_key]
+                )
+                test_history = (self.history[test_id] + [observed])[-HISTORY_WINDOW:]
             updated_history[test_id] = test_history
-            candidate = _round_mfu(statistics.median(test_history))
-            # Never let sustained regressions ratchet the accepted baseline downward.
-            baseline = _round_mfu(max(current["baseline"], candidate))
+            candidate = _round_mfu(statistics.median(test_history)) if test_history else None
+            baseline = current["baseline"]
+            if len(test_history) == HISTORY_WINDOW and min(test_history) >= baseline:
+                baseline = max(baseline, candidate)
             if baseline > current["baseline"]:
                 outcome = "advanced"
                 baseline_date = today
             else:
-                outcome = "retained"
+                if test_id in self.advisory_tests:
+                    outcome = "skipped-advisory"
+                else:
+                    outcome = "retained" if observed is not None else "skipped-failed"
                 baseline_date = current["baseline_date"]
             updated = {
                 "baseline": baseline,
@@ -453,6 +538,9 @@ class PersistentMfuGoldens:
                 "outcome": outcome,
             }
 
+        recorded_run_ids, run_id_cutoff = _bounded_run_ids(
+            self.recorded_run_ids | ({run_id} if run_id else set()), self.run_id_cutoff
+        )
         payload = {
             "schema_version": SCHEMA_VERSION,
             "group": self.group,
@@ -462,7 +550,9 @@ class PersistentMfuGoldens:
             "history": updated_history,
             "observations": observations,
             "refreshed_at": now.isoformat(),
-            "run_id": os.environ.get("GITHUB_RUN_ID", "unknown"),
+            "run_id": run_id or "unknown",
+            "recorded_run_ids": sorted(recorded_run_ids, key=int),
+            "run_id_cutoff": run_id_cutoff,
             "source_commit": os.environ.get("GITHUB_SHA", "unknown"),
         }
         output_dir = Path(output_dir)
@@ -492,17 +582,20 @@ class PersistentMfuGoldens:
                 f"Could not write persistent golden sidecar {output_path}: {exc}"
             ) from exc
 
-        for test_id in refreshable_tests:
+        for test_id in self.refresh_safe_tests:
             self.effective_goldens[test_id] = copy.deepcopy(updated_goldens[test_id])
             self.history[test_id] = copy.deepcopy(updated_history[test_id])
         self.cached_goldens = updated_goldens
         self.cached_history = updated_history
         self.cached_seed_digests = updated_seed_digests
+        self.recorded_run_ids = recorded_run_ids
+        self.run_id_cutoff = run_id_cutoff
 
         outcome_headers = {
             "advanced": "ADVANCED",
             "retained": "RETAINED",
             "skipped-failed": "SKIPPED (failed)",
+            "skipped-advisory": "SKIPPED (advisory)",
             "skipped-unsafe": "SKIPPED (unsafe)",
         }
         for test_id, record in log_records.items():
@@ -510,11 +603,12 @@ class PersistentMfuGoldens:
             history = ", ".join(f"{value:.2f}" for value in record["history"])
             old = record["old"]
             new = record["new"]
+            median = "n/a" if record["median"] is None else f"{record['median']:.2f}"
             print(
                 f"=== PERSISTENT GOLDEN {outcome_headers[record['outcome']]} "
                 f"{self.group.replace('_', '-')}-group/{self.platform} {test_id} ==="
             )
-            print(f"    observed={observed}  history=[{history}]  median={record['median']:.2f}")
+            print(f"    observed={observed}  history=[{history}]  median={median}")
             print(
                 f"    baseline {old['baseline']:.2f} -> {new['baseline']:.2f} "
                 f"({record['outcome']})  threshold {old['threshold']:.2f} -> "

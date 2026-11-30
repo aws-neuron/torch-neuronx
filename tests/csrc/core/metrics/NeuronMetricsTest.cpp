@@ -228,6 +228,12 @@ TEST_F(NeuronMetricsTest, MetricFnTimeRepresentation) {
                                ::testing::HasSubstr("1")));
 }
 
+TEST_F(NeuronMetricsTest, MetricFnTimeTruncatesTheLargerUnits) {
+  EXPECT_EQ(MetricFnTime(1503856969), "01s503ms856.969us");
+  EXPECT_EQ(MetricFnTime(120736796), "120ms736.796us");
+  EXPECT_EQ(MetricFnTime(1999600000), "01s999ms600.000us");
+}
+
 // ============================================================================
 // TimedSection Tests
 // ============================================================================

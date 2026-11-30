@@ -76,11 +76,23 @@ pure Python implementation.
 `NonzeroMLIRImpl` is registered directly through `_C._register_neuron_op`,
 sidestepping `@register_aten`. The Python dispatch path uses `aten_lib.impl`.
 
-**`grouped_mm` is eager-only.** At import, `TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=1`
-selects the ragged `@neuron_op` implementation. Otherwise, a
-`Preprocessing.VALUE_DEPENDENT` `@register_aten` factory pads unaligned group
-offsets. The Dynamo graph-break patch breaks on both grouped-matrix multiply
-entry points.
+**`grouped_mm`.** At import, the dynamic NKI kernels (on unless
+`TORCH_NEURONX_USE_DYNAMIC_NKI_KERNELS=0`) register the ragged `@neuron_op`
+implementation (`GroupedMMRaggedNKIImpl`). Otherwise,
+`TORCH_NEURONX_USE_TILED_GROUPED_MM_KERNELS=1` selects the tiled implementation
+(`GroupedMMTiledImpl`). The aligned implementation (`GroupedMMAlignedImpl`)
+pads each group to whole tiles and runs fixed-shape kernels, so `offs` values
+do not change the compiled shapes. It serves the shapes that the ragged kernels
+decline, and every call when the dynamic and the tiled kernels are off. The
+aligned path supports 2Dx3D, 2Dx2D (any output width), 3Dx2D and 3Dx3D. It
+raises `RuntimeError`, as ATen does, for other ranks, for mixed operand
+dtypes, for dtypes other than float16, bfloat16 or float32, and for invalid
+`offs` (`offs` must be given exactly
+when an operand is 2D, and must be contiguous 1D int32 with one entry per
+group). Under torch.compile, the ragged path goes in a graph:
+`grouped_mm_traced` runs the same kernels through `wrap_nki`, and the
+graph-break patch breaks on each call that the ragged gate rejects. The tiled
+kernels also go in a graph; the aligned path does not.
 
 **CPU fallback** has two active implementation layers. The Python `Operation`
 fallback chain tries registered implementations and then calls

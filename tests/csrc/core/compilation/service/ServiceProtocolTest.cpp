@@ -37,6 +37,42 @@ TEST(ServiceProtocolTest, CompileResponseRoundTrip) {
   EXPECT_EQ(decoded.req_id, 99);
   EXPECT_TRUE(decoded.success);
   EXPECT_EQ(decoded.neff_cache_path, "/cache/ab/cd/abcd1234.neff");
+  EXPECT_EQ(decoded.queue_wait_ns, -1);
+  EXPECT_EQ(decoded.compile_ns, -1);
+}
+
+TEST(ServiceProtocolTest, CompileResponseTimingRoundTrip) {
+  CompileResponse resp;
+  resp.req_id = 7;
+  resp.success = false;
+  resp.error_message = "compiler failed";
+  resp.queue_wait_ns = 1234;
+  resp.compile_ns = 5678901234;
+
+  auto bytes = resp.Serialize();
+  auto decoded = CompileResponse::Deserialize(bytes.data(), bytes.size());
+
+  EXPECT_EQ(decoded.error_message, "compiler failed");
+  EXPECT_EQ(decoded.queue_wait_ns, 1234);
+  EXPECT_EQ(decoded.compile_ns, 5678901234);
+}
+
+TEST(ServiceProtocolTest, CompileResponseWithoutTimingReadsAsUnknown) {
+  CompileResponse resp;
+  resp.req_id = 8;
+  resp.success = true;
+  resp.neff_cache_path = "/cache/a.neff";
+  resp.queue_wait_ns = 10;
+  resp.compile_ns = 20;
+  auto bytes = resp.Serialize();
+  // The older layout ends after the strings.
+  bytes.resize(bytes.size() - 2 * sizeof(int64_t));
+
+  auto decoded = CompileResponse::Deserialize(bytes.data(), bytes.size());
+
+  EXPECT_EQ(decoded.neff_cache_path, "/cache/a.neff");
+  EXPECT_EQ(decoded.queue_wait_ns, -1);
+  EXPECT_EQ(decoded.compile_ns, -1);
 }
 
 TEST(ServiceProtocolTest, EmptyStringsRoundTrip) {

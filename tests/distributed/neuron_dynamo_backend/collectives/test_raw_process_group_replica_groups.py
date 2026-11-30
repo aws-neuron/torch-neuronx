@@ -1,12 +1,9 @@
 """Distributed coverage for raw new_group replica-group reconstruction."""
 
-from unittest.mock import patch
-
 import pytest
 import torch.distributed as dist
 
 from tests.distributed.collective_ops.base_collective_op import BaseCollectiveOpTest
-from torch_neuronx.distributed import mesh_registry
 from torch_neuronx.distributed.mesh_registry import (
     clear_mesh_registry,
     get_all_replica_groups,
@@ -40,22 +37,13 @@ def run_raw_partition_test(rank, world_size, kwargs):
         assert get_all_replica_groups(group.group_name) == fsdp_groups
 
 
-def run_incomplete_partition_test(rank, world_size, kwargs):
-    """A raw partial group errors (loud) and falls back to its local rank cell."""
+def run_lone_group_test(rank, world_size, kwargs):
+    """A lone raw group is completed with the sibling groups of the eager backend."""
     clear_mesh_registry()
     group = dist.new_group(ranks=[0, 1])
 
     if rank in [0, 1]:
-        with patch.object(mesh_registry.logger, "error") as mock_error:
-            result = get_all_replica_groups(group.group_name)
-
-        assert result == [[0, 1]]
-        mock_error.assert_called_once_with(
-            f"No registered replica groups for PG '{group.group_name}' in SPMD mode "
-            "(local ranks [0, 1], world 4); falling back to per-rank groups, "
-            "which violates the SPMD identical-replica-groups invariant and may give wrong "
-            "collectives. Register the mesh or set TORCH_NEURONX_SPMD_DISABLE=1 to opt in."
-        )
+        assert get_all_replica_groups(group.group_name) == [[0, 1], [2, 3]]
 
 
 class TestRawProcessGroupReplicaGroups(BaseCollectiveOpTest):
@@ -70,5 +58,5 @@ class TestRawProcessGroupReplicaGroups(BaseCollectiveOpTest):
         self.distributed_tester.run_test(run_raw_partition_test)
 
     @pytest.mark.multi_device
-    def test_incomplete_partition_errors_and_falls_back(self):
-        self.distributed_tester.run_test(run_incomplete_partition_test)
+    def test_lone_group_completes_siblings(self):
+        self.distributed_tester.run_test(run_lone_group_test)

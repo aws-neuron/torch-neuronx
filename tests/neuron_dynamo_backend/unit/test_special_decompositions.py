@@ -6,6 +6,7 @@ i0, i0e, i1, i1e, bessel_j0, bessel_j1, spherical_bessel_j0,
 ndtri, log_ndtr, laguerre_polynomial_l, polygamma, erfcx.
 """
 
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -447,22 +448,102 @@ class TestIncompleteGammaDecompositionsE2E:
             torch.testing.assert_close(got, exp, rtol=1e-4, atol=1e-4, equal_nan=True)
 
 
+def _polygamma_inputs(low, high, numel=4096, margin=0.05):
+    """Seeded uniform inputs at least ``margin`` away from the integers."""
+    torch.manual_seed(0)
+    x = torch.rand(numel) * (high - low) + low
+    return x[(x - x.round()).abs() > margin]
+
+
+def _polygamma_special_values():
+    return torch.tensor([0.0, -0.0, -3.0, -3e9, float("inf"), float("-inf"), float("nan")])
+
+
+def _polygamma_expected_special(n, x):
+    expected = torch.polygamma(n, x)
+    if n == 1:
+        # eager trigamma is finite at negative-integer poles (pytorch#106692)
+        expected[(x < 0) & (x == x.floor()) & x.isfinite()] = float("inf")
+    return expected
+
+
+class TestPolygammaDecomposition:
+    """CPU-only checks of the reflection used for ``x < 0``."""
+
+    @pytest.mark.parametrize("n", [1, 2, 3, 4, 5])
+    def test_polygamma_matches_reference_across_range(self, n):
+        x = _polygamma_inputs(-40.0, 40.0)
+        got = decompositions.polygamma_decomp(n, x)
+        torch.testing.assert_close(
+            got.double(), torch.polygamma(n, x.double()), rtol=1e-4, atol=1e-5
+        )
+
+    def test_polygamma_zeta_q_nonnegative(self, monkeypatch):
+        # The device zeta lowering is wrong for negative q.
+        qs = []
+
+        def zeta(s, q):
+            qs.append(q)
+            return torch.special.zeta(s, q)
+
+        monkeypatch.setattr(
+            decompositions, "aten", SimpleNamespace(special_zeta=SimpleNamespace(default=zeta))
+        )
+        decompositions.polygamma_decomp(2, _polygamma_inputs(-40.0, 40.0))
+        assert qs[0].min() >= 0
+
+    @pytest.mark.parametrize("n", [1, 2, 3, 4])
+    def test_polygamma_special_values(self, n):
+        x = _polygamma_special_values()
+        got = decompositions.polygamma_decomp(n, x)
+        torch.testing.assert_close(got, _polygamma_expected_special(n, x), equal_nan=True)
+
+
 @pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
 class TestPolygammaDecompositionE2E:
-    # n == 0 (digamma) is not covered; the decomp returns NotImplemented and
-    # aten.digamma runs, which has its own correctness issues on Neuron.
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_polygamma_order_zero(self, dtype):
+        def fn(x):
+            return torch.ops.aten.polygamma.default(0, x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = _polygamma_inputs(-9.0, 9.0, numel=256).to(dtype)
+        result = compiled_fn(x_cpu.to("neuron"))
+        expected = torch.digamma(x_cpu.double()).to(dtype)
+        torch.testing.assert_close(result.cpu(), expected, **_zero_crossing_tol(dtype))
 
     @pytest.mark.parametrize("n", [1, 2, 3])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_polygamma_e2e(self, n, dtype):
-        torch.manual_seed(0)
-
         def fn(x):
             return torch.ops.aten.polygamma.default(n, x)
 
         compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
-        # polygamma is defined for x > 0 (Hurwitz zeta domain).
-        x_cpu = torch.rand((4, 8), dtype=dtype) * 3.0 + 0.5
+        x_cpu = _polygamma_inputs(-9.0, 9.0, numel=256).to(dtype)
         result = compiled_fn(x_cpu.to("neuron"))
-        expected = _special_cpu_reference(fn, x_cpu)
-        torch.testing.assert_close(result.cpu(), expected)
+        # eager fp32 trigamma loses accuracy for x < 0, so compare with fp64
+        expected = torch.polygamma(n, x_cpu.double()).to(dtype)
+        torch.testing.assert_close(result.cpu(), expected, **_zero_crossing_tol(dtype))
+
+    @pytest.mark.parametrize("n", [1, 2, 3, 4])
+    def test_polygamma_negative_inputs(self, n):
+        def fn(x):
+            return torch.ops.aten.polygamma.default(n, x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = _polygamma_inputs(-60.0, 0.5)
+        result = compiled_fn(x_cpu.to("neuron"))
+        expected = torch.polygamma(n, x_cpu.double())
+        torch.testing.assert_close(result.cpu().double(), expected, rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.parametrize("n", [1, 2, 3])
+    def test_polygamma_special_values(self, n):
+        def fn(x):
+            return torch.ops.aten.polygamma.default(n, x)
+
+        compiled_fn = torch.compile(fn, backend="neuron", fullgraph=True)
+        x_cpu = _polygamma_special_values()
+        result = compiled_fn(x_cpu.to("neuron"))
+        torch.testing.assert_close(
+            result.cpu(), _polygamma_expected_special(n, x_cpu), equal_nan=True
+        )

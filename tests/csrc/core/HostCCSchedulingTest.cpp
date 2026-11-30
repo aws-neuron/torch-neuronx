@@ -244,6 +244,26 @@ TEST_F(HostCCSchedulingTest, HasPendingAsyncOperationsReflectsHostInflight) {
   EXPECT_FALSE(stream_->HasPendingAsyncOperations());
 }
 
+TEST_F(HostCCSchedulingTest, LateHostReturnAfterFailReleasesPendingCount) {
+  BlockingHostOp blocking = MakeBlockingHostOp(stream_.get(), "late_host");
+  auto operation = blocking.op;
+  engine_->InjectIntoRuntimeQueue(stream_.get(), operation);
+
+  ASSERT_TRUE(engine_->ScheduleOperation(operation.get(), stream_.get()));
+  ASSERT_TRUE(engine_->HasPendingAsyncOperations());
+
+  auto error = std::make_exception_ptr(std::runtime_error("The stream failed."));
+  stream_->Fail(error);
+  blocking.Release();
+  WaitHostSeqReached(operation->host_completion_seq_);
+  for (int attempt = 0; attempt < 1000 && engine_->HasPendingAsyncOperations(); ++attempt) {
+    engine_->DrainHostCompletions();
+    std::this_thread::sleep_for(1ms);
+  }
+
+  EXPECT_FALSE(engine_->HasPendingAsyncOperations());
+}
+
 // ── ScheduleOperation: kHost gates on prior device-XU retire (NOT retired) ──
 // Setup: stream's last_scheduled_info_ marks a kDeviceXU op with seq=10. NRT
 // reports last completed seq < 10. The kHost op is being considered for

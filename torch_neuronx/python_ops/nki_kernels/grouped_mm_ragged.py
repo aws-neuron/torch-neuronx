@@ -14,10 +14,6 @@ def _grid():
     return (int(get_logical_neuron_cores()),)
 
 
-# Spare output rows for the 2Dx3D kernel's last token tile, sliced off by the caller.
-_OUT_SLACK = 128
-
-
 def grouped_mm_ragged_2d_3d_nki(
     a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
 ) -> torch.Tensor:
@@ -29,16 +25,16 @@ def grouped_mm_ragged_2d_3d_nki(
         offs (torch.Tensor): Arbitrary cumulative expert end offsets.
 
     Returns:
-        torch.Tensor: Result with shape ``(R + 128, D2)`` including spare tail rows.
+        torch.Tensor: Result with shape ``(R, D2)``.
 
     Raises:
         AssertionError: If ``D2`` is not divisible by the launch program count.
 
     Note:
-        Callers must trim the final 128 rows; offsets require no alignment or padding.
+        Offsets require no alignment or padding.
     """
-    # Returns r + _OUT_SLACK rows. The caller must slice: slicing inside the @nki_op
-    # would make its shape inference under-allocate what the kernel writes.
+    # Returns exactly (R, D2): the kernel's ragged tail tile writes its exact per-expert
+    # remainder row count, so there are no spare rows and no caller-side slice.
     return wrap_nki(grouped_mm_ragged_2d_3d)[_grid()](a, b, offs)
 
 
@@ -61,7 +57,7 @@ def grouped_mm_ragged_2d_2d_nki(
     Note:
         Offsets require no alignment or padding.
     """
-    return wrap_nki(grouped_mm_ragged_2d_2d)[_grid()](a, b, offs)
+    return wrap_nki(grouped_mm_ragged_2d_2d)[_grid()](a, b, offs, transpose_a=True)
 
 
 @nki_op("nki_kernels::grouped_mm_ragged_2d_3d")
@@ -76,13 +72,13 @@ def grouped_mm_ragged_2d_3d_op(
         offs (torch.Tensor): Arbitrary cumulative expert end offsets.
 
     Returns:
-        torch.Tensor: Result with shape ``(R + 128, D2)`` including spare tail rows.
+        torch.Tensor: Result with shape ``(R, D2)``.
 
     Raises:
         AssertionError: If ``D2`` is not divisible by the launch program count.
 
     Note:
-        Callers must trim the final 128 rows.
+        Offsets require no alignment or padding.
     """
     return grouped_mm_ragged_2d_3d_nki(a, b, offs)
 
@@ -108,3 +104,45 @@ def grouped_mm_ragged_2d_2d_op(
         Offsets require no alignment or padding.
     """
     return grouped_mm_ragged_2d_2d_nki(a, b, offs)
+
+
+def grouped_mm_ragged_2d_2d_at_nki(
+    a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
+) -> torch.Tensor:
+    """Like ``grouped_mm_ragged_2d_2d_nki``, but with ``a`` passed transposed.
+
+    Computes ``a_t_g^T @ b_g`` per expert. ``a_t`` is ``(T, D1)``, like ``b``, so the kernel
+    reads both operands as-is, with no transpose.
+
+    Args:
+        a_t (torch.Tensor): Transposed left operand with shape ``(T, D1)``.
+        b (torch.Tensor): Right operand with shape ``(T, D2)``.
+        offs (torch.Tensor): Arbitrary cumulative expert end offsets.
+
+    Returns:
+        torch.Tensor: Per-expert result with shape ``(E, D1, D2)``.
+
+    Raises:
+        AssertionError: If ``D2`` is not divisible by the launch program count.
+    """
+    return wrap_nki(grouped_mm_ragged_2d_2d)[_grid()](a_t, b, offs, transpose_a=False)
+
+
+@nki_op("nki_kernels::grouped_mm_ragged_2d_2d_at")
+def grouped_mm_ragged_2d_2d_at_op(
+    a_t: torch.Tensor, b: torch.Tensor, offs: torch.Tensor
+) -> torch.Tensor:
+    """Expose ``grouped_mm_ragged_2d_2d_at_nki`` (``a`` passed transposed) as an NKI op.
+
+    Args:
+        a_t (torch.Tensor): Transposed left operand with shape ``(T, D1)``.
+        b (torch.Tensor): Right operand with shape ``(T, D2)``.
+        offs (torch.Tensor): Arbitrary cumulative expert end offsets.
+
+    Returns:
+        torch.Tensor: Per-expert result with shape ``(E, D1, D2)``.
+
+    Note:
+        Offsets require no alignment or padding.
+    """
+    return grouped_mm_ragged_2d_2d_at_nki(a_t, b, offs)

@@ -223,8 +223,8 @@ ATEN_UPSTREAM_STRICT_XFAIL_PASSES_ON_NEURON = [
 # tests on the same pytest-xdist worker to fail with "NRT model scheduling
 # failed, Unknown status (status: 101)". Skip to prevent cascading failures.
 ATEN_CONV_BACKWARD_NRT_CORRUPTION = [
-    "nn/test_convolution.py::TestConvolutionNNDeviceTypeNEURON::test_conv1d_same_padding_backward_neuron_float32",
-    "nn/test_convolution.py::TestConvolutionNNDeviceTypeNEURON::test_conv2d_same_padding_backward_neuron_float32",
+    "nn/test_convolution.py::TestConvolutionNNDevice*NEURON::test_conv1d_same_padding_backward_neuron_float32",
+    "nn/test_convolution.py::TestConvolutionNNDevice*NEURON::test_conv2d_same_padding_backward_neuron_float32",
 ]
 
 
@@ -232,7 +232,7 @@ ATEN_CONV_BACKWARD_NRT_CORRUPTION = [
 # torch._C._scatter. Skip (not xfail): its body leaks a recompute frame
 # into the worker, later crashing test_full_backward_hook_double_backward.
 ATEN_CHECKPOINT_DATAPARALLEL_LEAK = [
-    "test_autograd.py::TestAutograd::test_checkpointing_without_reentrant_dataparallel",
+    "test_autograd.py::TestAutograd*::test_checkpointing_without_reentrant_dataparallel*",
 ]
 
 

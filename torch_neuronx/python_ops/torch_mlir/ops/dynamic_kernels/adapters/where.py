@@ -2,9 +2,8 @@
 
 `condition` is bool; `a` and `b` share one shape and a supported float dtype. The
 [128, H] NEFF is keyed on (H, a.dtype) with M dynamic — the same scheme as the
-elementwise ops. Bespoke rather than a ``make_elementwise_entry`` row (like
-concat / reduction / gather / scatter) because the factory pads every operand at
-arg0's dtype and width, and arg0 here is a half-width int16 view of a bool mask.
+elementwise ops. Bespoke rather than a ``make_elementwise_entry`` row because
+arg0 is a half-width int16 view of a bool mask.
 Broadcasting is NOT handled: ``can_handle``
 requires the three operands to share one shape, so scalar-``other`` / broadcast
 cases fall back to the default lowering.
@@ -18,24 +17,19 @@ offset) and reinterprets to uint8 in SBUF. This requires H to be even.
 
 import torch
 
-from torch_neuronx.utils import get_logical_neuron_cores
-
 from ..adapter_utils import (
     _SUPPORTED_DTYPES,
     _TILE_M,
     _compile_or_load_neff,
     _dest_buffer,
-    _num_tiles_tensor,
+    _num_rows_tensor,
     _pad_or_contig,
 )
 from ..registry import DynamicNkiEntry, register_dynamic_nki
 
 _GRAPH_NAME = "dynamic_nki_where"
 
-# Row-interleaved LNC sharding, same scheme as the binary elementwise ops: M is
-# padded to one row tile per program, and the NEFF is traced at that many rows.
-_NUM_PROGRAMS = int(get_logical_neuron_cores())
-_ROW_GROUP = _TILE_M * _NUM_PROGRAMS
+_ROW_GROUP = _TILE_M
 
 
 def _can_handle_where(condition, input_a, input_b, out=None, **_) -> bool:
@@ -95,37 +89,40 @@ def _compile_fn(compile_key):
 
 
 def _prepare_io(condition, input_a, input_b, dest=None, **_):
-    """Pad the M rows of all three operands so every LNC program executes the same
-    number of row tiles; the output is sliced back in reshape_output."""
+    """Use exact rows for M >= 128; retain padding below one row tile."""
     H = input_a.shape[-1]  # noqa: N806
     M = input_a.numel() // H  # noqa: N806
     M_ceil = -(-M // _ROW_GROUP) * _ROW_GROUP  # noqa: N806
     device = input_a.device
 
+    exact_rows = M >= _TILE_M
+    rows = M if exact_rows else M_ceil
+
     def to_2d(t):
-        """Flatten and pad an operand to the shared kernel shape.
+        """Flatten an operand to the shared kernel shape, padding below one row tile.
 
         Args:
             t (torch.Tensor): Operand to reshape and pad.
 
         Returns:
-            torch.Tensor: Contiguous or padded tensor with shape ``[M_ceil, H]``.
+            torch.Tensor: Contiguous or padded tensor with shape ``[rows, H]``.
         """
-        return _pad_or_contig(t.reshape(-1, H), M_ceil)
+        view = t.reshape(-1, H)
+        return view.contiguous() if exact_rows else _pad_or_contig(view, M_ceil)
 
-    # Pad/contiguify the bool condition, then view it as int16 ([M_ceil, H//2]) so
+    # Contiguify the bool condition, then view it as int16 ([rows, H//2]) so
     # the kernel's DMA uses a 2-byte element (1-byte dynamic-offset DMA is broken).
     cond2d = to_2d(condition).view(torch.int16)
     a2d = to_2d(input_a)
     b2d = to_2d(input_b)
-    nm = _num_tiles_tensor(M_ceil // _ROW_GROUP, device)
-    dest_buf = dest if M_ceil == M else None
-    outputs = (_dest_buffer(dest_buf, M_ceil, H, input_a.dtype, device),)
+    nm = _num_rows_tensor(rows, device)
+    dest_buf = dest if exact_rows else None
+    outputs = (_dest_buffer(dest_buf, rows, H, input_a.dtype, device),)
     return (cond2d, a2d, b2d, nm), outputs, M
 
 
 def _reshape_output(outputs, original_args):
-    """Slice off the padded rows, restore the operand shape (from input_a)."""
+    """Restore the operand shape, slicing only on the sub-tile path."""
     a = original_args[1]
     H = a.shape[-1]  # noqa: N806
     M = a.numel() // H  # noqa: N806

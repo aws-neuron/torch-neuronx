@@ -47,18 +47,27 @@ void NeuronHostAllocatorImpl::record_stream(
     events.emplace();
   }
   at::neuron::NeuronEvent event;
-  event.record(stream);
+  // free() calls this from a noexcept deleter, and record() raises on a failed
+  // stream. Skip the event, so that the block stays out of the pool.
+  try {
+    event.record(stream);
+  } catch (const std::exception& e) {
+    TORCH_NEURONX_WARN("The stream of a pinned block failed. The block stays allocated.",
+                       "error=", e.what());
+    return;
+  }
   events->push_back(std::move(event));
 }
 
 bool NeuronHostAllocatorImpl::query_event(at::neuron::NeuronEvent& event) {
-  bool completed = true;
   try {
-    completed = event.query();
+    return event.query();
   } catch (const std::exception& e) {
-    TORCH_NEURONX_ERROR("Neuron host allocator failed: ", e.what());
+    // A stalled copy can still write the block, so keep it out of the pool.
+    TORCH_NEURONX_DEBUG("The event of a pinned block has an error. The block stays allocated.",
+                        "error=", e.what());
+    return false;
   }
-  return completed;
 }
 
 }  // namespace torch_neuronx

@@ -103,27 +103,67 @@ print(met.report())
 
 ### Example Output
 
+The output of the example above, with empty NEFF caches on trn2:
+
 ```
 === Neuron Metrics Report ===
 Metric: CompilationCache.CompilationTime
-  TotalSamples: 4
-  Accumulator: 17s479ms254.371us
-  Mean: 04s370ms813.593us
-  Min: 04s260ms271.154us
-  Max: 05s545ms190.693us
+  TotalSamples: 2
+  Accumulator: 02s856ms134.558us
+  Mean: 01s428ms067.279us
+  Min: 01s423ms434.297us
+  Max: 01s432ms700.261us
+
+Metric: CompilationCache.CompilerTime
+  TotalSamples: 2
+  Accumulator: 02s855ms030.864us
+  Mean: 01s427ms515.432us
+  Min: 01s422ms824.000us
+  Max: 01s432ms206.864us
+
+Metric: CompilationCache.LockWaitTime
+  TotalSamples: 2
+  Accumulator: 201.367us
+  Mean: 100.683us
+  Min: 091.087us
+  Max: 110.280us
 
 Metric: CompilationCache.NeffSize
-  TotalSamples: 4
-  Accumulator: 104.00KB
-  Mean: 26.00KB
-  Min: 11.00KB
-  Max: 61.00KB
+  TotalSamples: 2
+  Accumulator: 70.52KB
+  Mean: 35.26KB
+  Min: 11.78KB
+  Max: 58.74KB
 
-Counter: CompilationCache.Hits
+Metric: CompilationCache.ServiceQueueTime
+  TotalSamples: 2
+  Accumulator: 028.467us
+  Mean: 014.233us
+  Min: 012.159us
+  Max: 016.308us
+
+Metric: Dispatch.Total
+  TotalSamples: 2
+  Accumulator: 105ms369.760us
+  Mean: 052ms684.880us
+  Min: 016ms538.686us
+  Max: 088ms831.074us
+
+Metric: NRTHandler.NeffLoadTime
+  TotalSamples: 2
+  Accumulator: 013ms044.343us
+  Mean: 006ms522.172us
+  Min: 006ms063.311us
+  Max: 006ms981.032us
+
+Counter: CompilationCache.InMemoryMisses
   Value: 2
 
-Counter: CompilationCache.Misses
-  Value: 4
+Counter: CompilationCache.PersistentMisses
+  Value: 2
+
+Counter: CompilationCache.TotalCompilations
+  Value: 2
 ```
 
 ### Available metrics
@@ -140,6 +180,8 @@ Compilation stats are collected and exposed using `_C._get_compilation_cache_sta
 | `CompilationCache.InMemoryMisses` | Misses from in-memory cache |
 | `CompilationCache.PersistentHits` | Hits from persistent (disk) cache |
 | `CompilationCache.PersistentMisses` | Misses from persistent cache |
+| `CompilationCache.WaitedPending` | Lookups that wait for a compilation of the same key in this process. They also count as `InMemoryHits`. |
+| `CompilationCache.CompilationFailures` | Compiler backend calls that stop with an error. A cancelled compilation does not count. |
 
 **Metrics:**
 
@@ -147,13 +189,17 @@ Compilation stats are collected and exposed using `_C._get_compilation_cache_sta
 |------|-------------|
 | `CompilationCache.CompilationTime` | Aggregated time spent compiling (with mean/min/max) |
 | `CompilationCache.NeffSize` | Aggregated size of compiled NEFFs (with mean/min/max) |
+| `CompilationCache.LockWaitTime` | Time to obtain the compilation file lock that the processes share |
+| `CompilationCache.ServiceQueueTime` | Time that a compilation waits in the queue of the compilation service. Only the service backend records it. |
+| `CompilationCache.CompilerTime` | Time in neuronx-cc, without the service queue and the RPC |
+| `NRTHandler.NeffLoadTime` | Time to load a NEFF on the device |
 
 #### Concatenation Stats
 
 Collected when `TORCH_NEURONX_METRICS_ENABLED=1` and
 `TORCH_NEURONX_ENABLE_CONCATENATION=1`. Concatenation merges consecutive
-compatible ops into a single fused graph; these metrics show how often it
-runs, how many ops it merges, and how many NEFFs it eliminates.
+compatible ops into one graph. These metrics separate group formation,
+cache lookups, and device completion.
 
 `met.get_metrics_dict("Concatenation")` returns all `Concatenation.*` entries
 as a structured dict.
@@ -168,9 +214,21 @@ as a structured dict.
 | `Concatenation.Fallbacks` | Fell back to op-by-op execution after a merge error |
 | `Concatenation.GroupsCreated` | Concatenated groups produced |
 | `Concatenation.OpsConcatenated` | Original ops absorbed into groups |
-| `Concatenation.GraphsReduced` | NEFFs eliminated (`N` ops → 1 graph saves `N-1`) |
-| `Concatenation.CacheHits` | IR concatenation cache hits |
-| `Concatenation.CacheMisses` | IR concatenation cache misses |
+| `Concatenation.GraphsReduced` | Potential graph reduction at group formation |
+| `Concatenation.CacheHits` | Original IR and merged IR cache hits |
+| `Concatenation.CacheMisses` | Merged IR cache misses |
+| `Concatenation.MergeCacheHits` | Merged IR cache hits only |
+| `Concatenation.MergeCacheMisses` | Merged IR cache misses only |
+| `Concatenation.BufferVisits` | Completed buffer processing calls, including rejected attempts |
+| `Concatenation.GroupsSubmitted` | Merged groups that submitted device work |
+| `Concatenation.GroupsCompleted` | Submitted merged groups that completed with a successful NRT status |
+| `Concatenation.OriginalOpsInCompletedGroups` | Original operations in those completed groups |
+| `Concatenation.GroupsSkipped` | Merged groups whose schedule call produced no device work |
+| `Concatenation.GroupCompilationFailures` | Merged groups that entered compilation recovery |
+| `Concatenation.GroupSubmissionFailures` | Merged groups whose dispatch raised an exception |
+| `Concatenation.GroupExecutionFailures` | Merged groups that completed with an NRT error |
+| `Concatenation.OverlapRejections` | Merged results rejected because the inputs and outputs overlap |
+| `Concatenation.InvalidatedGroupFallbacks` | Merged results replaced with original operations after cache invalidation |
 | `Concatenation.CacheInvalidations` | Cache entries invalidated due to failures |
 | `Concatenation.BoundaryFlushes` | Buffer flushes triggered by a non-fusible boundary op |
 | `Concatenation.StreamChangeFlushes` | Buffer flushes due to stream changes |
@@ -182,20 +240,21 @@ as a structured dict.
 |------|-------------|
 | `Concatenation.ProcessingTime` | End-to-end time per concatenation attempt |
 | `Concatenation.MergeTime` | Time spent in the IR merge pipeline |
+| `Concatenation.BufferProcessingTime` | Time for a buffer processing call, including early returns and errors |
 | `Concatenation.BufferSize` | Ops in the pending-op buffer at flush time |
 | `Concatenation.GroupSize` | Ops per concatenated group |
 
 **Op-tracking APIs** (always on, no env var needed). The
 `ConcatenatedOpTracker` records which original ops were merged into which
-group and how many times each group executed (count of 1 means compiled but
-never reused; count > 1 means cache hits):
+group. The legacy execution count API counts group formation by operation name.
+These counts do not prove device execution or compilation cache reuse.
 
 ```python
 import torch_neuronx
 
 torch_neuronx.get_concatenation_status()              # is_active, diagnosis, etc.
 torch_neuronx.get_concatenated_ops()                  # group_name -> [original_ops]
-torch_neuronx.get_concatenated_op_execution_counts()  # group_name -> exec count
+torch_neuronx.get_concatenated_op_execution_counts()  # group_name -> formation count
 torch_neuronx.get_concatenation_profiles()            # per-type merge times (opt-in, see below)
 torch_neuronx.clear_op_tracking()                     # reset trackers between runs
 ```
@@ -205,9 +264,83 @@ torch_neuronx.clear_op_tracking()                     # reset trackers between r
 dispatch was too slow for the buffer to accumulate), or **DISABLED**.
 
 Per-type profiling (`get_concatenation_profiles()`) records per-invocation
-merge times and group sizes. It uses unbounded memory and is opt-in via
+merge times and group sizes. Histories have bounded storage. Enable profiling with
 `met.set_concatenation_profiling_enabled(True)` or
 `TORCH_NEURONX_CONCATENATION_PROFILING=1`.
+
+`set_enabled(True)` enables framework metrics and concat collection. The
+`TORCH_NEURONX_METRICS_ENABLED` environment setting also supplies the concat default.
+Use `TORCH_NEURONX_CONCATENATION_METRICS_ENABLED=0` or `1` to override that default.
+Use `set_concatenation_metrics_enabled` after `set_enabled` for an independent runtime override.
+Profiling uses its own switch and `TORCH_NEURONX_CONCATENATION_PROFILING` setting.
+All concat counters use `NeuronMetricsArena`, so standard counter queries, reports,
+and clears include them without a separate export merge.
+
+**Group records for block tests**
+
+Enable group records before the test. Synchronize before each reset and snapshot.
+The reset clears observations. It keeps the IR and compilation caches.
+
+```python
+import torch
+import torch_neuronx.metrics as met
+
+met.set_concatenation_metrics_enabled(True, max_records=1024)
+torch.neuron.synchronize()
+met.clear_all()
+
+output = block(inputs)
+torch.neuron.synchronize()
+observed = met.get_concatenation_group_metrics()
+completed = [group for group in observed["groups"] if group["state"] == "completed"]
+assert observed["dropped_records"] == 0
+assert any(group["original_op_count"] >= 2 for group in completed)
+```
+
+Each group record contains these fields:
+
+| Field | Meaning |
+|-------|---------|
+| `group_id` | Unique group instance ID, including repeated executions |
+| `original_op_count` | Number of original operations, excluding allocation and deallocation hints |
+| `device_id`, `stream_id` | Device and logical stream for the group |
+| `state` | `formed`, `ready`, `submitted`, `completed`, `compilation_failed`, `submission_failed`, `execution_failed`, or `skipped` |
+| `device_submitted` | Whether the merged kernel submitted device work |
+
+The snapshot also contains `fallbacks` and `dropped_records`.
+Each fallback record contains `fallback_id`, `reason`, and `original_op_count`.
+Fallback records describe buffer visits or rejected merged results. The same operations can appear in more than one visit.
+Compilation and execution failures use the group state.
+
+Fallback reasons use these codes:
+
+| Code | Meaning |
+|------|---------|
+| `processing_failure` | Buffer processing failed. The existing log contains the error message. |
+| `unknown_exception` | Buffer processing caught an exception without a standard error message. |
+| `invalidated_cache_entry` | A merged cache key was previously marked invalid. |
+| `input_output_overlap` | The overlap check rejected a merged result. |
+
+Without environment settings, collection is disabled by default. Each record type retains at most `max_records` entries and removes the oldest entries first.
+Configuration allocates two fixed record buffers. Runtime recording overwrites scalar records without string copies or heap allocation.
+The tracker still takes a mutex for each record or state update.
+Records do not retain tensors or operation contexts. Snapshot reads allocate copies and convert state and reason codes to strings.
+Group IDs identify execution instances. They do not identify operation names or cache keys.
+Use `get_concatenated_ops()` for the existing name diagnostics. These diagnostics are separate from the instance records.
+`dropped_records` counts evictions and diagnostic recording failures. A nonzero count means the observations are incomplete.
+Disabling tracking stops new records. Pending groups can still reach a terminal state.
+Changing a record or sample limit retains the newest entries. IDs remain unique after clearing.
+A smaller profile type limit retains names in lexical order and counts removed invocations in `dropped_types`.
+
+Capture separate snapshots for the first run and repeated runs. Reset observations between runs after synchronization.
+Keep correctness checks separate: compare outputs, gradients, and parameter updates with concatenation enabled and disabled.
+Use identical inputs and weights. A completed group record proves execution, not numerical correctness.
+Use a small positive execution requirement while correctness fixes reduce the number of valid groups.
+
+Measure latency and peak memory in separate runs with detailed tracking disabled.
+The existing memory APIs measure device allocations. Group size is not a memory measurement.
+The benchmark saves these observations under `concatenation_metrics` when collection is enabled and `--save_results` is set.
+These observations cover warmup and benchmark runs in the current process.
 
 ### Available APIs
 
@@ -227,6 +360,8 @@ met.clear_all()              # Reset everything
 met.is_enabled()             # Check if metrics enabled
 met.set_enabled(True)        # Enable metrics collection
 met.set_concatenation_profiling_enabled(True)  # Toggle per-type concat profiling
+met.set_concatenation_metrics_enabled(True)  # Toggle bounded group records
+met.get_concatenation_group_metrics()  # Get group states, counts, and fallback reasons
 ```
 
 ---
@@ -344,7 +479,18 @@ mem.reset_accumulated_memory_stats(device=None) # Reset counters
 mem.peak_memory_stats(device=None)      # Peak snapshot (frozen at all-time peak)
 mem.segment_pool_analysis(device=None)  # Fragmentation & efficiency analysis
 mem.segment_pool_analysis_summary(device=None)  # Formatted analysis string
+mem.mem_get_info(device=None)           # (free, total) HBM bytes from the runtime
 ```
+
+The device-generic `torch.accelerator` memory functions also work on Neuron,
+for example `torch.accelerator.memory_allocated()` and
+`torch.accelerator.get_memory_info()`. They read the same statistics as the
+`torch.neuron` functions, but they report only the `all` pool: their
+`large_pool` and `small_pool` values are 0.
+
+Like `torch.neuron.memory_stats()`, they do not wait for the queued operations
+of the device, so a read right after an allocation or a free can miss it. Call
+`torch.neuron.synchronize()` first for an exact value.
 
 ---
 

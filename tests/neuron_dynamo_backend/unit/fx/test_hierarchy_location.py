@@ -2,6 +2,9 @@
 Unit tests for hierarchy location encoding in MLIR.
 """
 
+import os
+import sys
+
 import pytest
 import torch
 import torch.nn as nn
@@ -12,6 +15,8 @@ from torch_neuronx.neuron_dynamo_backend.fx.fx_importer import (
     NeuronContextCache,
     NeuronFxImporter,
     _get_hierarchy_string,
+    _import_roots,
+    _relative_source_path,
 )
 
 
@@ -389,6 +394,34 @@ class TestNeuronFxImporterMLIROutput:
         import re
 
         assert re.search(r":\d+", mlir_text)
+
+    def test_source_file_has_no_absolute_path(self):
+        mlir_text = self._get_mlir_text(SimpleLinear())
+        assert "test_hierarchy_location.py" in mlir_text
+        assert f'"{os.path.abspath(__file__)}"' not in mlir_text
+
+    def test_import_survives_removed_cwd_and_non_str_sys_path(self, tmp_path, monkeypatch):
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        monkeypatch.setattr(sys, "path", [*sys.path, None, b"/bytes"])
+        assert "test_hierarchy_location.py" in self._get_mlir_text(SimpleLinear())
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/venv/lib/site-packages/torch/nn/linear.py", "torch/nn/linear.py"),
+        ("/work/repo/pkg/model.py", "pkg/model.py"),
+        ("/work/other/run.py", "other/run.py"),
+        ("/elsewhere/x.py", "/elsewhere/x.py"),
+        ("<eval_with_key>.0", "<eval_with_key>.0"),
+    ],
+)
+def test_relative_source_path_uses_the_longest_root(path, expected):
+    roots = _import_roots(("/work", "/work/repo", "/venv/lib/site-packages"), "/")
+    assert _relative_source_path(path, roots) == expected
 
 
 class TestHasHierarchyFlag:

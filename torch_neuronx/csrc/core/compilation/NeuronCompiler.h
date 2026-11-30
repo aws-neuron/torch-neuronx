@@ -1,12 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "torch_neuronx/csrc/core/compilation/CacheEntry.h"
 
 namespace at::neuron {
+
+class NccWorker;
 
 // Configuration for neuronx-cc compilation.
 struct CompilationConfig {
@@ -25,6 +28,10 @@ struct CompilationConfig {
 
   // Additional compiler arguments
   std::string additional_args;
+
+  // The neuronx-cc worker of the compilation service that runs the compile, or nullptr to run
+  // neuronx-cc directly. Set by NeuronCompilationService.
+  std::shared_ptr<NccWorker> ncc_worker;
 
   // Create config from environment (platform, cores, opt level, flags).
   static CompilationConfig FromEnvironment();

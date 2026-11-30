@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import torch_neuronx
+from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
 
 
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
@@ -153,3 +154,91 @@ class TestMaxRegistration:
         assert values.dtype == torch.bool
         torch.testing.assert_close(values.cpu(), expected_values)
         torch.testing.assert_close(indices.cpu(), expected_indices)
+
+
+# Ties in rows 0 and 3, an all-True row, and an all-False row.
+_BOOL_ROWS = torch.tensor(
+    [
+        [True, False, True, False],
+        [True, True, True, True],
+        [False, False, False, False],
+        [False, True, False, True],
+    ]
+)
+
+
+def _bool_call(fn, compiled):
+    return torch.compile(fn, backend="neuron", fullgraph=True) if compiled else fn
+
+
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestBoolMaxMinDim:
+    """Bool max.dim and min.dim match CPU values and first-occurrence indices in both paths."""
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("keepdim", [False, True])
+    @pytest.mark.parametrize("dim", [0, 1, -1])
+    @pytest.mark.parametrize("op", [torch.max, torch.min], ids=["max", "min"])
+    def test_bool_dim_matches_cpu(self, op, dim, keepdim, compiled):
+        """Values stay bool and indices pick the first maximum or minimum, as on CPU."""
+
+        def fn(t):
+            return op(t, dim, keepdim)
+
+        with track_neuron_ops():
+            values, indices = _bool_call(fn, compiled)(_BOOL_ROWS.to("neuron"))
+            if not compiled:
+                assert_op_runs_on_neuron(f"aten::{op.__name__}.dim")
+        expected_values, expected_indices = fn(_BOOL_ROWS)
+        assert values.dtype == torch.bool
+        assert indices.dtype == torch.int64
+        assert torch.equal(values.cpu(), expected_values)
+        assert torch.equal(indices.cpu(), expected_indices)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("op", [torch.max, torch.min], ids=["max", "min"])
+    def test_bool_dim_3d(self, op, compiled):
+        """A 3-D bool input reduced over the middle dimension matches CPU."""
+        x = torch.rand(3, 5, 4, generator=torch.Generator().manual_seed(0)) > 0.5
+
+        def fn(t):
+            return op(t, 1)
+
+        with track_neuron_ops():
+            values, indices = _bool_call(fn, compiled)(x.to("neuron"))
+            if not compiled:
+                assert_op_runs_on_neuron(f"aten::{op.__name__}.dim")
+        expected_values, expected_indices = fn(x)
+        assert torch.equal(values.cpu(), expected_values)
+        assert torch.equal(indices.cpu(), expected_indices)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("op", [torch.max, torch.min], ids=["max", "min"])
+    def test_bool_dim_empty_raises(self, op, compiled):
+        """Reducing an empty bool dimension raises, as on CPU."""
+
+        def fn(t):
+            return op(t, 0)
+
+        x = torch.zeros(0, 3, dtype=torch.bool)
+        with pytest.raises(IndexError, match="Expected reduction dim 0 to have non-zero size"):
+            fn(x)
+        with pytest.raises((IndexError, RuntimeError), match="Expected reduction dim 0"):
+            _bool_call(fn, compiled)(x.to("neuron"))
+            torch.neuron.synchronize()
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("op", [torch.amax, torch.amin], ids=["amax", "amin"])
+    def test_bool_amax_amin_match_cpu(self, op, compiled):
+        """amax and amin on bool keep their own lowering and match CPU."""
+
+        def fn(t):
+            return op(t, 1), op(t, 0, keepdim=True)
+
+        with track_neuron_ops():
+            results = _bool_call(fn, compiled)(_BOOL_ROWS.to("neuron"))
+            if not compiled:
+                assert_op_runs_on_neuron(f"aten::{op.__name__}")
+        for result, expected in zip(results, fn(_BOOL_ROWS), strict=True):
+            assert result.dtype == torch.bool
+            assert torch.equal(result.cpu(), expected)

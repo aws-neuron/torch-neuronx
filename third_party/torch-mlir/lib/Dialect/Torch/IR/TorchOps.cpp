@@ -1858,14 +1858,46 @@ static OpFoldResult comparisonScaleFolder(DenseElementsAttr lhs, Attribute rhs,
 
   auto ctx = lhs.getContext();
   auto tensorETy = cast<RankedTensorType>(lhs.getType()).getElementType();
+  // Compare a float tensor with the scalar cast to the tensor dtype as PyTorch
+  // does (through f32 for narrower types). Fold int tensors only with an int.
+  if (auto floatETy = dyn_cast<mlir::FloatType>(tensorETy)) {
+    const llvm::fltSemantics &sem = floatETy.getFloatSemantics();
+    const llvm::fltSemantics &castSem =
+        floatETy.getWidth() < 32 ? APFloat::IEEEsingle() : sem;
+    APFloat scalar(castSem);
+    bool losesInfo = false;
+    if (auto intAttr = dyn_cast<IntegerAttr>(rhs)) {
+      scalar.convertFromAPInt(intAttr.getValue(), /*isSigned=*/true,
+                              APFloat::rmNearestTiesToEven);
+    } else if (auto floatAttr = dyn_cast<FloatAttr>(rhs)) {
+      scalar = floatAttr.getValue();
+      scalar.convert(castSem, APFloat::rmNearestTiesToEven, &losesInfo);
+    } else {
+      return nullptr;
+    }
+    scalar.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
+    rhs = FloatAttr::get(floatETy, scalar);
+  } else if (isa<FloatAttr>(rhs) || !isa<IntegerType>(tensorETy)) {
+    return nullptr;
+  }
+  // PyTorch reads a bool tensor as 0 or 1 against an int64 scalar, and wraps
+  // the scalar into any other int tensor dtype.
+  bool isBool = tensorETy.isInteger(1);
+  bool unsign = !isBool && tensorETy.isUnsignedInteger();
+  auto widenInt = [&](APInt tensorAP, APInt scalarAP) {
+    unsigned bits = scalarAP.getBitWidth();
+    if (!isBool) {
+      APInt narrow = scalarAP.zextOrTrunc(tensorAP.getBitWidth());
+      scalarAP = unsign ? narrow.zextOrTrunc(bits) : narrow.sextOrTrunc(bits);
+    }
+    tensorAP = (isBool || unsign) ? tensorAP.zextOrTrunc(bits)
+                                  : tensorAP.sextOrTrunc(bits);
+    return std::make_pair(tensorAP, scalarAP);
+  };
   if (lhs.isSplat()) {
     if (auto intAttr = dyn_cast<IntegerAttr>(rhs)) {
-      auto unsign = cast<IntegerType>(tensorETy).isUnsigned();
-      auto scalarAP = intAttr.getValue();
-      auto tensorAP = lhs.getSplatValue<IntegerAttr>().getValue();
-      tensorAP = APInt(
-          scalarAP.getBitWidth(),
-          unsign ? tensorAP.getZExtValue() : tensorAP.getSExtValue(), !unsign);
+      auto [tensorAP, scalarAP] = widenInt(
+          lhs.getSplatValue<IntegerAttr>().getValue(), intAttr.getValue());
       auto resultBool = intFolder(tensorAP, scalarAP, unsign);
       auto resultAP = IntegerAttr::get(IntegerType::get(ctx, 1), resultBool);
       return DenseElementsAttr::get(resultTy.toBuiltinTensor(), resultAP);
@@ -1890,13 +1922,9 @@ static OpFoldResult comparisonScaleFolder(DenseElementsAttr lhs, Attribute rhs,
     return nullptr;
 
   if (auto intAttr = dyn_cast<IntegerAttr>(rhs)) {
-    auto unsign = cast<IntegerType>(tensorETy).isUnsigned();
     llvm::SmallVector<bool> values;
-    for (auto tensorAP : lhs.getValues<APInt>()) {
-      auto scalarAP = intAttr.getValue();
-      tensorAP = APInt(
-          scalarAP.getBitWidth(),
-          unsign ? tensorAP.getZExtValue() : tensorAP.getSExtValue(), !unsign);
+    for (auto value : lhs.getValues<APInt>()) {
+      auto [tensorAP, scalarAP] = widenInt(value, intAttr.getValue());
       auto resultBool = intFolder(tensorAP, scalarAP, unsign);
       values.push_back(resultBool);
     }

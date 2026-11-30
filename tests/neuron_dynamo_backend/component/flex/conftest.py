@@ -1,9 +1,11 @@
 """Shared fixtures for the flex_attention component tests."""
 
-import os
 from unittest.mock import patch
 
 import pytest
+import torch
+
+from torch_neuronx.python_ops.nki_kernels import _flex_document_route as route
 
 
 @pytest.fixture
@@ -12,15 +14,23 @@ def disable_flex_attention_device_check():
         yield
 
 
-@pytest.fixture
-def enable_nki_free_var():
-    """A mask or score that captures a tensor lowers only with this set; it is off by default."""
-    prev = os.environ.get("TORCH_NEURONX_ENABLE_NKI_FREE_VAR")
-    os.environ["TORCH_NEURONX_ENABLE_NKI_FREE_VAR"] = "1"
-    try:
+@pytest.fixture(autouse=True)
+def _compiled_flex_graphs(request):
+    """Keep compiled flex_attention graphs on the lowering passes, except in ``eager_graphs`` tests.
+
+    The backend runs a graph of one flex_attention call on the eager kernels. These tests check
+    the passes, so they keep such graphs on them.
+    """
+    if "eager_graphs" in request.fixturenames:
         yield
-    finally:
-        if prev is None:
-            os.environ.pop("TORCH_NEURONX_ENABLE_NKI_FREE_VAR", None)
-        else:
-            os.environ["TORCH_NEURONX_ENABLE_NKI_FREE_VAR"] = prev
+        return
+    with patch.object(route, "eager_graph", lambda gm: None):
+        yield
+
+
+@pytest.fixture
+def eager_graphs():
+    """Let the backend run a compiled graph of one flex_attention call on the eager kernels."""
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()

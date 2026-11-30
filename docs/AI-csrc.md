@@ -43,9 +43,9 @@ The local backend invokes the kernel execution callback, which calls
 temp files and atomic renames. Readers do not see a partial NEFF. It uses two-level
 directory sharding: `{dir}/ab/cd/abcd...neff`. The directory comes from
 `TORCH_NEURONX_NEFF_CACHE_DIR` and defaults to `/tmp/neff_cache`. Set
-`TORCH_NEURONX_NEFF_DISABLE_CACHE` to disable it. `FileLock` normally coordinates
-processes. After its timeout, it replaces the lock path without checking the owner.
-A compile that exceeds the timeout can run concurrently in two processes.
+`TORCH_NEURONX_NEFF_DISABLE_CACHE` to disable it. `FileLock` coordinates the
+processes that share this cache. On timeout, the waiter gives up and leaves the lock
+file in place. A live holder keeps the lock until it finishes.
 
 **Concatenation engine (`torch_neuronx/csrc/core/concatenation/`).** Groups consecutive
 compatible ops into one fused compile/execute via time-based buffering: ops

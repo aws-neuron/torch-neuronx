@@ -120,6 +120,14 @@ class OperationPrologue {
       const std::vector<at::neuron::TensorContext>& input_contexts, const std::string& op_name,
       const std::vector<std::vector<TensorTransformation>>& kernel_transforms = {});
 
+  // Returns the shape of each deduped input slot, the same shapes that the merge path gives
+  // ApplyInputDedup. Builds the transformation tasks only, with no MLIR.
+  static std::vector<std::vector<int64_t>> DedupedInputShapes(
+      const std::vector<void*>& input_ptrs,
+      const std::vector<at::neuron::TensorContext>& input_contexts, const std::string& op_name,
+      const std::vector<std::vector<TensorTransformation>>& kernel_transforms,
+      const std::vector<size_t>& input_dedup_map, size_t deduped_input_count);
+
   // Allow OperationEpilogue to reuse CollectTransformationTasks
   friend class OperationEpilogue;
 
@@ -210,6 +218,13 @@ class OperationEpilogue {
       const std::vector<void*>& output_ptrs,
       const std::vector<at::neuron::TensorContext>& output_contexts, const std::string& op_name,
       const std::vector<std::vector<TensorTransformation>>& kernel_transforms = {});
+
+  // Returns EpilogueResult::scatter_iota_output_indices of these transformations. Builds the
+  // transformation tasks only, with no MLIR.
+  static std::vector<size_t> ScatterIotaOutputIndices(
+      const std::vector<void*>& output_ptrs,
+      const std::vector<at::neuron::TensorContext>& output_contexts, const std::string& op_name,
+      const std::vector<std::vector<TensorTransformation>>& kernel_transforms);
 };
 
 }  // namespace lazy

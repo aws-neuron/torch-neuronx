@@ -12,8 +12,7 @@ name: PR gate
 # GitHub resolves pull_request_target against the default branch. It ignores the
 # pull request base branch. On any other branch this file is inert. There is no
 # run and no error. labeler.yml shows the result: it returns 404 "not found on
-# the default branch" and has never run. The owner who makes the next contribute
-# branch default must copy this file to it.
+# the default branch" and has never run. The default branch is main.
 #
 # WARNING: this workflow must never check out or run pull request code.
 # pull_request_target gives the job a write-scoped token while the pull request
@@ -28,7 +27,7 @@ name: PR gate
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
-    branches: ['contribute-*']
+    branches: [main]
 
 permissions: {}
 

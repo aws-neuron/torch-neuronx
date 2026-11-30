@@ -26,8 +26,8 @@ class CompilationThreadPool {
   CompilationThreadPool(const CompilationThreadPool&) = delete;
   CompilationThreadPool& operator=(const CompilationThreadPool&) = delete;
 
-  // Submits a task to the pool.
-  void Submit(Task task);
+  // Returns false after shutdown starts. Accepted tasks drain before shutdown completes.
+  bool Submit(Task task);
 
   // Shuts down and waits for pending tasks.
   void Shutdown();

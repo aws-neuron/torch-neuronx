@@ -2136,7 +2136,7 @@ class GraphNodeImporter:
                 "set (zip would silently truncate)"
             )
             for ph, val in zip(placeholders, operand_values):
-                sub.bind_node_value(ph, val)
+                sub._bind_placeholder(ph, val)
             sub.import_nodes(branch_graph.nodes, skip_placeholders_outputs=True)
             output_node = next(n for n in branch_graph.nodes if n.op == "output")
             out_arg = output_node.args[0]
@@ -2156,6 +2156,110 @@ class GraphNodeImporter:
                 self.bind_node_value(node, value, i)
         else:
             self.bind_node_value(node, if_op.results[0])
+
+    def _bind_placeholder(self, node: torch_fx.Node, value: Value):
+        """Binds a subgraph placeholder to ``value`` as import_nodes binds a graph
+        placeholder: a symbolic placeholder also resolves a raw SymInt argument."""
+        self.bind_node_value(node, value)
+        val = node.meta.get("val")
+        if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+            self._sym_to_value[str(val)] = value
+
+    def _import_hop_invoke_subgraph(
+        self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator
+    ):
+        """Imports the torch._higher_order_ops.invoke_subgraph HOP.
+
+        Args format: (subgraph, identifier, *operands)
+        The subgraph is a get_attr node. All call sites of one
+        nested_compile_region share the same GraphModule.
+
+        Emits one private func.func for each distinct subgraph and a func.call
+        at each call site.
+        """
+        subgraph_node, identifier, *operands = node.args
+        assert (
+            subgraph_node.op == "get_attr"
+        ), f"Expected get_attr for subgraph, got {subgraph_node.op}"
+        subgraph = getattr(node.graph.owning_module, subgraph_node.target)
+        operand_values = [self._import_argument(loc, operand) for operand in operands]
+
+        output_node = next(n for n in subgraph.graph.nodes if n.op == "output")
+        out_arg = output_node.args[0]
+        out_nodes = out_arg if isinstance(out_arg, (list, tuple)) else [out_arg]
+
+        # A None output has no value to return. The callee omits it and the
+        # call site binds a none constant in its position.
+        result_types = [
+            self._cc.node_val_to_type(n) for n in out_nodes if n is not None
+        ]
+        func_name = self._import_invoke_subgraph_func(
+            loc, subgraph, identifier or subgraph_node.target, out_nodes, result_types
+        )
+        call = Operation.create(
+            "func.call",
+            attributes={"callee": FlatSymbolRefAttr.get(func_name)},
+            results=result_types,
+            operands=operand_values,
+            loc=loc,
+        )
+        call_results = iter(call.results)
+        results = [
+            self._import_argument(loc, None) if a is None else next(call_results)
+            for a in out_nodes
+        ]
+
+        if isinstance(node.meta.get("val"), (list, tuple)):
+            self._multi_result_nodes.add(node)
+            for i, value in enumerate(results):
+                self.bind_node_value(node, value, i)
+        else:
+            self.bind_node_value(node, results[0])
+
+    def _import_invoke_subgraph_func(
+        self,
+        loc: Location,
+        subgraph: GraphModule,
+        base_name: str,
+        out_nodes: Sequence[Optional[Node]],
+        result_types: List[IrType],
+    ) -> str:
+        """Imports an invoke_subgraph body as a private func.func one time."""
+        fx_importer = self.fx_importer
+        func_names = fx_importer._graph_module_to_func_name
+        # import_program also imports child modules, with their None results. Use
+        # a separate key, because this callee has no None results.
+        key = ("invoke_subgraph", id(subgraph))
+        if key in func_names:
+            return func_names[key]
+
+        placeholders = [n for n in subgraph.graph.nodes if n.op == "placeholder"]
+        ftype = FunctionType.get(
+            [self._cc.node_val_to_type(n) for n in placeholders],
+            result_types,
+            context=self._c,
+        )
+        with loc:
+            func = func_dialect.FuncOp(
+                f"invoke_subgraph_{base_name}",
+                ftype,
+                ip=fx_importer._m_ip,
+                visibility="private",
+            )
+            entry_block = Block.create_at_start(func.body, ftype.inputs)
+        sub = GraphNodeImporter(fx_importer, self._c, self._cc, entry_block)
+        for ph, arg in zip(placeholders, entry_block.arguments):
+            sub._bind_placeholder(ph, arg)
+        sub.import_nodes(subgraph.graph.nodes, skip_placeholders_outputs=True)
+        with InsertionPoint(entry_block):
+            func_dialect.ReturnOp(
+                [sub._import_argument(loc, n) for n in out_nodes if n is not None],
+                loc=loc,
+            )
+        # The symbol table renames the func.func if the name is already in use.
+        func_name = StringAttr(fx_importer.symbol_table.insert(func)).value
+        func_names[key] = func_name
+        return func_name
 
     def _import_hop_auto_functionalized(
         self, loc: Location, node: torch_fx.Node, hop: HigherOrderOperator

@@ -16,13 +16,15 @@ Each test class pins one behavior a compile-only consumer relies on:
   an artifact per compiled subgraph, reachable from the outputs.
 
 Device-free (compile_only() context), gated on neuronxcc like the rest of the
-compile-only suite.
+compile-only suite. One exception: TestCompileOnlyLeavesNoProcessState runs ops
+on a device after the context and needs a Neuron device.
 """
 
 import pytest
 import torch
 import torch.nn as nn
 
+import torch_neuronx
 from tests.neuron_dynamo_backend.compile_only_utils import (
     COMPILE_ONLY_FAKE_INSTANCE,
     COMPILE_ONLY_LOGICAL_NC,
@@ -470,3 +472,43 @@ class TestCompileOnlyCleanShutdown:
         )
         assert proc.returncode == 0, "eager compile-only subprocess did not exit cleanly"
         assert parse_result_line(proc.stdout) == "ok"
+
+
+@requires_compiler
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestCompileOnlyLeavesNoProcessState:
+    """compile_only() must not change what runs after the context.
+
+    A compile-only op never executes its lazy kAlloc or kWrite. A tensor made
+    inside the context is device-free by design and has no device data. The
+    scalar device cache is shared by the whole process, so a scalar value first
+    used inside the context must still work outside it. Regression: the slot
+    stayed unbound and every later op with that value failed with
+    "Tensor not bound: lazy alloc kAlloc may not have executed".
+
+    The constants are unusual values that no other test in the tree uses, so
+    the first use in the process happens inside the context.
+    """
+
+    def test_scalar_first_used_inside_context_runs_outside(self):
+        from torch_neuronx.compiler import compile_only
+
+        value = 1234.5678
+        with compile_only(_opts()):
+            inside = torch.empty(16, device="neuron") + value
+        assert inside.device.type == "neuron"  # device-free: no data to read
+
+        x = torch.arange(16, dtype=torch.float32)
+        got = (x.to("neuron") + value).cpu()
+        torch.testing.assert_close(got, x + value, msg=f"scalar {value} failed after compile_only")
+
+    def test_normal_params_first_used_inside_context_run_outside(self):
+        from torch_neuronx.compiler import compile_only
+
+        mean, std = 7.0625, 3.25
+        with compile_only(_opts()):
+            torch.empty(8, device="neuron").normal_(mean, std)
+
+        out = torch.empty(1 << 16, device="neuron").normal_(mean, std).cpu()
+        assert abs(out.mean().item() - mean) < 0.1 * std, f"normal_({mean}, {std}) mean off"
+        assert abs(out.std().item() - std) < 0.1 * std, f"normal_({mean}, {std}) std off"

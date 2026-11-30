@@ -75,8 +75,10 @@ std::shared_ptr<DispatchCacheEntry> ParseLoweringResult(const py::object& result
       reinterpret_cast<const uint8_t*>(bytes_view.data()) + bytes_view.size());
 
   entry->neff_cache_key = lr.cache_key;
+  entry->hlo_cache_key = lr.hlo_cache_key;
   entry->kept_input_indices = lr.kept_input_indices;
   entry->ir_input_count = lr.ir_input_count;
+  entry->broadcast_int64_inputs = lr.broadcast_int64_inputs;
   entry->kept_output_indices = lr.kept_output_indices;
   entry->output_specs = ParseOutputSpecs(lr.output_specs, /*allow_none_dtype=*/false);
   entry->original_output_specs =

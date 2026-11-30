@@ -49,6 +49,10 @@ class NeuronDispatcherTestAccess {
                                                     ir_input_count);
   }
   static const auto& GetOpRegistrations(NeuronDispatcher& d) { return d.op_registrations_; }
+  static bool SkipCache(const OpRegistration& reg, const c10::FunctionSchema& schema,
+                        const std::vector<c10::IValue>& args) {
+    return NeuronDispatcher::SkipCache(reg, schema, args);
+  }
 };
 
 namespace {
@@ -688,6 +692,45 @@ TEST(OpRegistrationTest, StaticArgnames) {
   EXPECT_EQ(reg.static_argnames.size(), 2u);
   EXPECT_TRUE(reg.static_argnames.count("dim"));
   EXPECT_TRUE(reg.static_argnames.count("keepdim"));
+}
+
+class SkipCacheTest : public ::testing::Test {
+ protected:
+  c10::FunctionSchema schema() {
+    return c10::Dispatcher::singleton()
+        .findSchemaOrThrow("aten::repeat_interleave", "Tensor")
+        .schema();
+  }
+  OpRegistration reg(bool skip_cache, std::unordered_set<std::string> names) {
+    OpRegistration r{py::none(), py::none(), {}, {"output_size"}, skip_cache};
+    r.cache_if_set_argnames = std::move(names);
+    return r;
+  }
+  std::vector<c10::IValue> args(c10::IValue output_size) {
+    return {torch::ones({4}, torch::kLong), std::move(output_size)};
+  }
+};
+
+TEST_F(SkipCacheTest, SkipCacheWithoutNames) {
+  EXPECT_TRUE(TA::SkipCache(reg(true, {}), schema(), args(int64_t{4})));
+  EXPECT_FALSE(TA::SkipCache(reg(false, {}), schema(), args(c10::IValue())));
+}
+
+TEST_F(SkipCacheTest, CachedWhenNamedArgIsSet) {
+  EXPECT_FALSE(TA::SkipCache(reg(true, {"output_size"}), schema(), args(int64_t{4})));
+}
+
+TEST_F(SkipCacheTest, SkipWhenNamedArgIsNone) {
+  EXPECT_TRUE(TA::SkipCache(reg(true, {"output_size"}), schema(), args(c10::IValue())));
+}
+
+TEST_F(SkipCacheTest, SkipWhenNameIsNotInSchema) {
+  EXPECT_TRUE(TA::SkipCache(reg(true, {"outputsize"}), schema(), args(int64_t{4})));
+  EXPECT_TRUE(TA::SkipCache(reg(true, {"output_size", "outputsize"}), schema(), args(int64_t{4})));
+}
+
+TEST_F(SkipCacheTest, SkipWhenArgIsMissing) {
+  EXPECT_TRUE(TA::SkipCache(reg(true, {"output_size"}), schema(), {torch::ones({4})}));
 }
 
 }  // namespace

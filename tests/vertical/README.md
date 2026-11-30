@@ -31,6 +31,7 @@ tests/vertical/
 ├── test_target_ops_coverage.py             # Eager coverage + perf + correctness
 ├── test_target_ops_compile_coverage.py     # torch.compile coverage + perf + correctness
 ├── test_dynamic_aten_ops.py                # dynamic-shape NKI kernels perf (compared to static) + correctness
+├── test_dispatch_latency.py                # Per-op host time in the dispatch layer vs end-to-end
 ```
 
 ## Running ATen Ops Tests
@@ -52,6 +53,25 @@ python -m pytest "tests/vertical/test_target_ops_compile_coverage.py::TestTarget
 python -m pytest tests/vertical/test_target_ops_coverage.py -v -k "relu or gelu"
 
 ```
+
+## Running the Dispatch Latency Sweep
+
+For each registered ATen op, times the host side of the call inside torch-neuronx
+(the C++ `Dispatch.Total` span) against the end-to-end call, and writes
+`dispatch_latency_<ts>.csv` to `NEURON_COVERAGE_CSV_DIR`. Run it on one worker with
+async launches; the module fixture fails if `NEURON_LAUNCH_BLOCKING=1`.
+
+```sh
+# Full sweep, the way CI runs it
+python testing/vertical/run_vertical.py --mode dispatch --suite eager --csv-dir outputs/vertical_dispatch
+
+# A few ops
+NEURON_LAUNCH_BLOCKING=0 python -m pytest tests/vertical/test_dispatch_latency.py -n 1 -q -k "add or mm"
+```
+
+`NEURON_DISPATCH_ITERS` (default 5) and `NEURON_DISPATCH_WARMUP` (default 2) set the
+timed and warmup calls per op. The 00:00 UTC nightly on main runs the sweep and
+publishes the `op_dispatch_latency` table for the ATen ops dashboard.
 
 ## Running Dynamic ATen Ops Tests
 
@@ -126,8 +146,9 @@ than the set has entries and would not be purely model-shaped. `--model-shapes-o
 `builtin` but cannot separate two model sets registered together; the traced model selects
 exactly one.
 
-**`--max-shapes-per-op`** caps the shapes swept per op: `0` sweeps **all** registered shapes; a
-positive `n` keeps only the `n` largest-tensor shapes per op. **`--dtypes`** defaults to both
+**`--max-shapes-per-op`** caps the shapes swept per op (default 6): `0` sweeps **all** registered
+shapes; a positive `n` keeps the top `n`, model-traced shapes before builtin defaults, then
+largest tensors first. **`--dtypes`** defaults to both
 bf16 and fp32; pass a comma-separated subset to narrow it.
 
 **This gates on both metrics.** Each `(op, dtype)` is its own item; it fails if any cell is
@@ -426,9 +447,12 @@ block without trusting the branch pointer (paths relative to `tests/vertical/too
 
 To reproduce: check that commit out, `python gen_ep64_registry.py --model qwen3_235b_ep64_tp4 -o
 /tmp/block.py`, `ruff format --line-length 100 /tmp/block.py`, and diff against the block — it is
-byte-for-byte identical. Nothing inside the block is hand-edited; regenerate and re-splice, then
-update this pin. The capture procedure, the known gaps and the per-op mode attribution live in
-that branch's `tests/vertical/tools/opcap/README.md`.
+byte-for-byte identical, except for two hand-corrected entries. The `aten::scatter_add` entry
+and its backward `aten::gather` entry use the `"expand"` broadcast form of the index. The capture
+records shapes but not strides, and the model passes a stride-0 broadcast row index. Do not
+hand-edit other entries; regenerate and re-splice, keep the two corrections, then update this
+pin. The capture procedure, the known gaps and the per-op mode attribution live in that branch's
+`tests/vertical/tools/opcap/README.md`.
 
 ### End-to-end workflow
 
@@ -494,7 +518,7 @@ Review the diff and commit the regenerated file.
 | `--no-cache-key-shapes` | Skip the committed cache-key model shapes (tagged `cache_keys`). The shapes load by default |
 | `--traced-model <names>` | Comma-separated smoke test subset(s) (keys of `SMOKE_SUBSET_SHAPES`). Registers them *and* restricts the run to them. Omit it and none are registered. Stricter than `--model-shapes-only`, which only excludes `builtin` and so still mixes every registered subset together |
 | `--model-shapes-only` | For ops with model-traced shapes, skip builtin/default shapes |
-| `--max-shapes-per-op <n>` | Cap per op to the top-N entries by max tensor element count. `0` (or negative) disables the cap — sweep **all** shapes registered for the op |
+| `--max-shapes-per-op <n>` | Cap per op to the top-N entries: model-traced shapes before builtin defaults, then largest tensors first. Default 6. `0` (or negative) disables the cap — sweep **all** shapes registered for the op |
 
 ### Programmatic usage
 

@@ -81,6 +81,7 @@ def memory_stats(device: int | torch.device | None = None) -> dict[str, Any]:
         "num_alloc_deferred",
         "num_alloc_drain_retry_ok",
         "num_alloc_drain_retry_fail",
+        "num_alloc_deferred_predicted",
         "num_scalar_cache_hits",
         "num_scalar_cache_misses",
         "scalar_cache_size",
@@ -133,6 +134,7 @@ def memory_stats_as_nested_dict(device: int | torch.device | None = None) -> dic
         "num_alloc_deferred",
         "num_alloc_drain_retry_ok",
         "num_alloc_drain_retry_fail",
+        "num_alloc_deferred_predicted",
         "num_scalar_cache_hits",
         "num_scalar_cache_misses",
         "scalar_cache_size",
@@ -249,6 +251,26 @@ def max_memory_reserved(device: int | torch.device | None = None) -> int:
     return stats["reserved_bytes.all.peak"]
 
 
+def mem_get_info(device: int | torch.device | None = None) -> tuple[int, int]:
+    """Return the free and the total memory of a Neuron device in bytes.
+
+    Args:
+        device (int or torch.device, optional): Device to query. Defaults to the
+            current device.
+
+    Returns:
+        tuple[int, int]: ``(free, total)`` HBM bytes of the device from the Neuron
+            runtime. ``free`` also excludes runtime memory outside the caching
+            allocator, for example loaded NEFFs.
+
+    Note:
+        This is ``torch.accelerator.get_memory_info``. It starts the Neuron runtime
+        when needed, so call it after the process group starts and after you fork
+        worker processes that use the device.
+    """
+    return torch.accelerator.get_memory_info(_get_device_index(device))
+
+
 def reset_peak_memory_stats(device: int | torch.device | None = None) -> None:
     """Reset peak memory statistics to their current values.
 
@@ -297,8 +319,8 @@ def peak_memory_stats(device: int | torch.device | None = None) -> dict[str, Any
             ``internal_fragmentation``; and counters ``num_alloc_retries``, ``num_ooms``,
             ``num_tensor_frees``, ``allocation_requests``, ``num_allocator_cache_hits``,
             ``num_allocator_cache_misses``, ``num_splits``, ``num_merges``,
-            ``num_alloc_deferred``, ``num_alloc_drain_retry_ok``, and
-            ``num_alloc_drain_retry_fail``.
+            ``num_alloc_deferred``, ``num_alloc_drain_retry_ok``,
+            ``num_alloc_drain_retry_fail``, and ``num_alloc_deferred_predicted``.
 
     Note:
         The snapshot updates when allocated bytes exceed their previous peak, survives
@@ -351,7 +373,8 @@ def memory_summary(device: int | torch.device | None = None, abbreviated: bool =
         f"  OOMs: {stats['num_ooms']:,}  |  Alloc Retries: {stats['num_alloc_retries']:,}",
         f"  Defer-retry: deferred={stats.get('num_alloc_deferred', 0):,}  "
         f"drain_retry_ok={stats.get('num_alloc_drain_retry_ok', 0):,}  "
-        f"drain_retry_fail={stats.get('num_alloc_drain_retry_fail', 0):,}",
+        f"drain_retry_fail={stats.get('num_alloc_drain_retry_fail', 0):,}  "
+        f"predicted={stats.get('num_alloc_deferred_predicted', 0):,}",
         "=" * 75,
         "  Metric              | Current    | Peak       | Allocated  | Freed",
         "-" * 75,
@@ -570,7 +593,8 @@ def segment_pool_analysis(device: int | torch.device | None = None) -> dict[str,
 
     # Edge unreserved HBM (outside segment span)
     reserved = stats["reserved_bytes.all.current"]
-    nrt_free = total_hbm - reserved
+    # Clamp: reserved can exceed the scaled per-vNC limit, so keep free >= 0.
+    nrt_free = max(0, total_hbm - reserved)
     edge_unreserved = max(0, nrt_free - inter_seg_gap_total)
     if edge_unreserved > 0:
         nrt_free_chunks.append(edge_unreserved)
@@ -788,12 +812,12 @@ def dump_allocator_stats(out_dir: str | None = None) -> str | None:
     try:
         # Drain in-flight kernels on this rank's device so accounting
         # reflects the steady state.
-        from torch_neuronx import current_device, synchronize
+        from torch_neuronx import _synchronize_streams, current_device
 
         try:
-            synchronize(current_device())
+            _synchronize_streams(current_device())
         except Exception as e:
-            logger.debug(f"torch_neuronx.synchronize() failed during dump: {e}")
+            logger.debug(f"torch_neuronx._synchronize_streams() failed during dump: {e}")
 
         per_device = _collect_allocator_stats_per_device()
     except Exception as e:

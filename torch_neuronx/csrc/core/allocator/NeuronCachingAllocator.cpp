@@ -1,6 +1,7 @@
 #include "NeuronCachingAllocator.h"
 
 #include <ATen/core/TensorBody.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/ScalarTypeToTypeMeta.h>
 #include <c10/core/TensorImpl.h>
@@ -21,6 +22,7 @@
 #include <torch_neuronx/csrc/core/utils/NeuronResourceManager.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -73,6 +75,9 @@ struct AllocatorRegistry {
     // Scalar path only: slot in the ScalarDeviceMemoryCache (nullptr until
     // bound). The cache owns the lifetime, so this is a borrowed handle.
     nrt_tensor_t* scalar_slice = nullptr;
+    // Scalar path only: FIFOs that queued a bind and a value write for this slot.
+    std::vector<at::neuron::StreamImpl*> scalar_writers;
+    std::mutex scalar_writers_mutex;
 
     AllocationInfo(void* p, Block* b, size_t s, int dev,
                    const at::neuron::NeuronStream& alloc_stream,
@@ -215,7 +220,27 @@ void neuron_deleter(void* ctx) {
   }
 }
 
-class NeuronAllocator : public c10::Allocator {
+// Neuron keeps one value for each statistic. Report it in the "all" pool only.
+c10::CachingAllocator::StatArray ToStatArray(const at::neuron::metrics::MemoryStatInfo& info) {
+  c10::CachingAllocator::StatArray stats{};
+  auto& all = stats[static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE)];
+  all.current = info.current;
+  all.peak = info.peak;
+  all.allocated = info.allocated;
+  all.freed = info.freed;
+  return stats;
+}
+
+// The statistics hooks take an index from 0 to device_count() - 1, and no -1.
+void CheckDeviceIndex(c10::DeviceIndex device) {
+  const int count = c10_neuron::device_count();
+  TORCH_CHECK(device >= 0 && device < count, "Neuron device index ", static_cast<int>(device),
+              " is not valid. Use an index from 0 to ", count - 1, ".");
+}
+
+// The runtime worker updates the statistics when it binds or frees memory. Like
+// torch.neuron.memory_stats(), the hooks do not wait: synchronize first for an exact value.
+class NeuronAllocator : public c10::DeviceAllocator {
  public:
   NeuronAllocator() = default;
 
@@ -252,7 +277,14 @@ class NeuronAllocator : public c10::Allocator {
         "neuron::alloc::lazy", at::neuron::TensorDataRef{nullptr, ptr}, size, device);
     alloc_info->alloc_event = alloc_kernel->GetEventImpl();
     auto context = std::make_unique<at::neuron::OperationContext>(std::move(alloc_kernel));
-    at::neuron::SubmitOperationContext(stream, std::move(context));
+    try {
+      at::neuron::SubmitOperationContext(stream, std::move(context));
+    } catch (const torch_neuronx::UnscheduledDeviceError&) {
+      // Refused before any queue: no worker sees it and no DataPtr owns the reservation.
+      AllocatorRegistry::getInstance().remove(ptr);
+      munmap(ptr, size);
+      throw;
+    }
 
     return c10::DataPtr(ptr, alloc_info, &neuron_deleter,
                         c10::Device(c10::DeviceType::PrivateUse1, device));
@@ -260,6 +292,63 @@ class NeuronAllocator : public c10::Allocator {
 
   void copy_data(void* dest, const void* src, std::size_t size) const override {
     copyTensorData(dest, const_cast<void*>(src), size, c10_neuron::current_device());
+  }
+
+  // False until the runtime starts. torch.accelerator then returns empty statistics and
+  // skips empty_cache(), so a query does not start the runtime before the process group.
+  bool initialized() override { return c10_neuron::is_initialized(); }
+
+  void emptyCache(c10::MempoolId_t mempool_id) override {
+    TORCH_CHECK_NOT_IMPLEMENTED((mempool_id == c10::MempoolId_t{0, 0}),
+                                "Neuron has no private memory pools. Empty the default pool.");
+    c10_neuron::NeuronCachingAllocator::emptyCache();
+  }
+
+  void recordStream(const c10::DataPtr& ptr, c10::Stream stream) override {
+    c10_neuron::NeuronCachingAllocator::recordStream(ptr, stream);
+  }
+
+  c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex device) override {
+    CheckDeviceIndex(device);
+    const auto info =
+        at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().GetMemoryStats(device);
+    c10::CachingDeviceAllocator::DeviceStats stats;
+    stats.allocated_bytes = ToStatArray(info.allocated_bytes);
+    stats.reserved_bytes = ToStatArray(info.reserved_bytes);
+    // Neuron active_bytes counts requested sizes, which is the meaning of requested_bytes.
+    // Keep it as active_bytes too, so that the value agrees with torch.neuron.memory_stats().
+    stats.active_bytes = ToStatArray(info.active_bytes);
+    stats.requested_bytes = ToStatArray(info.active_bytes);
+    stats.num_alloc_retries = info.num_alloc_retries;
+    stats.num_ooms = info.num_ooms;
+    return stats;
+  }
+
+  void resetAccumulatedStats(c10::DeviceIndex device) override {
+    CheckDeviceIndex(device);
+    at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().ResetAccumulatedStats(device);
+  }
+
+  void resetPeakStats(c10::DeviceIndex device) override {
+    CheckDeviceIndex(device);
+    at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().ResetPeakStats(device);
+  }
+
+  // Free and total HBM; starts the runtime. Free excludes non-allocator memory, e.g. NEFFs.
+  std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex device) override {
+    if (device == -1) {
+      device = static_cast<c10::DeviceIndex>(c10_neuron::current_device());
+    }
+    CheckDeviceIndex(device);
+    // torch.neuron has no _lazy_init(): current_device_index() would call it before the
+    // process group. So start the runtime here.
+    torch_neuronx::maybe_lazy_init();
+    uint64_t bytes_limit = 0;
+    uint64_t bytes_used = 0;
+    TORCH_CHECK(c10_neuron::get_vnc_memory_stats(device, &bytes_limit, &bytes_used),
+                "The Neuron runtime did not return the memory statistics of device ",
+                static_cast<int>(device), ". Make sure that the runtime started on this device.");
+    return {bytes_used < bytes_limit ? bytes_limit - bytes_used : 0, bytes_limit};
   }
 };
 
@@ -424,28 +513,10 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   auto [ptr, is_new] = cache.GetOrReserveVA(key, data_size);
 
   auto& registry = AllocatorRegistry::getInstance();
+  auto stream = at::neuron::getCurrentNeuronStream(device_id);
   if (is_new) {
-    auto stream = at::neuron::getCurrentNeuronStream(device_id);
     auto* new_info = registry.add(ptr, nullptr, kSlotSize, device_id, stream);
     new_info->is_scalar = true;
-    // No alloc_event is set, so the storage materializer is a no-op; the tensor
-    // keeps this placeholder VA and resolves the bound slice via findTensor.
-    auto alloc_kernel = std::make_unique<at::neuron::AllocDirectKernelExecution>(
-        "neuron::alloc::scalar", at::neuron::TensorDataRef{nullptr, ptr}, kSlotSize, device_id);
-    at::neuron::SubmitOperationContext(
-        stream, std::make_unique<at::neuron::OperationContext>(std::move(alloc_kernel)));
-
-    // Write the value as a separate kWrite, ordered after the kAlloc.
-    // Placeholder VA is resolved to the bound slice via findTensor at schedule time.
-    // AllocateBounceBuffer copies the bytes into the op, so the key need not
-    // outlive this call. Write the whole slot from the key, not data_size bytes from host_data.
-    // The key carries no width, so a wider dtype can hit this entry.
-    auto write_kernel = std::make_unique<at::neuron::WriteDirectKernelExecution>(
-        "neuron::write::scalar", key.bits.data(), at::neuron::TensorDataRef{nullptr, ptr},
-        /*dst_offset_bytes=*/0, kSlotSize, device_id);
-    write_kernel->AllocateBounceBuffer(kSlotSize);
-    at::neuron::SubmitOperationContext(
-        stream, std::make_unique<at::neuron::OperationContext>(std::move(write_kernel)));
   }
 
   // Build a 0-dim tensor aliasing the shared scalar VA. The deleter frees
@@ -454,6 +525,41 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   // Clear() until the last such tensor dies.
   AllocationInfo* info = registry.find(ptr);
   EXECUTION_RUNTIME_CHECK(info, "createCachedScalarTensor: registry entry lost for scalar VA");
+
+  // Each FIFO queues its own bind and value write before its first use of the slot.
+  // Hold the lock until the write is queued: another thread on this FIFO must not
+  // use the slot before the write.
+  {
+    std::lock_guard<std::mutex> lock(info->scalar_writers_mutex);
+    auto* fifo = stream.get_stream_impl();
+    auto& writers = info->scalar_writers;
+    if (std::find(writers.begin(), writers.end(), fifo) == writers.end()) {
+      // No alloc_event is set, so the storage materializer is a no-op; the tensor
+      // keeps this placeholder VA and resolves the bound slice via findTensor.
+      auto alloc_kernel = std::make_unique<at::neuron::AllocDirectKernelExecution>(
+          "neuron::alloc::scalar", at::neuron::TensorDataRef{nullptr, ptr}, kSlotSize, device_id);
+      // Write the value as a separate kWrite, ordered after the kAlloc.
+      // Placeholder VA is resolved to the bound slice via findTensor at schedule time.
+      // AllocateBounceBuffer copies the bytes into the op, so the key need not
+      // outlive this call. Write the whole slot from the key, not data_size bytes from host_data.
+      // The key carries no width, so a wider dtype can hit this entry.
+      auto write_kernel = std::make_unique<at::neuron::WriteDirectKernelExecution>(
+          "neuron::write::scalar", key.bits.data(), at::neuron::TensorDataRef{nullptr, ptr},
+          /*dst_offset_bytes=*/0, kSlotSize, device_id);
+      // A kernel that does not execute (compile-only mode) never binds or writes the
+      // slot. The cache is shared by the whole process, so do not record this FIFO as
+      // a writer; take the plain tensor path instead.
+      if (!alloc_kernel->RequiresExecution() || !write_kernel->RequiresExecution()) {
+        return std::nullopt;
+      }
+      at::neuron::SubmitOperationContext(
+          stream, std::make_unique<at::neuron::OperationContext>(std::move(alloc_kernel)));
+      write_kernel->AllocateBounceBuffer(kSlotSize);
+      at::neuron::SubmitOperationContext(
+          stream, std::make_unique<at::neuron::OperationContext>(std::move(write_kernel)));
+      writers.push_back(fifo);
+    }
+  }
   cache.RetainTensor();
   c10::DataPtr data_ptr(
       ptr, /*ctx=*/info,
@@ -491,11 +597,12 @@ void AllocBind(void* ptr, size_t size, int device_id) {
   // Scalar allocations bind to a ScalarDeviceMemoryCache slot instead of a
   // segment-pool block.
   if (info->is_scalar) {
+    // Each FIFO queues a bind for the slot. Only the first bind allocates, so every write
+    // targets the same slice.
+    std::lock_guard<std::mutex> lock(info->recorded_streams_mutex);
     if (info->scalar_slice) return;
     // Allocate slot. The value is written by the kWrite (see createCachedScalarTensor).
-    nrt_tensor_t* slice = GetScalarCache(device_id).BindSlot();
-    std::lock_guard<std::mutex> lock(info->recorded_streams_mutex);
-    info->scalar_slice = slice;
+    info->scalar_slice = GetScalarCache(device_id).BindSlot();
     return;
   }
 
@@ -529,6 +636,13 @@ void AllocBind(void* ptr, size_t size, int device_id) {
   }
   at::neuron::metrics::RecordNewAllocation(device_id, size, block->size, block->data_ptr,
                                            info->allocation_stream.id(), info->context, trace_id);
+}
+
+bool PredictAllocFailure(void* ptr, size_t size, int device_id) {
+  if (!GetSegmentPool(device_id).PredictNrtFailure(size)) return false;
+  // A scalar allocation binds to the scalar cache, not to the segment pool.
+  auto* info = AllocatorRegistry::getInstance().find(ptr);
+  return info && !info->is_scalar;
 }
 
 void DeallocRelease(void* ptr, size_t size, int device_id, c10::StreamId stream_id) {

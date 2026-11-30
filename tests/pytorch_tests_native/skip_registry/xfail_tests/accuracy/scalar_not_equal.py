@@ -1,8 +1,5 @@
 ACCURACY_SCALAR_NOT_EQUAL = [
-    "ErrorMessagesTest::test_assert_failure_in_generic_ctx_mgr",
     "HOPCacheTests::test_same_sac_policy_causes_cache_hit",
-    "LoggingTests::test_kernel_code",
-    "LoggingTests::test_output_code",
     "*ReproTests::test_clone_not_memory_dense*",
     "TestGuardSerializationFSDP::test_guard_serialization_fsdp_module",
     "test_linalg.py::TestLinalgNEURON::test_pinv_errors_and_warnings_neuron_float64",

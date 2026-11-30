@@ -748,6 +748,40 @@ class TwoOutputsSameInput(nn.Module):
         return cache, cache
 
 
+class ResidualSum(nn.Module):
+    """Residual sum. The backward returns the output gradient as the grad of a and of b."""
+
+    def __init__(self, size=64):
+        super().__init__()
+        self.linear = nn.Linear(size, size)
+
+    def forward(self, a, x, b):
+        return a + self.linear(x) + b
+
+
+class ParallelResidualBlock(nn.Module):
+    """Phi decoder layer with a linear layer as the attention.
+
+    The graph break makes a region that ends at the residual sum. A dropout of 0 does not change
+    attn. Thus the backward of the region returns the output gradient as the grad of attn and of x.
+    """
+
+    def __init__(self, size=64):
+        super().__init__()
+        self.norm = nn.LayerNorm(size)
+        self.attn = nn.Linear(size, size)
+        self.fc1 = nn.Linear(size, 4 * size)
+        self.fc2 = nn.Linear(4 * size, size)
+        self.dropout = nn.Dropout(0.0)
+
+    def forward(self, x):
+        h = self.norm(x)
+        attn = self.attn(h)
+        torch._dynamo.graph_break()
+        mlp = self.fc2(nn.functional.gelu(self.fc1(h), approximate="tanh"))
+        return self.dropout(attn) + mlp + x
+
+
 class TestDuplicateInputAlias:
     """Verify that two outputs aliasing the same input works correctly."""
 
@@ -784,6 +818,46 @@ class TestDuplicateInputAlias:
             rtol=1e-5,
             msg="Original input should be mutated in-place",
         )
+
+    def test_backward_returns_one_input_twice(self, device, monkeypatch):
+        """XLA lets an input alias one output only. Thus the grad of b must have its own buffer."""
+        monkeypatch.setenv("TORCH_NEURONX_DISABLE_FALLBACK_EXECUTION", "1")
+        ref_model = ResidualSum()
+        model = ResidualSum().to(device)
+        model.load_state_dict(ref_model.state_dict())
+        cpu_inputs = [torch.randn(16, 64, requires_grad=True) for _ in range(3)]
+        inputs = [t.detach().to(device).requires_grad_() for t in cpu_inputs]
+        grad_out = torch.randn(16, 64)
+
+        torch.compile(model, backend="neuron")(*inputs).backward(grad_out.to(device))
+        ref_model(*cpu_inputs).backward(grad_out)
+
+        for name, got, want in zip("axb", inputs, cpu_inputs, strict=True):
+            torch.testing.assert_close(
+                got.grad.cpu(), want.grad, atol=1e-3, rtol=1e-3, msg=f"grad of {name} mismatch"
+            )
+
+    def test_residual_sum_region_after_graph_break(self, device, monkeypatch):
+        """The region after the graph break ends at the residual sum, as in a Phi decoder layer."""
+        monkeypatch.setenv("TORCH_NEURONX_DISABLE_FALLBACK_EXECUTION", "1")
+        ref_model = ParallelResidualBlock()
+        model = ParallelResidualBlock().to(device)
+        model.load_state_dict(ref_model.state_dict())
+        cpu_x = torch.randn(16, 64, requires_grad=True)
+        x = cpu_x.detach().to(device).requires_grad_()
+        grad_out = torch.randn(16, 64)
+
+        out = torch.compile(model, backend="neuron")(x)
+        out.backward(grad_out.to(device))
+        ref_out = ref_model(cpu_x)
+        ref_out.backward(grad_out)
+
+        torch.testing.assert_close(out.detach().cpu(), ref_out.detach(), atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(x.grad.cpu(), cpu_x.grad, atol=1e-3, rtol=1e-3)
+        for (name, got), want in zip(model.named_parameters(), ref_model.parameters(), strict=True):
+            torch.testing.assert_close(
+                got.grad.cpu(), want.grad, atol=1e-3, rtol=1e-3, msg=f"grad of {name} mismatch"
+            )
 
 
 # ============================================================================
@@ -1228,6 +1302,67 @@ class TestNonContiguousAliasedInput:
         torch.testing.assert_close(caller, torch.arange(4, dtype=torch.int64))
         assert out[0] is caller
 
+    def test_callers_own_tensor_is_taken_without_comparing_it(self, monkeypatch):
+        """A result that is the caller's tensor object was written in place, so the write-back
+        does not compare it. Another object over the caller's storage is still compared."""
+        spec = TensorSpec(dtype=torch.float32, shape=[4])
+        io_specs = FunctionIO(inputs=[spec, spec], outputs=[spec, spec])
+        executor = Executor(
+            "g",
+            "k",
+            io_specs,
+            [spec, spec],
+            pass_mutations=_mutation_alias_mutations({0: 0, 1: 1}),
+            alias_buffer_map={0: 0, 1: 1},
+        )
+
+        own = torch.zeros(4, dtype=torch.float32)
+        viewed = torch.arange(4, dtype=torch.float32)
+        same_storage = viewed.view(4)
+        versions = (own._version, viewed._version)
+        compared = []
+        real_stride = torch.Tensor.stride
+
+        def stride(t, *args):
+            compared.append(t)
+            return real_stride(t, *args)
+
+        # The in-place comparison reads the device, the address, the shape and then the stride,
+        # so a stride read means the pair was compared, whichever call reads the address.
+        with monkeypatch.context() as m:
+            m.setattr(torch.Tensor, "stride", stride)
+            out = executor._writeback_shadowed_aliases([own, viewed], [own, same_storage])
+
+        assert not any(t is own for t in compared), "the caller's own tensor was compared"
+        assert any(
+            t is same_storage for t in compared
+        ), "another object over the caller's storage must still be compared"
+        assert out[0] is own
+        assert out[1] is viewed
+        assert (own._version, viewed._version) == versions, "nothing may be copied"
+
+    def test_a_shadowed_result_beside_own_tensors_is_still_copied(self):
+        """The own-tensor skip is per entry: a result in a separate buffer is still copied back
+        while the entries around it are the caller's own tensors."""
+        spec = TensorSpec(dtype=torch.float32, shape=[4])
+        io_specs = FunctionIO(inputs=[spec] * 3, outputs=[spec] * 3)
+        executor = Executor(
+            "g",
+            "k",
+            io_specs,
+            [spec] * 3,
+            pass_mutations=_mutation_alias_mutations({0: 0, 1: 1, 2: 2}),
+            alias_buffer_map={0: 0, 1: 1, 2: 2},
+        )
+
+        caller = [torch.zeros(4, dtype=torch.float32) for _ in range(3)]
+        out = executor._writeback_shadowed_aliases(caller, [caller[0], torch.ones(4), caller[2]])
+
+        assert all(o is c for o, c in zip(out, caller, strict=True))
+        torch.testing.assert_close(caller[1], torch.ones(4))
+        torch.testing.assert_close(caller[0], torch.zeros(4))
+        torch.testing.assert_close(caller[2], torch.zeros(4))
+
     def test_out_of_range_caller_index_is_rejected(self):
         """A copy-back index outside the call's inputs is stale metadata. A negative one would
         otherwise resolve from the end and copy the result over an unrelated caller tensor."""
@@ -1287,6 +1422,138 @@ class TestNonContiguousAliasedInput:
 
         # A relayout on an input that is not aliased at all stays allowed.
         Executor("g", "k", io_specs, [spec], wlo_transforms=[transform])
+
+
+class TestCopyBackChecksPerCall:
+    """_validate_copy_back_targets builds the part of its checks that depends only on
+    copy_back_map and cast_spec once, and still checks every target on every call."""
+
+    @staticmethod
+    def _executor(n):
+        """An executor whose output i is a mutation of input i, for i < n."""
+        spec = TensorSpec(dtype=torch.float32, shape=[4])
+        executor = Executor(
+            "g",
+            "k",
+            FunctionIO(inputs=[spec] * n, outputs=[spec] * n),
+            [spec] * n,
+            pass_mutations=_mutation_alias_mutations({i: i for i in range(n)}),
+            alias_buffer_map={i: i for i in range(n)},
+        )
+        assert executor.copy_back_map == {i: i for i in range(n)}
+        return executor
+
+    def test_static_checks_are_built_once_per_copy_back_map(self, monkeypatch):
+        """Which entries have a static shape, and what that shape is, depends on the map and
+        the specs only, so it is worked out once and not on every call. (A regression guard for
+        the per-call cost: it counts the spec reads.)"""
+        executor = self._executor(3)
+        inputs = [torch.zeros(4) for _ in range(3)]
+        seen = []
+        real = TensorSpec.is_dynamic
+
+        def counting(self):
+            seen.append(self)
+            return real(self)
+
+        monkeypatch.setattr(TensorSpec, "is_dynamic", counting)
+        for _ in range(4):
+            executor._validate_copy_back_targets(inputs)
+
+        assert len(seen) == 3
+
+    def test_each_call_still_checks_count_type_and_shape(self):
+        """After the static part is built, every call still refuses too few inputs, a target of
+        the wrong shape and a non-tensor, with the same messages as before."""
+        executor = self._executor(2)
+        good = [torch.zeros(4), torch.zeros(4)]
+        executor._validate_copy_back_targets(good)
+
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets([torch.zeros(4)])
+        with pytest.raises(NEFFExecutionError, match="refusing to copy back"):
+            executor._validate_copy_back_targets([torch.zeros(4), torch.zeros(8)])
+        with pytest.raises(NEFFExecutionError, match="rather than a tensor"):
+            executor._validate_copy_back_targets([torch.zeros(4), 1.5])
+        executor._validate_copy_back_targets(good)
+
+    def test_a_target_resized_in_place_is_refused(self):
+        """Nothing about the caller's tensors is kept between calls: a target resized in place
+        keeps its object but not its shape, and the next call refuses it."""
+        executor = self._executor(2)
+        inputs = [torch.zeros(4), torch.zeros(4)]
+        executor._validate_copy_back_targets(inputs)
+
+        inputs[1].resize_(8)
+        with pytest.raises(NEFFExecutionError, match="refusing to copy back"):
+            executor._validate_copy_back_targets(inputs)
+
+    def test_a_changed_copy_back_map_is_planned_again(self):
+        """The cached part follows the map: a new map object and an entry changed in place
+        are both seen at the next call."""
+        executor = self._executor(2)
+        inputs = [torch.zeros(4), torch.zeros(4)]
+        executor._validate_copy_back_targets(inputs)
+
+        executor.copy_back_map = {0: 5}
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets(inputs)
+
+        executor.copy_back_map = {0: 0, 1: 1}
+        executor._validate_copy_back_targets(inputs)
+        executor.copy_back_map[1] = -1
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets(inputs)
+
+    def test_new_specs_are_planned_again(self):
+        """The cached part follows cast_spec too: specs set after a call apply at the next one,
+        and a dynamic spec has no shape check here (the writeback checks the real tensors)."""
+        executor = self._executor(1)
+        executor._validate_copy_back_targets([torch.zeros(4)])
+
+        executor.cast_spec = [TensorSpec(dtype=torch.float32, shape=[8])]
+        with pytest.raises(NEFFExecutionError, match="refusing to copy back"):
+            executor._validate_copy_back_targets([torch.zeros(4)])
+
+        executor.cast_spec = [TensorSpec(dtype=torch.float32, shape=[-1])]
+        executor._validate_copy_back_targets([torch.zeros(7)])
+        executor._validate_copy_back_targets([torch.zeros(3)])
+
+    def test_unplannable_metadata_keeps_the_order_of_the_full_checks(self):
+        """Metadata the plan cannot hold (an output index past cast_spec, a caller index that is
+        not an int, a spec that is not a TensorSpec) leaves the whole check to the full loop, so
+        the same problem is named, in the same order, with the same error."""
+        executor = self._executor(1)
+        executor.copy_back_map = {3: 9}
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets([torch.zeros(4)])
+
+        executor = self._executor(2)
+        executor.copy_back_map = {0: 5, 1: None}
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets([torch.zeros(4), torch.zeros(4)])
+
+        executor = self._executor(1)
+        executor.copy_back_map = {0: 5}
+        executor.cast_spec = (None,)
+        with pytest.raises(NEFFExecutionError, match="out of range"):
+            executor._validate_copy_back_targets([torch.zeros(4)])
+
+        executor = self._executor(1)
+        executor.copy_back_map = {0: None}
+        with pytest.raises(TypeError, match="'<=' not supported"):
+            executor._validate_copy_back_targets([torch.zeros(4)])
+
+    def test_an_equal_map_in_another_order_names_its_own_first_failure(self):
+        """The cached plan follows the map by equality, which ignores order; a failing call runs
+        the full loop over the live map, so the first failure in that map's order is named."""
+        executor = self._executor(2)
+        inputs = [torch.zeros(4), torch.zeros(4)]
+        executor._validate_copy_back_targets(inputs)
+
+        executor.copy_back_map = {1: 1, 0: 0}
+        with pytest.raises(NEFFExecutionError, match="^Output 1 has shape"):
+            executor._validate_copy_back_targets([torch.zeros(8), torch.zeros(8)])
 
 
 # ============================================================================

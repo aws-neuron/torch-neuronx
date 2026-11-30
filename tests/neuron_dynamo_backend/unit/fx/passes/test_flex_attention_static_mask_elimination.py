@@ -8,14 +8,27 @@ mask_mod FX submodules to produce tile classification arrays (SKIP/PARTIAL/FULL)
 and precomputed mask data for the NKI kernel template.
 """
 
+import contextlib
 import math
 import os
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 import torch.fx as fx
+from functorch.compile import aot_module
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.nn.attention.flex_attention import (
+    and_masks,
+    create_block_mask,
+    flex_attention,
+    noop_mask,
+    or_masks,
+)
 
+from tests.neuron_dynamo_backend.unit.utils.test_utils import create_capture_compiler
 from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_nki_lowering import (
     _Q_GRP_SZ,
     _SECTION_LEN,
@@ -23,8 +36,10 @@ from torch_neuronx.neuron_dynamo_backend.fx.passes.flex_attention_nki_lowering i
     _TILE_PARTIAL,
     _TILE_SKIP,
     _V_TILE_SZ,
+    FlexAttentionNKILowering,
     _classify_tile,
     _generate_tile_types,
+    _mask_mod_varies_with_batch_or_head,
 )
 
 # ============================================================================
@@ -531,3 +546,116 @@ class TestGenerateTileTypesBakedDevice:
         for row in result["qk_tile_types"]:
             for t in row:
                 assert t == _TILE_FULL
+
+
+def _batch_window_mask(b, h, q_idx, kv_idx):
+    return (q_idx >= kv_idx) & ((b == 0) | (q_idx - kv_idx < 64))
+
+
+def _head_window_mask(b, h, q_idx, kv_idx):
+    return (q_idx >= kv_idx) & ((h < 2) | (q_idx - kv_idx < 64))
+
+
+def _aten_mask_mod(mask_fn):
+    """Trace a mask function to ATen ops, as the flex_attention HOP holds it."""
+    b, h = (torch.zeros((), dtype=torch.int64) for _ in range(2))
+    return make_fx(mask_fn)(b, h, torch.arange(4).view(4, 1), torch.arange(4).view(1, 4))
+
+
+def _capture_flex_forward(mask_fn, batch, heads=4, seq_len=256):
+    """Capture a GraphModule that holds one flex_attention forward operator."""
+    query, key, value = (torch.randn(batch, heads, seq_len, 64) for _ in range(3))
+    block_mask = create_block_mask(mask_fn, batch, heads, seq_len, seq_len, device="cpu")
+
+    class FlexAttnModule(torch.nn.Module):
+        def forward(self, q, k, v):
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+    captured = []
+    with (
+        patch("torch.nn.attention.flex_attention._validate_device", lambda *args, **kwargs: None),
+        FakeTensorMode(allow_non_fake_inputs=True),
+    ):
+        aot_model = aot_module(FlexAttnModule(), fw_compiler=create_capture_compiler(captured))
+        with torch.no_grad():
+            aot_model(query, key, value)
+    gm = captured[0]
+    node = next(n for n in gm.graph.nodes if n.target is torch.ops.higher_order.flex_attention)
+    return gm, node, getattr(gm, node.args[4][-1].target)
+
+
+class TestBatchOrHeadDependentMask:
+    """The b = h = 0 tile types must not stand for a mask that differs between (b, h) pairs."""
+
+    @pytest.mark.parametrize(
+        "mask_fn, batch, q_heads, varies",
+        [
+            (_causal_mask, 2, 8, False),
+            (noop_mask, 2, 8, False),
+            (and_masks(_causal_mask, _swa_mask(64)), 2, 8, False),
+            (or_masks(_causal_mask, _swa_mask(64)), 2, 8, False),
+            (_batch_window_mask, 2, 8, True),
+            (_batch_window_mask, 1, 8, False),
+            (_head_window_mask, 2, 8, True),
+            (_head_window_mask, 2, 1, False),
+        ],
+        ids=[
+            "causal",
+            "noop",
+            "and_masks",
+            "or_masks",
+            "batch",
+            "batch_size_1",
+            "head",
+            "one_head",
+        ],
+    )
+    def test_mask_mod_varies_with_batch_or_head(self, mask_fn, batch, q_heads, varies):
+        mask_mod = _aten_mask_mod(mask_fn)
+        assert _mask_mod_varies_with_batch_or_head(mask_mod, batch, q_heads) is varies
+
+    @pytest.mark.parametrize("mask_fn", [_batch_window_mask, _head_window_mask])
+    def test_release_fast_path_flag_keeps_the_check(self, monkeypatch, mask_fn):
+        monkeypatch.setenv("TORCH_NEURONX_FLEX_VARLEN_FAST_PATH", "0")
+        assert _mask_mod_varies_with_batch_or_head(_aten_mask_mod(mask_fn), 2, 8) is True
+
+    @pytest.mark.parametrize("batch, has_tiles", [(2, False), (1, True)])
+    def test_batch_dependent_mask_has_no_tile_classification(self, batch, has_tiles):
+        gm, node, mask_mod = _capture_flex_forward(_batch_window_mask, batch)
+        nki_pass = FlexAttentionNKILowering()
+        nki_pass.tile_shape = [128, 128]
+        tile_info = nki_pass._maybe_build_tile_info(node, mask_mod)
+        assert (tile_info is not None) is has_tiles
+
+    def test_batch_dependent_mask_is_left_to_the_decomposition(self):
+        gm, node, _ = _capture_flex_forward(_batch_window_mask, batch=2)
+        result = FlexAttentionNKILowering()(gm)
+        assert result.modified is False
+        assert node in result.graph_module.graph.nodes
+
+    @pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
+    @pytest.mark.parametrize(
+        "mask_fn, batch, reason, raises",
+        [
+            (_batch_window_mask, 2, None, False),
+            (_batch_window_mask, 2, "no decomposition", True),
+            (_batch_window_mask, 1, "no decomposition", False),
+            (_causal_mask, 2, "no decomposition", False),
+        ],
+        ids=["decomposition", "no_decomposition", "batch_size_1", "causal"],
+    )
+    def test_no_decomposition_raises(self, mask_fn, batch, reason, raises, backward):
+        """A mask that reads b or h raises when the decomposition cannot take the node."""
+        gm, node, mask_mod = _capture_flex_forward(mask_fn, batch)
+        with (
+            patch(
+                f"{FlexAttentionNKILowering.__module__}.decomposition_unsupported_reason",
+                return_value=reason,
+            ),
+            pytest.raises(NotImplementedError, match="no decomposition")
+            if raises
+            else contextlib.nullcontext(),
+        ):
+            FlexAttentionNKILowering._check_decomposition_takes_batch_or_head_mask(
+                node, mask_mod, backward=backward, has_score_mod=False
+            )

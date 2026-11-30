@@ -1,6 +1,7 @@
 """Binary arithmetic operations."""
 
 import torch
+from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
 
 from ..operation_registry import register_aten
 from ..validation import (
@@ -98,9 +99,25 @@ def _div_compute(x, y, rounding_mode=None):
     return result.to(x.dtype) if up else result
 
 
+def _add_or_sub(x, y, alpha, subtract=False):
+    """Return ``x + alpha * y``, or ``x - alpha * y`` when ``subtract`` is set.
+
+    Dispatch sends a non-static ``alpha`` as a 0-d device tensor. The value is then a
+    runtime NEFF input, so a new ``alpha`` does not cause a recompilation.
+    """
+    if not isinstance(alpha, torch.Tensor):
+        return torch.sub(x, y, alpha=alpha) if subtract else torch.add(x, y, alpha=alpha)
+    _, result_dtype = elementwise_dtypes(
+        x, y, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if result_dtype == torch.bool:
+        return x.to(torch.bool) | (y.to(torch.bool) & (alpha != 0))
+    scaled = alpha.to(result_dtype) * y.to(result_dtype)
+    return x.to(result_dtype) - scaled if subtract else x.to(result_dtype) + scaled
+
+
 @register_aten(
     ["aten::add.Tensor", "aten::add.out"],
-    static_argnames=("alpha",),
     validate_static_inputs=_validate_float_promoting_out,
 )
 def torch_add(x, y, alpha=1, out=None):
@@ -118,10 +135,10 @@ def torch_add(x, y, alpha=1, out=None):
     Raises:
         RuntimeError: If floating-point ``x`` is paired with a non-floating ``out``.
     """
-    return torch.add(x, y, alpha=alpha)
+    return _add_or_sub(x, y, alpha)
 
 
-@register_aten(["aten::add_.Tensor"], static_argnames=("alpha",))
+@register_aten(["aten::add_.Tensor"])
 def torch_add_inplace(x, y, alpha=1, out=None):
     """Compute an in-place-style add result in the input dtype.
 
@@ -140,13 +157,10 @@ def torch_add_inplace(x, y, alpha=1, out=None):
     Note:
         Registered dispatch aliases the result to ``x`` and does not type-promote.
     """
-    return _inplace_result(torch.add(x, y, alpha=alpha), x)
+    return _inplace_result(_add_or_sub(x, y, alpha), x)
 
 
-@register_aten(
-    ["aten::add.Scalar", "aten::add_.Scalar"],
-    static_argnames=("alpha",),
-)
+@register_aten(["aten::add.Scalar", "aten::add_.Scalar"])
 def torch_add_scalar(x, y, alpha=1):
     """Add a scaled scalar to a tensor.
 
@@ -159,10 +173,9 @@ def torch_add_scalar(x, y, alpha=1):
         torch.Tensor: Element-wise sum of ``x`` and ``alpha * y``.
 
     Note:
-        ``torch.add`` performs type-promotion checks; registered ``aten::add_.Scalar``
-        dispatch aliases the result to ``x``.
+        Registered ``aten::add_.Scalar`` dispatch aliases the result to ``x``.
     """
-    return torch.add(x, y, alpha=alpha)
+    return _add_or_sub(x, y, alpha)
 
 
 @register_aten(
@@ -209,7 +222,6 @@ def torch_mul_inplace(x, y, out=None):
 
 @register_aten(
     ["aten::sub.Tensor", "aten::sub.out"],
-    static_argnames=("alpha",),
     validate_static_inputs=_validate_float_promoting_out,
 )
 def torch_sub(x, y, alpha=1, out=None):
@@ -229,12 +241,11 @@ def torch_sub(x, y, alpha=1, out=None):
             non-floating ``out``.
     """
     check_bool_sub(x, y)
-    return torch.sub(x, y, alpha=alpha)
+    return _add_or_sub(x, y, alpha, subtract=True)
 
 
 @register_aten(
     ["aten::sub_.Tensor"],
-    static_argnames=("alpha",),
     validate_static_inputs=validate_inplace_broadcast,
 )
 def torch_sub_inplace(x, y, alpha=1, out=None):
@@ -257,7 +268,7 @@ def torch_sub_inplace(x, y, alpha=1, out=None):
         Registered dispatch aliases the result to ``x`` and does not type-promote.
     """
     check_bool_sub(x, y)
-    return _inplace_result(torch.sub(x, y, alpha=alpha), x)
+    return _inplace_result(_add_or_sub(x, y, alpha, subtract=True), x)
 
 
 def _validate_div_out(x, y=None, rounding_mode=None, out=None, **kwargs):
@@ -458,9 +469,19 @@ def torch_addcmul(input, tensor1, tensor2, value=1, out=None):
     if input.dtype == torch.bool:
         raise RuntimeError("\"addcmul\" not implemented for 'Bool'")
     torch.broadcast_tensors(input, tensor1, tensor2)
-    # Cast value to input dtype so a float scalar doesn't promote integer tensors.
-    value_t = torch.tensor(value, dtype=input.dtype, device=input.device)
-    return input + value_t * tensor1 * tensor2
+    # Promote across all three tensors, as ATen does. Casting value to input's
+    # dtype truncates a float value when input is integer but tensor1/tensor2 are
+    # floating point. Compute in the promoted dtype itself (not the fp32 opmath
+    # dtype) so same-dtype bf16/fp16 results stay bitwise identical to
+    # _foreach_addcmul and add(alpha=...).
+    _, result_dtype = elementwise_dtypes(
+        input,
+        tensor1,
+        tensor2,
+        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    value_t = torch.tensor(value, dtype=result_dtype, device=input.device)
+    return input.to(result_dtype) + value_t * tensor1.to(result_dtype) * tensor2.to(result_dtype)
 
 
 @register_aten(
@@ -523,7 +544,7 @@ def torch_ldexp(self, other, out=None):
     return torch.ops.aten.ldexp(self, other)
 
 
-@register_aten(["aten::rsub.Tensor", "aten::rsub.Tensor_out"], static_argnames=("alpha",))
+@register_aten(["aten::rsub.Tensor", "aten::rsub.Tensor_out"])
 def torch_rsub(self, other, alpha=1, out=None):
     """Subtract a scaled tensor from another operand.
 
@@ -540,7 +561,7 @@ def torch_rsub(self, other, alpha=1, out=None):
         RuntimeError: If either operand is Boolean.
     """
     check_bool_sub(self, other)
-    return torch.ops.aten.rsub(self, other, alpha=alpha)
+    return _add_or_sub(other, self, alpha, subtract=True)
 
 
 _POLAR_RESULT_DTYPE = {

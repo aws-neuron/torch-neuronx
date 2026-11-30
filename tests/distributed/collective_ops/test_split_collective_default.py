@@ -35,7 +35,6 @@ def hostcc_and_small_bucket():
         )
     }
     assert os.environ["TORCH_NEURONX_ENABLE_HOST_CC"] == "1"
-    assert os.environ["NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"] == "true"
     os.environ["COLLECTIVE_BUCKETSIZE_IN_MB"] = "1"
     os.environ.pop("NEURON_USE_SPLIT_REDUCE_SCATTER", None)
     os.environ.pop("NEURON_USE_SPLIT_ALLGATHER", None)
@@ -79,6 +78,23 @@ def run_rs_non_default_stream(rank, world_size, kwargs):
     assert torch.allclose(out.cpu(), expected, rtol=1e-5)
 
 
+def run_rs_async_releases_bucket_copies(rank, world_size, kwargs):
+    inp = torch.ones(_RS_TOTAL_NUMEL, dtype=torch.float32, device="neuron") * (rank + 1)
+    out = torch.zeros(_RS_TOTAL_NUMEL // world_size, dtype=torch.float32, device="neuron")
+    torch_neuronx.synchronize()
+    baseline = torch_neuronx.memory_allocated()
+    work = dist.reduce_scatter_tensor(out, inp, op=dist.ReduceOp.SUM, async_op=True)
+    torch_neuronx.synchronize()
+    # Before wait(), the bucket copies must already be free.
+    extra = torch_neuronx.memory_allocated() - baseline
+    assert extra < inp.numel() * inp.element_size(), f"bucket copies still allocated: {extra}"
+    work.wait()
+    expected = torch.ones(_RS_TOTAL_NUMEL // world_size, dtype=torch.float32) * sum(
+        r + 1 for r in range(world_size)
+    )
+    assert torch.allclose(out.cpu(), expected, rtol=1e-5)
+
+
 def run_ag_default_stream(rank, world_size, kwargs):
     inp = torch.ones(_AG_INPUT_NUMEL, dtype=torch.float32, device="neuron") * (rank + 1)
     out = torch.zeros(_AG_INPUT_NUMEL * world_size, dtype=torch.float32, device="neuron")
@@ -115,6 +131,9 @@ class TestSplitCollectiveDefault(BaseCollectiveOpTest):
 
     def test_rs_non_default_stream(self, distributed_tester):
         distributed_tester.run_test(run_rs_non_default_stream)
+
+    def test_rs_async_releases_bucket_copies(self, distributed_tester):
+        distributed_tester.run_test(run_rs_async_releases_bucket_copies)
 
     def test_ag_default_stream(self, distributed_tester):
         distributed_tester.run_test(run_ag_default_stream)

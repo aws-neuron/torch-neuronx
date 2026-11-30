@@ -10,11 +10,17 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.fx import GraphModule, Node
+from torch.torch_version import TorchVersion
 
 from torch_neuronx.distributed import mesh_registry
 from torch_neuronx.neuron_dynamo_backend.fx.passes import collective_legalization
 from torch_neuronx.neuron_dynamo_backend.fx.passes.collective_legalization import (
     CollectiveLegalization,
+)
+
+_HAS_PRESERVE_RANK_ORDER = TorchVersion(torch.__version__) >= "2.15.0a0"
+_NEEDS_PRESERVE = pytest.mark.skipif(
+    not _HAS_PRESERVE_RANK_ORDER, reason="torch 2.15 added preserve_rank_order"
 )
 
 
@@ -37,34 +43,15 @@ class TestGetProcessGroupRanks:
         mock_get_all.assert_called_once_with("test_group")
         assert result == [[0, 1], [2, 3]]
 
-    @patch("torch.distributed.is_initialized", return_value=True)
-    @patch("torch.distributed.get_world_size", return_value=4)
     @patch(
         "torch_neuronx.neuron_dynamo_backend.fx.passes.collective_legalization.get_all_replica_groups"
     )
-    def test_get_process_group_ranks_unresolved_falls_back_to_world(
-        self, mock_get_all, mock_world_size, mock_is_initialized
-    ):
-        """A failed lookup degrades to the full world group instead of aborting."""
+    def test_get_process_group_ranks_unresolved_raises(self, mock_get_all):
+        """A failed lookup stops compilation. The world group gives wrong numerics."""
         mock_get_all.side_effect = RuntimeError("unresolved group")
 
-        result = collective_legalization._get_process_group_ranks("invalid_group")
-
-        assert result == [[0, 1, 2, 3]]
-
-    @patch("torch.distributed.is_initialized", return_value=False)
-    @patch(
-        "torch_neuronx.neuron_dynamo_backend.fx.passes.collective_legalization.get_all_replica_groups"
-    )
-    def test_get_process_group_ranks_fallback_not_initialized(
-        self, mock_get_all, mock_is_initialized
-    ):
-        """When dist is not initialized, the unresolved fallback uses world_size=1."""
-        mock_get_all.side_effect = RuntimeError("unresolved group")
-
-        result = collective_legalization._get_process_group_ranks("invalid_group")
-
-        assert result == [[0]]
+        with pytest.raises(RuntimeError, match="unresolved group"):
+            collective_legalization._get_process_group_ranks("invalid_group")
 
 
 class TestNeuronSpmdDisable:
@@ -109,6 +96,222 @@ class TestNeuronSpmdDisable:
             _MESH_REGISTRY.pop("test_pg2", None)
 
 
+class TestDeviceMeshGroupCapture:
+    @pytest.fixture(autouse=True)
+    def reset_registry(self):
+        mesh_registry.clear_mesh_registry()
+        yield
+        mesh_registry.clear_mesh_registry()
+
+    def test_init_process_groups_parameters_are_pinned(self):
+        # A new upstream parameter must fail here. Then update the wrapper to handle it.
+        expected = ["layout", "rank_map", "mesh_dim_names", "backend_override"]
+        if _HAS_PRESERVE_RANK_ORDER:
+            expected.append("preserve_rank_order")
+        params = list(inspect.signature(mesh_registry._original_init_process_groups).parameters)
+        assert params == expected
+        assert mesh_registry._UNSUPPORTED_INIT_PROCESS_GROUPS_PARAMS == []
+
+    @pytest.mark.parametrize(
+        "extra_args,extra_kwargs,preserve_rank_order",
+        [
+            pytest.param((), {}, False, id="legacy_four_args"),
+            pytest.param((False,), {}, False, id="positional_false", marks=_NEEDS_PRESERVE),
+            pytest.param((True,), {}, True, id="positional_true", marks=_NEEDS_PRESERVE),
+            pytest.param(
+                (), {"preserve_rank_order": False}, False, id="keyword_false", marks=_NEEDS_PRESERVE
+            ),
+            pytest.param(
+                (), {"preserve_rank_order": True}, True, id="keyword_true", marks=_NEEDS_PRESERVE
+            ),
+        ],
+    )
+    def test_init_process_groups_registers_torch_groups(
+        self, extra_args, extra_kwargs, preserve_rank_order
+    ):
+        from torch.distributed._mesh_layout import _MeshLayout
+
+        layout = _MeshLayout.from_sizes_strides((4, 2))
+        # The permuted rank map makes the "tp" ranks unsorted, so the rank order matters.
+        rank_map = torch.tensor([1, 0, 3, 2, 5, 4, 7, 6])
+        mesh_dim_names = ("fsdp", "tp")
+        backend_override = ((None, None), (None, None))
+        group_names = ["mesh_fsdp", "mesh_tp"]
+
+        with (
+            patch.object(
+                mesh_registry, "_original_init_process_groups", return_value=group_names
+            ) as mock_init,
+            patch.object(mesh_registry.logger, "warning") as mock_warning,
+        ):
+            result = mesh_registry._patched_init_process_groups(
+                layout, rank_map, mesh_dim_names, backend_override, *extra_args, **extra_kwargs
+            )
+
+        mock_init.assert_called_once()
+        signature = mesh_registry._INIT_PROCESS_GROUPS_SIGNATURE
+        forwarded = signature.bind(*mock_init.call_args.args, **mock_init.call_args.kwargs)
+        expected = signature.bind(
+            layout, rank_map, mesh_dim_names, backend_override, *extra_args, **extra_kwargs
+        )
+        assert forwarded.arguments == expected.arguments
+        assert result is group_names
+        tp_groups = [[1, 0], [3, 2], [5, 4], [7, 6]]
+        if preserve_rank_order:
+            expected_registry = {"mesh_fsdp": [[1, 3, 5, 7], [0, 2, 4, 6]], "mesh_tp": tp_groups}
+        else:
+            # Without preserve_rank_order, the groups and the list of groups are sorted.
+            expected_registry = {
+                "mesh_fsdp": [[0, 2, 4, 6], [1, 3, 5, 7]],
+                "mesh_tp": [[0, 1], [2, 3], [4, 5], [6, 7]],
+            }
+        assert expected_registry == mesh_registry._MESH_REGISTRY
+        mock_warning.assert_not_called()
+
+    def test_init_process_groups_registers_custom_mesh_tensor(self):
+        from torch.distributed._mesh_layout import _MeshLayout
+
+        mesh = torch.tensor([[0, 4], [1, 5], [2, 6], [3, 7]])
+        layout = _MeshLayout.from_sizes_strides(tuple(mesh.size()), tuple(mesh.stride()))
+        backend_override = ((None, None), (None, None))
+        with patch.object(
+            mesh_registry, "_original_init_process_groups", return_value=["mesh_a", "mesh_b"]
+        ):
+            mesh_registry._patched_init_process_groups(
+                layout, mesh.flatten(), ("a", "b"), backend_override
+            )
+
+        assert mesh_registry._MESH_REGISTRY == {
+            "mesh_a": [[0, 1, 2, 3], [4, 5, 6, 7]],
+            "mesh_b": [[0, 4], [1, 5], [2, 6], [3, 7]],
+        }
+
+    def test_unsupported_init_process_groups_params(self):
+        def future(layout, rank_map, mesh_dim_names, backend_override, new_option=False):
+            pass
+
+        def dropped(layout, mesh_dim_names, backend_override):
+            pass
+
+        find = mesh_registry._unsupported_init_process_groups_params
+        assert find(inspect.signature(future)) == ["new_option"]
+        assert find(inspect.signature(dropped)) == ["(missing) rank_map"]
+
+    def test_init_process_groups_rejects_unknown_parameter(self):
+        with (
+            patch.object(mesh_registry, "_UNSUPPORTED_INIT_PROCESS_GROUPS_PARAMS", ["new_option"]),
+            patch.object(mesh_registry, "_original_init_process_groups") as mock_init,
+            pytest.raises(RuntimeError, match="new_option"),
+        ):
+            mesh_registry._patched_init_process_groups(None, None, None, None)
+
+        mock_init.assert_not_called()
+
+
+_WORLD_SIZE = 8
+_PERMUTED_MESH = [[1, 0], [3, 2], [5, 4], [7, 6]]
+
+
+def _build_meshes(preserve_rank_order):
+    """Return (label, mesh) pairs. The mesh dims cover the cases that set the registered ranks."""
+    from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+
+    kwargs = {} if preserve_rank_order is None else {"preserve_rank_order": preserve_rank_order}
+    meshes = [
+        ("init_8", init_device_mesh("cpu", (8,), mesh_dim_names=("w",))),
+        ("init_4x2", init_device_mesh("cpu", (4, 2), mesh_dim_names=("dp", "tp"))),
+        (
+            "custom_strides",
+            DeviceMesh(
+                "cpu", torch.tensor([[0, 4], [1, 5], [2, 6], [3, 7]]), mesh_dim_names=("a", "b")
+            ),
+        ),
+    ]
+    cube = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("x", "y", "z"))
+    meshes += [("cube", cube), ("flatten_yz", cube["y", "z"]._flatten("yz"))]
+    line = init_device_mesh("cpu", (8,), mesh_dim_names=("v",))
+    meshes.append(("unflatten_2x4", line._unflatten(0, (2, 4), ("u0", "u1"))))
+    permuted = DeviceMesh("cpu", torch.tensor(_PERMUTED_MESH), mesh_dim_names=("p", "q"), **kwargs)
+    meshes += [
+        ("permuted", permuted),
+        ("permuted_flatten", permuted._flatten("pq")),
+        (
+            "reversed_1d",
+            DeviceMesh(
+                "cpu", torch.tensor(list(range(7, -1, -1))), mesh_dim_names=("r",), **kwargs
+            ),
+        ),
+    ]
+    return meshes
+
+
+class TestDeviceMeshRegistryMatchesTorchGroups:
+    """Build real DeviceMeshes in a fake 8-rank world, one rank at a time.
+
+    For each mesh dim, the registry must hold the same groups on every rank, and these
+    groups must be exactly the groups that torch creates on the 8 ranks.
+    """
+
+    @pytest.mark.parametrize(
+        "preserve_rank_order",
+        [
+            pytest.param(None, id="default"),
+            pytest.param(False, id="preserve_false", marks=_NEEDS_PRESERVE),
+            pytest.param(True, id="preserve_true", marks=_NEEDS_PRESERVE),
+        ],
+    )
+    def test_registry_equals_torch_groups(self, preserve_rank_order):
+        from torch.distributed.device_mesh import DeviceMesh
+
+        if dist.is_initialized():
+            pytest.skip("needs its own fake process-group world")
+        try:
+            from torch.testing._internal.distributed.fake_pg import FakeStore
+        except ImportError:
+            pytest.skip("torch has no fake process group")
+
+        real = {}  # (label, dim) -> {rank: ranks of the group that torch created}
+        registered = {}  # (label, dim) -> {rank: groups in the registry}
+        with (
+            patch.object(
+                DeviceMesh,
+                "_init_process_groups",
+                staticmethod(mesh_registry._patched_init_process_groups),
+            ),
+            patch.object(mesh_registry.logger, "warning") as mock_warning,
+        ):
+            for rank in range(_WORLD_SIZE):
+                mesh_registry.clear_mesh_registry()
+                dist.init_process_group(
+                    "fake", rank=rank, world_size=_WORLD_SIZE, store=FakeStore()
+                )
+                try:
+                    for label, mesh in _build_meshes(preserve_rank_order):
+                        for dim in mesh.mesh_dim_names:
+                            group = mesh.get_group(dim)
+                            key = (label, dim)
+                            real.setdefault(key, {})[rank] = dist.get_process_group_ranks(group)
+                            groups = mesh_registry.get_all_replica_groups(group.group_name)
+                            registered.setdefault(key, {})[rank] = groups
+                finally:
+                    dist.destroy_process_group()
+                    mesh_registry.clear_mesh_registry()
+        mock_warning.assert_not_called()
+
+        for key, per_rank in registered.items():
+            rank0_groups = per_rank[0]
+            assert all(groups == rank0_groups for groups in per_rank.values()), key
+            torch_groups = {tuple(ranks) for ranks in real[key].values()}
+            assert sorted(map(tuple, rank0_groups)) == sorted(torch_groups), key
+            if not preserve_rank_order:
+                # The default table is sorted, as the old wrapper registered it.
+                assert rank0_groups == sorted(rank0_groups), key
+            for rank, ranks in real[key].items():
+                assert rank in ranks and ranks in rank0_groups, (key, rank)
+        # The permuted mesh must show the order: torch keeps it only with preserve_rank_order.
+        assert real[("permuted", "q")][0] == ([1, 0] if preserve_rank_order else [0, 1])
+
+
 class TestRawNewGroupCapture:
     """Test raw new_group capture without requiring Neuron hardware."""
 
@@ -145,9 +348,7 @@ class TestRawNewGroupCapture:
 
     @patch.object(mesh_registry, "_original_new_group")
     @patch.object(mesh_registry.dist, "get_world_size", return_value=4)
-    def test_incomplete_partition_errors_and_uses_local_ranks(
-        self, mock_world_size, mock_new_group
-    ):
+    def test_lone_group_completes_siblings(self, mock_world_size, mock_new_group):
         pg23 = _process_group("pg_23")
         mock_new_group.return_value = pg23
         mesh_registry._patched_new_group(ranks=[2, 3])
@@ -160,17 +361,10 @@ class TestRawNewGroupCapture:
             ),
             patch.object(mesh_registry.dist, "is_initialized", return_value=True),
             patch.object(mesh_registry.dist, "get_process_group_ranks", return_value=[2, 3]),
-            patch.object(mesh_registry.logger, "error") as mock_error,
         ):
             result = mesh_registry.get_all_replica_groups("pg_23")
 
-        assert result == [[2, 3]]
-        mock_error.assert_called_once_with(
-            "No registered replica groups for PG 'pg_23' in SPMD mode "
-            "(local ranks [2, 3], world 4); falling back to per-rank groups, "
-            "which violates the SPMD identical-replica-groups invariant and may give wrong "
-            "collectives. Register the mesh or set TORCH_NEURONX_SPMD_DISABLE=1 to opt in."
-        )
+        assert result == [[2, 3], [0, 1]]
 
     @patch.object(mesh_registry, "_original_new_group")
     @patch.object(mesh_registry.dist, "get_world_size", return_value=4)
@@ -197,17 +391,10 @@ class TestRawNewGroupCapture:
             ),
             patch.object(mesh_registry.dist, "is_initialized", return_value=True),
             patch.object(mesh_registry.dist, "get_process_group_ranks", return_value=[1, 2]),
-            patch.object(mesh_registry.logger, "error") as mock_error,
         ):
             result = mesh_registry.get_all_replica_groups("pg_invalid")
 
-        assert result == [[1, 2]]
-        mock_error.assert_called_once_with(
-            "No registered replica groups for PG 'pg_invalid' in SPMD mode "
-            "(local ranks [1, 2], world 4); falling back to per-rank groups, "
-            "which violates the SPMD identical-replica-groups invariant and may give wrong "
-            "collectives. Register the mesh or set TORCH_NEURONX_SPMD_DISABLE=1 to opt in."
-        )
+        assert result == [[1, 2], [0, 3]]
 
     @pytest.mark.parametrize("member_cell", ["a", "b"])
     def test_interleaved_device_and_cpu_partitions(self, member_cell):
@@ -246,12 +433,12 @@ class TestRawNewGroupCapture:
 
     @patch.object(mesh_registry, "_original_new_group")
     @patch.object(mesh_registry.dist, "get_world_size", return_value=4)
-    def test_use_local_synchronization_member_only_sequence_falls_back(
+    def test_use_local_synchronization_member_only_sequence_completes_siblings(
         self, mock_world_size, mock_new_group
     ):
         """With use_local_synchronization=True a rank only calls new_group for the
         groups it belongs to, so the partition never tiles the world and lookup
-        falls back to local ranks instead of fabricating a full partition."""
+        completes the group with sibling groups, as the eager backend does."""
         pg01 = _process_group("pg_01")
         mock_new_group.return_value = pg01
 
@@ -268,12 +455,10 @@ class TestRawNewGroupCapture:
             ),
             patch.object(mesh_registry.dist, "is_initialized", return_value=True),
             patch.object(mesh_registry.dist, "get_process_group_ranks", return_value=[0, 1]),
-            patch.object(mesh_registry.logger, "error") as mock_error,
         ):
             result = mesh_registry.get_all_replica_groups("pg_01")
 
-        assert result == [[0, 1]]
-        mock_error.assert_called_once()
+        assert result == [[0, 1], [2, 3]]
 
     def test_registry_lookup_returns_defensive_copy(self):
         mesh_registry._register_replica_groups("pg", [[0, 1], [2, 3]])
@@ -299,6 +484,32 @@ def _new_group_positional_args(**overrides):
     names = list(parameters)
     last = max(names.index(name) for name in overrides)
     return tuple(overrides.get(name, parameters[name].default) for name in names[: last + 1])
+
+
+class TestCompleteReplicaGroups:
+    """The rule must match CreateGlobalReplicaGroups in csrc/distributed/DistributedUtils.h."""
+
+    @pytest.mark.parametrize(
+        "local_ranks, world_size, expected",
+        [
+            ([0, 1], 4, [[0, 1], [2, 3]]),
+            ([2, 3], 4, [[2, 3], [0, 1]]),
+            ([0, 2], 4, [[0, 2], [1, 3]]),
+            ([1, 2], 4, [[1, 2], [0, 3]]),
+            ([0], 4, [[0], [1], [2], [3]]),
+            ([0, 1, 2, 3], 4, [[0, 1, 2, 3]]),
+            ([5, 6], 8, [[5, 6], [0, 1], [2, 3], [4, 7]]),
+        ],
+    )
+    def test_local_group_first_then_others_in_order(self, local_ranks, world_size, expected):
+        result = mesh_registry._complete_replica_groups("pg", local_ranks, world_size)
+
+        assert result == expected
+        assert sorted(rank for group in result for rank in group) == list(range(world_size))
+
+    def test_world_not_divisible_by_group_size_raises(self):
+        with pytest.raises(RuntimeError, match="world size 4 is not divisible by group size 3"):
+            mesh_registry._complete_replica_groups("pg", [0, 1, 2], 4)
 
 
 class TestNormalizeNewGroupRanks:
@@ -618,6 +829,23 @@ class TestCollectiveLegalization:
         assert node.args[2] == "[[0, 1]]"  # Changed
         assert node.args[3] == "extra_arg"  # Unchanged
 
+    @patch("torch.distributed.is_initialized", return_value=True)
+    @patch("torch.distributed.get_world_size", return_value=4)
+    @patch.object(collective_legalization, "get_all_replica_groups")
+    def test_legalized_group_is_kept(self, mock_get_all, mock_world_size, mock_is_initialized):
+        """A second run keeps the replica groups. A replica group list is not a group
+        name, so a lookup would fail and fall back to the world group."""
+        mock_get_all.side_effect = lambda name: {"tp": [[0, 1], [2, 3]]}[name]
+        node = self.create_mock_fx_node(
+            "_c10d_functional.all_reduce.default", ("tensor", "'sum'", "tp")
+        )
+        gm = self.create_mock_graph_module([node])
+
+        assert CollectiveLegalization()(gm).modified
+        assert not CollectiveLegalization()(gm).modified
+        assert node.args[2] == "[[0, 1], [2, 3]]"
+        mock_get_all.assert_called_once_with("tp")
+
 
 class TestCollectiveTransformsIntegration:
     """Integration tests for collective transforms functionality"""
@@ -703,8 +931,11 @@ class TestCollectiveOpsMapping:
         # Test each supported op
         supported_ops = [
             ("_c10d_functional.all_reduce.default", 2),
+            ("_c10d_functional.all_reduce_coalesced.default", 2),
             ("_c10d_functional.all_gather_into_tensor.default", 2),
+            ("_c10d_functional.all_gather_into_tensor_coalesced.default", 2),
             ("_c10d_functional.reduce_scatter_tensor.default", 3),
+            ("_c10d_functional.reduce_scatter_tensor_coalesced.default", 3),
             ("_c10d_functional.all_to_all_single.default", 3),
             ("_dtensor.shard_dim_alltoall.default", 3),
             ("_c10d_functional.broadcast.default", 2),
@@ -756,11 +987,10 @@ class TestBroadcastLowering:
             stablehlo, _, _ = convert_fx_to_stablehlo(gm, [example])
         return stablehlo.operation.get_asm()
 
-    def test_unlegalized_group_falls_back_to_world(self):
-        """A raw group name has no brackets, so lowering invents the world group."""
-        asm = self._broadcast_stablehlo("1", src=2, world_size=4)
-        assert "stablehlo.collective_broadcast" in asm
-        assert "replica_groups = dense<[[0, 1, 2, 3]]>" in asm
+    def test_unlegalized_group_raises(self):
+        """A raw group name has no brackets, so lowering fails instead of using the world."""
+        with pytest.raises(Exception, match="Collective has no replica groups"):
+            self._broadcast_stablehlo("1", src=2, world_size=4)
 
     def test_legalized_subgroup_lowers_to_subgroup(self):
         """The legalized replica_groups string is what reaches the HLO."""

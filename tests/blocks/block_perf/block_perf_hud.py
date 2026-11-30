@@ -19,6 +19,7 @@ BENCHMARK_RESULTS_FILENAME = "benchmark_results.jsonl"
 _SCALAR_METRICS = (
     "avg_time_ms",
     "median_time_ms",
+    "mfu_time_ms",
     "std_time_ms",
     "min_time_ms",
     "max_time_ms",
@@ -95,6 +96,7 @@ def convert_block_perf_to_hud_records(
 
     records: list[dict[str, Any]] = []
     metrics = results.get("metrics") or {}
+    benchmark["extra_info"]["mfu_statistic"] = metrics.get("mfu_statistic", "median")
     mfu = metrics.get("mfu_metrics") or {}
     mem = results.get("memory_stats") or {}
 

@@ -3,6 +3,7 @@ FX Graph to StableHLO conversion utilities
 """
 
 import logging
+import os
 
 import torch
 from torch._dynamo.utils import dynamo_timed
@@ -130,18 +131,23 @@ def _set_module_alias(module: Module, alias_buffer_map: dict[int, int] | None) -
 def _set_dynamic_dim_constraints(module: Module, constraints: DynamicDimConstraints) -> None:
     """Attach dynamic dimension constraint metadata as MLIR attributes on the module.
 
-    Encodes two attributes:
+    Encodes these attributes:
       - "neuron.dynamic_dim_symbols": DictAttr {symbol_name -> IntegerAttr(arg_index)}
       - "neuron.dynamic_dim_exprs": DictAttr {arg_index -> DictAttr {dim_index -> StringAttr(expr)}}
+      - "neuron.dynamic_dim_lower_bounds": DictAttr {symbol_name -> IntegerAttr(lower_bound)}
+      - "neuron.dynamic_dim_upper_bounds": DictAttr {symbol_name -> IntegerAttr(upper_bound)}
+
+    A bound attribute contains only the symbols with a finite bound. It is not
+    set when no symbol has a finite bound.
 
     These survive lowering as module-level attributes and inform the downstream
     compiler which runtime scalar args provide dynamic dimension sizes.
     """
     with module.context:
         # Symbol-to-arg-index mapping: {"s0": 0, "s1": 3, ...}
-        i64 = mlir_ir.IntegerType.get_signless(64)
+        i32 = mlir_ir.IntegerType.get_signless(32)
         symbol_dict = {
-            name: mlir_ir.IntegerAttr.get(i64, idx)
+            name: mlir_ir.IntegerAttr.get(i32, idx)
             for name, idx in constraints.symbol_to_arg_index.items()
         }
         module.operation.attributes["neuron.dynamic_dim_symbols"] = mlir_ir.DictAttr.get(
@@ -157,6 +163,26 @@ def _set_dynamic_dim_constraints(module: Module, constraints: DynamicDimConstrai
             }
             outer_dict[str(arg_idx)] = mlir_ir.DictAttr.get(inner_dict)
         module.operation.attributes["neuron.dynamic_dim_exprs"] = mlir_ir.DictAttr.get(outer_dict)
+
+        # Symbol lower bounds: {"s0": 2, ...}
+        if constraints.symbol_lower_bounds:
+            lower_dict = {
+                name: mlir_ir.IntegerAttr.get(i32, bound)
+                for name, bound in constraints.symbol_lower_bounds.items()
+            }
+            module.operation.attributes["neuron.dynamic_dim_lower_bounds"] = mlir_ir.DictAttr.get(
+                lower_dict
+            )
+
+        # Symbol upper bounds: {"s0": 4096, ...}
+        if constraints.symbol_upper_bounds:
+            upper_dict = {
+                name: mlir_ir.IntegerAttr.get(i32, bound)
+                for name, bound in constraints.symbol_upper_bounds.items()
+            }
+            module.operation.attributes["neuron.dynamic_dim_upper_bounds"] = mlir_ir.DictAttr.get(
+                upper_dict
+            )
 
 
 def convert_fx_to_stablehlo(
@@ -212,7 +238,9 @@ def convert_fx_to_stablehlo(
             job.save_raw_torch(model_name, raw_module)
 
         if job is not None:
-            err_mlir_path = job.get_err_mlir_path(model_name)
+            # A failed Torch-MLIR pass writes its repro to this path. Without preservation,
+            # cleanup would delete it, so write it nowhere and make no job directory.
+            err_mlir_path = job.get_err_mlir_path(model_name) if job.preserve else os.devnull
             raw_module.operation.attributes["torch.debug_dump_path"] = mlir_ir.StringAttr.get(
                 str(err_mlir_path), raw_module.context
             )

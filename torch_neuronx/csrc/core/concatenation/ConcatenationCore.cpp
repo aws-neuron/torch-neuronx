@@ -1,5 +1,8 @@
 #include "ConcatenationCore.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <iomanip>
 #include <memory>
 #include <queue>
@@ -9,8 +12,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ConcatenationMetrics.h"
 #include "torch_neuronx/csrc/core/NeuronLogging.h"
 #include "torch_neuronx/csrc/core/NeuronOpTracking.h"
+#include "torch_neuronx/csrc/core/concatenation/ConcatenationValidation.h"
 #include "torch_neuronx/csrc/core/concatenation/IrNodeManager.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
 #include "torch_neuronx/csrc/core/streams/StreamImpl.h"
@@ -18,6 +23,21 @@
 namespace torch_neuronx {
 
 namespace {
+
+// TimedSection uses the framework switch. This timer follows independent concat profiling.
+class BufferProcessingMetrics {
+ public:
+  ~BufferProcessingMetrics() noexcept {
+    try {
+      ConcatenationMetrics::getInstance().duration(ConcatSample::BufferProcessingTime, start_);
+    } catch (...) {
+      ConcatenationGroupTracker::getInstance().record_dropped();
+    }
+  }
+
+ private:
+  std::chrono::steady_clock::time_point start_ = ConcatenationMetrics::getInstance().start_time();
+};
 
 /**
  * @brief Helper to create a fallback result returning original operations
@@ -30,7 +50,8 @@ namespace {
  * @return ConcatenationResult with original operations and error info
  */
 ConcatenationResult CreateFallbackResult(
-    const std::list<at::neuron::OperationContext*>& op_contexts, const std::string& error_msg) {
+    const std::list<at::neuron::OperationContext*>& op_contexts, const std::string& error_msg,
+    ConcatFallbackReason reason = ConcatFallbackReason::ProcessingFailure) {
   ConcatenationResult result;
   result.processed_operations =
       std::list<at::neuron::OperationContext*>(op_contexts.begin(), op_contexts.end());
@@ -38,7 +59,17 @@ ConcatenationResult CreateFallbackResult(
 
   TORCH_NEURONX_INFO("[CONCATENATION CORE] Falling back to original operations",
                      "reason:", error_msg, "op_count:", op_contexts.size());
-  TORCH_NEURONX_COUNTER("Concatenation.Fallbacks", 1);
+  auto& metrics = ConcatenationMetrics::getInstance();
+  metrics.add(ConcatCounter::Fallbacks);
+  size_t original_op_count = 0;
+  if (metrics.is_enabled()) {
+    for (auto* op : op_contexts) {
+      if (op && op->kernel_execution && op->GetKernelType() == at::neuron::KernelTypeEnum::kHLO) {
+        ++original_op_count;
+      }
+    }
+  }
+  metrics.record_fallback(reason, original_op_count);
   return result;
 }
 
@@ -95,6 +126,9 @@ int ConcatenationCore::ProcessInvalidatedConcatenation(
   // Get the original operations that would have been concatenated
   auto original_ir_nodes = ir_concat_result.concated_ir_to_original_irs[ir_node];
   int processed_count = 0;
+
+  ConcatenationMetrics::getInstance().record_fallback(ConcatFallbackReason::InvalidatedCacheEntry,
+                                                      original_ir_nodes.size());
 
   // Add the original operations to result list (no concatenation)
   for (auto original_ir_node : original_ir_nodes) {
@@ -185,8 +219,13 @@ int ConcatenationCore::ProcessNewConcatenatedOperation(
 
   // Create shared concatenation state with all data upfront (immutable after construction)
   // ConcatenationState takes sole ownership of the concatenated operation via unique_ptr
+  auto& metrics = ConcatenationMetrics::getInstance();
+  const auto metrics_id =
+      metrics.record_group(processed_count, op_contexts.front()->kernel_execution->GetDeviceId(),
+                           op_contexts.front()->stream_id);
   auto concat_state = std::make_shared<at::neuron::ConcatenationState>(
-      std::move(concat_op_context_unique), std::move(cascading_ops), std::move(failure_callback));
+      std::move(concat_op_context_unique), std::move(cascading_ops), std::move(failure_callback),
+      metrics_id);
 
   // Link the concatenated operation to the state using raw pointer (non-owning)
   // This avoids circular reference since ConcatenationState owns concat_op via unique_ptr
@@ -198,22 +237,13 @@ int ConcatenationCore::ProcessNewConcatenatedOperation(
     op_context_results.push_back(original_op);
   }
 
-  TORCH_NEURONX_COUNTER("Concatenation.GroupsCreated", 1);
-  TORCH_NEURONX_COUNTER("Concatenation.OpsConcatenated", processed_count);
-  // Each group merges N ops into 1 graph, reducing graph count by (N - 1)
-  TORCH_NEURONX_COUNTER("Concatenation.GraphsReduced", processed_count - 1);
-  TORCH_NEURONX_METRIC("Concatenation.GroupSize", static_cast<double>(processed_count));
-
-  // Track concatenated op with its original constituent op names for testing/diagnostics.
-  // This records the group→ops mapping in ConcatenatedOpTracker so that
-  // get_concatenated_ops() and get_concatenation_status() can report it.
-  {
-    std::vector<std::string> original_op_names;
-    original_op_names.reserve(concat_state->GetCascadingOperations().size());
-    for (auto* op : concat_state->GetCascadingOperations()) {
-      original_op_names.push_back(op->GetOpName());
+  metrics.sample(ConcatSample::GroupSize, static_cast<double>(processed_count));
+  if (metrics.is_enabled()) {
+    try {
+      ir_node_manager->RecordGroupDefinition(*ir_node, concat_state->GetCascadingOperations());
+    } catch (...) {
+      ConcatenationGroupTracker::getInstance().record_dropped();
     }
-    torch_neuronx::logConcatenatedOpExecuted(concat_op_context->GetOpName(), original_op_names);
   }
 
   return processed_count;
@@ -265,6 +295,8 @@ int ConcatenationCore::PostProcessConcatResults(
  */
 ConcatenationResult ConcatenationCore::ProcessBufferedOperations(
     const std::list<at::neuron::OperationContext*>& op_contexts) {
+  ConcatenationMetrics::getInstance().add(ConcatCounter::BufferVisits);
+  BufferProcessingMetrics buffer_metrics;
   // Wrap entire processing in try-catch to ensure we return original operations on any error
   try {
     return ProcessBufferedOperationsImpl(op_contexts);
@@ -272,7 +304,8 @@ ConcatenationResult ConcatenationCore::ProcessBufferedOperations(
     return CreateFallbackResult(op_contexts,
                                 std::string("Exception during concatenation: ") + e.what());
   } catch (...) {
-    return CreateFallbackResult(op_contexts, "Unknown exception during concatenation");
+    return CreateFallbackResult(op_contexts, "Unknown exception during concatenation",
+                                ConcatFallbackReason::UnknownException);
   }
 }
 
@@ -284,7 +317,7 @@ ConcatenationResult ConcatenationCore::ProcessBufferedOperations(
  */
 ConcatenationResult ConcatenationCore::ProcessBufferedOperationsImpl(
     const std::list<at::neuron::OperationContext*>& op_contexts) {
-  auto merge_start = std::chrono::steady_clock::now();
+  auto merge_start = ConcatenationMetrics::getInstance().start_time();
 
   // Create mixed IR node list: HLO nodes + DeallocHintNodes in execution order
   std::list<IrNode*> mixed_ir_nodes;
@@ -306,6 +339,16 @@ ConcatenationResult ConcatenationCore::ProcessBufferedOperationsImpl(
       ir_nodes_owned.push_back(std::move(hint_node));
       continue;
     }
+    auto* kernel =
+        dynamic_cast<at::neuron::XLACompilableKernelExecution*>(op->kernel_execution.get());
+    // Merged kernels do not retain transformation lists or named runtime bindings.
+    if (kernel && (kernel->HasInputTransformations() || kernel->HasOutputTransformations() ||
+                   !kernel->GetInputNames().empty() || !kernel->GetOutputNames().empty())) {
+      TORCH_NEURONX_CONCAT_COUNTER(BindingRejections);
+      return CreateFallbackResult(op_contexts,
+                                  "The kernel has transformations or named runtime bindings. "
+                                  "Execute the original operations.");
+    }
     // Create IR node from HLO operation
     // TODO(mengchiy): Handle hint nodes also in CreateNodeFromOperationContext
     auto ir_node = ir_node_manager->CreateNodeFromOperationContext(op);
@@ -319,9 +362,32 @@ ConcatenationResult ConcatenationCore::ProcessBufferedOperationsImpl(
     }
   }
 
-  // Pass mixed IR node list (HLO + hints) to IrNodeManager
-  // IrNodeManager will process them with type-based dispatch
+  // TODO(mengchiy): Use storage regions and SSA values for input deduplication and dependencies.
+  if (auto reason = GetStorageRejectionReason(mixed_ir_nodes)) {
+    TORCH_NEURONX_CONCAT_COUNTER(RegionRejections);
+    return CreateFallbackResult(op_contexts, ConcatenationRejectionMessage(*reason));
+  }
+
   IrConcatResult ir_concat_result = ir_node_manager->ConcatAll(mixed_ir_nodes);
+
+  // TODO(mengchiy): Map required outputs to SSA values, input-output aliases, and
+  // runtime bindings before deduplication.
+  // Output deduplication checks alias counts, but it does not map each removed result to an alias.
+  // Check all groups before attachment so a later rejection leaves earlier groups unattached.
+  // A rejected buffer can then keep its original allocation and deallocation order.
+  for (auto* node : ir_concat_result.compilable_irs) {
+    auto original = ir_concat_result.concated_ir_to_original_irs.find(node);
+    if (original == ir_concat_result.concated_ir_to_original_irs.end()) continue;
+    std::unordered_set<void*> outputs;
+    bool duplicate = std::any_of(
+        node->outputs.begin(), node->outputs.end(),
+        [&outputs](void* address) { return address && !outputs.insert(address).second; });
+    if (!duplicate) continue;
+    TORCH_NEURONX_CONCAT_COUNTER(OutputBindingRejections);
+    return CreateFallbackResult(
+        op_contexts,
+        ConcatenationRejectionMessage(ConcatenationRejectionReason::DuplicateExternalResults));
+  }
 
   // Transfer ownership of created nodes to the result
   ir_concat_result.concat_ir_list.splice(ir_concat_result.concat_ir_list.end(), ir_nodes_owned);
@@ -334,16 +400,15 @@ ConcatenationResult ConcatenationCore::ProcessBufferedOperationsImpl(
   // Build result - always return success per API contract
   bool concatenation_happened = ir_concat_result.concated_ir_to_original_irs.size() > 0;
 
-  auto merge_end = std::chrono::steady_clock::now();
-  TORCH_NEURONX_TIME_METRIC("Concatenation.MergeTime", merge_start, merge_end);
+  auto merge_end = merge_start == std::chrono::steady_clock::time_point{}
+                       ? merge_start
+                       : std::chrono::steady_clock::now();
+  ConcatenationMetrics::getInstance().duration(ConcatSample::MergeTime, merge_start);
 
   if (concatenation_happened) {
-    TORCH_NEURONX_COUNTER("Concatenation.Successes", 1);
+    TORCH_NEURONX_CONCAT_COUNTER(Successes);
 
-    // Record per-concatenation-type profiling data (only if profiling is enabled).
-    // Gated separately because it stores unbounded per-invocation vectors, unlike
-    // the fixed-size NeuronMetrics counters/circular buffers above.
-    if (torch_neuronx::ConcatenationProfiler::getInstance().is_enabled()) {
+    if (merge_start != std::chrono::steady_clock::time_point{}) {
       auto merge_duration_ns =
           std::chrono::duration_cast<std::chrono::nanoseconds>(merge_end - merge_start).count();
       for (auto* ir_node : ir_concat_result.compilable_irs) {
@@ -592,11 +657,12 @@ std::unique_ptr<at::neuron::OperationContext> ConcatenationCore::CreateOpContext
 std::unique_ptr<ConcatenationCore> ConcatenationCoreFactory::CreateInstance() {
   std::vector<std::unique_ptr<AbstractIrConcatStrategy>> strategies;
 
-  auto all_strategy = std::make_unique<MatMulToMatMulStrategy>();
-  if (!all_strategy) {
-    throw std::runtime_error("Failed to create ConcatenateAllStrategy");
+  const char* disable_env = std::getenv("TORCH_NEURONX_DISABLE_CONCATENATION_FUSIBLE_BOUNDARIES");
+  if (disable_env && std::string(disable_env) == "1") {
+    strategies.push_back(std::make_unique<NoFusibleBoundaryStrategy>());
+  } else {
+    strategies.push_back(std::make_unique<MatMulToMatMulStrategy>());
   }
-  strategies.push_back(std::move(all_strategy));
 
   auto ir_node_manager = std::make_unique<IrNodeManager>();
   if (!ir_node_manager) {
@@ -620,8 +686,19 @@ std::unique_ptr<ConcatenationCore> ConcatenationCoreFactory::CreateInstance(
   return std::unique_ptr<ConcatenationCore>(core);
 }
 
+void ConcatenationCore::ClearCache() {
+  ir_node_manager->ClearCache();
+  std::lock_guard<std::mutex> lock(invalidated_cache_mutex_);
+  invalidated_cache_keys_.clear();
+}
+
+size_t ConcatenationCore::GetCacheSize() const {
+  std::lock_guard<std::mutex> lock(invalidated_cache_mutex_);
+  return ir_node_manager->GetCacheSize() + invalidated_cache_keys_.size();
+}
+
 void ConcatenationCore::InvalidateCacheEntry(const std::string& key) {
-  TORCH_NEURONX_COUNTER("Concatenation.CacheInvalidations", 1);
+  TORCH_NEURONX_CONCAT_COUNTER(CacheInvalidations);
   TORCH_NEURONX_INFO("[CONCATENATION CORE] Cache entry invalidated", "cache_key:", key);
   std::lock_guard<std::mutex> lock(invalidated_cache_mutex_);
   invalidated_cache_keys_.insert(key);

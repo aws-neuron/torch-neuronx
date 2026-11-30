@@ -1,30 +1,74 @@
+#include <c10/core/CachingDeviceAllocator.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "tests/csrc/mocks/MockKernelExecution.h"
 #include "tests/csrc/mocks/MockNRT.h"
+#include "tests/csrc/mocks/MockNeuronBindings.h"
 #include "tests/csrc/mocks/MockNeuronDevice.h"
+#include "tests/csrc/mocks/MockOperationExecutionEngine.h"
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
+#include "torch_neuronx/csrc/core/NeuronDevice.h"
+#include "torch_neuronx/csrc/core/OperationContext.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronCachingAllocator.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronSegmentAllocator.h"
+#include "torch_neuronx/csrc/core/allocator/ScalarDeviceMemoryCache.h"
 #include "torch_neuronx/csrc/core/allocator/ShelvesCleanup.h"
+#include "torch_neuronx/csrc/core/compilation/CompilationCache.h"
 #include "torch_neuronx/csrc/core/metrics/NeuronMemorySnapshot.h"
+#include "torch_neuronx/csrc/core/metrics/NeuronMetrics.h"
+#include "torch_neuronx/csrc/core/runtime/ModelHandleCache.h"
+#include "torch_neuronx/csrc/core/utils/NeuronExceptions.h"
 #include "torch_neuronx/csrc/core/utils/NeuronResourceManager.h"
 
 using namespace c10_neuron;
 using namespace torch_neuronx::testing;
 using ::testing::_;
 using ::testing::AnyNumber;
+using ::testing::AtLeast;
 using ::testing::DoAll;
+using ::testing::HasSubstr;
 using ::testing::Invoke;
 using ::testing::Return;
 using ::testing::SetArgPointee;
+
+namespace {
+std::atomic<bool> g_vnc_stats_available{false};
+std::atomic<uint64_t> g_vnc_bytes_used{0};
+std::atomic<uint64_t> g_vnc_bytes_limit{0};
+}  // namespace
+
+// NRT memory stats for getMemoryInfo(): fails unless a test sets them.
+extern "C" __attribute__((visibility("default"))) NRT_STATUS nrt_get_vnc_memory_stats(
+    uint32_t, nrt_vnc_memory_stats_t* stats, size_t stats_size, size_t* stats_size_out) {
+  if (!g_vnc_stats_available.load() || stats == nullptr || stats_size < sizeof(*stats) ||
+      stats_size_out == nullptr) {
+    return NRT_FAILURE;
+  }
+  *stats = {};
+  stats->bytes_used = g_vnc_bytes_used.load();
+  stats->bytes_limit = g_vnc_bytes_limit.load();
+  *stats_size_out = sizeof(*stats);
+  return NRT_SUCCESS;
+}
 
 class NeuronCachingAllocatorTest : public ::testing::Test {
  protected:
   static bool streams_initialized_;
 
   void SetUp() override {
+    c10_neuron::set_compile_only(false);
     mock_session_ = std::make_unique<MockNRTSession>();
     next_addr_ = 0x10000;
 
@@ -107,6 +151,7 @@ class NeuronCachingAllocatorTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    c10_neuron::set_compile_only(false);
     // Synchronize all devices to complete pending async operations (lazy alloc kAlloc/kDealloc)
     for (int device = 0; device < c10_neuron::testing::device_count(); ++device) {
       at::neuron::synchronize(device);
@@ -125,6 +170,29 @@ class NeuronCachingAllocatorTest : public ::testing::Test {
   /// Synchronize device 0 to wait for pending kAlloc/kDealloc to complete.
   /// Call this after allocate() for findTensors to work.
   void syncDevice() { at::neuron::synchronize(0); }
+
+  // Register the allocator as the Python module does. Then get it through the lookup that
+  // the torch.accelerator memory functions use.
+  static c10::DeviceAllocator* deviceAllocator() {
+    c10::SetAllocator(c10::DeviceType::PrivateUse1, NeuronCachingAllocator::get());
+    return c10::getDeviceAllocator(c10::DeviceType::PrivateUse1);
+  }
+
+  static constexpr auto kAllPool = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+
+  // Make the runtime allocation of the next new segment wait for `delay`, so that the worker
+  // binds the block, and updates the statistics, well after allocate() returns.
+  void delayNextSegmentAllocation(std::chrono::milliseconds delay) {
+    EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_allocate(_, _, _, _, _))
+        .WillOnce(Invoke([this, delay](nrt_tensor_placement_t, int32_t, size_t size, const char*,
+                                       nrt_tensor_t** out) {
+          std::this_thread::sleep_for(delay);
+          *out = reinterpret_cast<nrt_tensor_t*>(next_addr_);
+          next_addr_ += std::max(size, static_cast<size_t>(0x1000));
+          return NRT_SUCCESS;
+        }))
+        .RetiresOnSaturation();
+  }
 
   // Get a valid non-default c10::Stream for device 0.
   static c10::Stream getNonDefaultStream() {
@@ -242,6 +310,59 @@ TEST_F(NeuronCachingAllocatorTest, DeleterRemovesFromRegistryOnDestruction) {
   syncDevice();
 
   EXPECT_EQ(NeuronCachingAllocator::findTensor(ptr), nullptr);
+}
+
+namespace {
+// Bytes of PROT_NONE address reservations in this process.
+int64_t ReservedAddressBytes() {
+  std::ifstream maps("/proc/self/maps");
+  int64_t total = 0;
+  std::string line;
+  while (std::getline(maps, line)) {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    char perms[5] = {};
+    if (std::sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR " %4s", &start, &end, perms) == 3 &&
+        std::string(perms) == "---p") {
+      total += static_cast<int64_t>(end - start);
+    }
+  }
+  return total;
+}
+}  // namespace
+
+// A refused allocation keeps no reservation (16 x 1 GiB would otherwise stay reserved).
+TEST_F(NeuronCachingAllocatorTest, RefusedAllocationKeepsNoReservation) {
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_get_visible_vnc_count(_))
+      .Times(AnyNumber())
+      .WillRepeatedly(DoAll(SetArgPointee<0>(0u), Return(NRT_SUCCESS)));
+  c10_neuron::reset_vnc_count();
+  at::neuron::CompilationCache compilation_cache;
+  at::neuron::ModelHandleCache model_handle_cache;
+  {
+    at::neuron::testing::ScopedTestEngine no_device(&compilation_cache, &model_handle_cache);
+    constexpr size_t kSize = size_t{1} << 30;
+    constexpr int kTries = 16;
+    const int64_t before = ReservedAddressBytes();
+    std::vector<c10::DataPtr> accepted;
+    for (int i = 0; i < kTries; ++i) {
+      try {
+        accepted.push_back(allocate(kSize));
+      } catch (const torch_neuronx::UnscheduledDeviceError& error) {
+        EXPECT_THAT(error.what(), HasSubstr("this process has no Neuron device"));
+      }
+    }
+    EXPECT_TRUE(accepted.empty()) << accepted.size() << " allocations were accepted";
+    EXPECT_LT(ReservedAddressBytes() - before, static_cast<int64_t>(2 * kSize));
+    // On a build that accepts them, drop the queued work so TearDown does not wait.
+    accepted.clear();
+    auto* impl = at::neuron::getCurrentNeuronStream(0).get_stream_impl();
+    if (!impl->Query()) no_device->ClearRuntimeQueue(impl);
+  }
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_get_visible_vnc_count(_))
+      .Times(AnyNumber())
+      .WillRepeatedly(DoAll(SetArgPointee<0>(1u), Return(NRT_SUCCESS)));
+  c10_neuron::reset_vnc_count();
 }
 
 TEST_F(NeuronCachingAllocatorTest, RecordStreamOnNullPtrDoesNotCrash) {
@@ -399,10 +520,279 @@ TEST_F(NeuronCachingAllocatorTest, DistinctScalarsResolveToDistinctSlices) {
             NeuronCachingAllocator::findTensor(b->data_ptr()));
 }
 
+TEST_F(NeuronCachingAllocatorTest, PredictAllocFailureIsFalseForScalar) {
+  int32_t val = 5;
+  auto t =
+      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
+  ASSERT_TRUE(t.has_value());
+  syncDevice();
+
+  // Make NRT fail for a small segment, so that the pool predicts a failure at the scalar size.
+  auto& pool = c10_neuron::GetSegmentPool(0);
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_allocate(_, _, _, _, _))
+      .WillOnce(Return(NRT_RESOURCE))
+      .RetiresOnSaturation();
+  EXPECT_THROW(pool.Allocate(sizeof(val)), torch_neuronx::ExecutionRuntimeException);
+  ASSERT_TRUE(pool.PredictNrtFailure(sizeof(val)));
+
+  // A scalar binds to the scalar cache, so the pool state does not apply to it.
+  EXPECT_FALSE(NeuronCachingAllocator::lazy::PredictAllocFailure(t->data_ptr(), sizeof(val),
+                                                                 /*device_id=*/0));
+
+  // A successful segment allocation clears the prediction for the next tests.
+  pool.Free(pool.Allocate(sizeof(val)));
+  EXPECT_FALSE(pool.PredictNrtFailure(sizeof(val)));
+}
+
 TEST_F(NeuronCachingAllocatorTest, OversizedScalarReturnsNullopt) {
   // Larger than kSlotSize (16 bytes) — not a real scalar; must fall back.
   char buf[32] = {};
   auto t =
       NeuronCachingAllocator::createCachedScalarTensor(buf, sizeof(buf), c10::ScalarType::Float, 0);
   EXPECT_FALSE(t.has_value());
+}
+
+TEST_F(NeuronCachingAllocatorTest, CompileOnlyDoesNotRegisterScalar) {
+  // A compile-only op never runs its kAlloc or kWrite. The process-global cache
+  // must not record a slot for a value that no op binds.
+  int32_t val = 4242;
+  const size_t live_before = GetScalarCache(0).LiveTensorCount();
+  c10_neuron::set_compile_only(true);
+  auto inside =
+      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
+  c10_neuron::set_compile_only(false);
+  EXPECT_FALSE(inside.has_value());
+  EXPECT_EQ(GetScalarCache(0).LiveTensorCount(), live_before);
+
+  // The same value outside compile-only mode binds normally: no FIFO was recorded
+  // as a writer, so the first real use queues the bind and the write.
+  auto outside =
+      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
+  ASSERT_TRUE(outside.has_value());
+  syncDevice();
+  EXPECT_NE(NeuronCachingAllocator::findTensor(outside->data_ptr()), nullptr);
+}
+
+TEST_F(NeuronCachingAllocatorTest, RegisteredAllocatorIsDeviceAllocator) {
+  EXPECT_EQ(deviceAllocator(), NeuronCachingAllocator::get());
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorInitializedFollowsRuntime) {
+  auto* allocator = deviceAllocator();
+  const bool was_initialized = c10_neuron::is_initialized();
+
+  c10_neuron::set_initialized(false);
+  EXPECT_FALSE(allocator->initialized());
+  c10_neuron::set_initialized(true);
+  EXPECT_TRUE(allocator->initialized());
+
+  c10_neuron::set_initialized(was_initialized);
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceStatsReportAllocatorStats) {
+  constexpr int64_t kBytes = 1000;
+  auto* allocator = deviceAllocator();
+  const auto before = allocator->getDeviceStats(0);
+  {
+    auto dp = allocate(kBytes);
+    syncDevice();
+
+    const auto stats = allocator->getDeviceStats(0);
+    const auto expected =
+        at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().GetMemoryStats(0);
+    EXPECT_EQ(stats.allocated_bytes[kAllPool].current, expected.allocated_bytes.current);
+    EXPECT_EQ(stats.allocated_bytes[kAllPool].peak, expected.allocated_bytes.peak);
+    EXPECT_EQ(stats.reserved_bytes[kAllPool].current, expected.reserved_bytes.current);
+    EXPECT_EQ(stats.active_bytes[kAllPool].current, expected.active_bytes.current);
+
+    // requested_bytes and active_bytes count the requested size, allocated_bytes the block.
+    EXPECT_EQ(stats.requested_bytes[kAllPool].current - before.requested_bytes[kAllPool].current,
+              kBytes);
+    EXPECT_EQ(stats.active_bytes[kAllPool].current - before.active_bytes[kAllPool].current, kBytes);
+    EXPECT_GE(stats.allocated_bytes[kAllPool].current - before.allocated_bytes[kAllPool].current,
+              kBytes);
+    EXPECT_GE(stats.reserved_bytes[kAllPool].current, stats.allocated_bytes[kAllPool].current);
+  }
+  syncDevice();
+
+  const auto after = allocator->getDeviceStats(0);
+  EXPECT_EQ(after.allocated_bytes[kAllPool].current, before.allocated_bytes[kAllPool].current);
+  EXPECT_EQ(after.requested_bytes[kAllPool].current, before.requested_bytes[kAllPool].current);
+  EXPECT_EQ(after.requested_bytes[kAllPool].freed - before.requested_bytes[kAllPool].freed, kBytes);
+}
+
+// Like torch.neuron.memory_stats(), the hooks do not wait for queued work: here the worker
+// binds the block late, and the hooks still return at once. After a synchronize, they are exact.
+TEST_F(NeuronCachingAllocatorTest, DeviceStatsDoNotWaitForQueuedWork) {
+  using Clock = std::chrono::steady_clock;
+  constexpr int64_t kBytes = 4096;
+  constexpr auto kDelay = std::chrono::milliseconds(1000);
+  auto* allocator = deviceAllocator();
+  g_vnc_bytes_limit = uint64_t{1} << 30;
+  g_vnc_bytes_used = 0;
+  g_vnc_stats_available = true;
+  const auto before = allocator->getDeviceStats(0);
+  {
+    delayNextSegmentAllocation(kDelay);
+    auto dp = allocate(kBytes);
+    const auto start = Clock::now();
+    allocator->getDeviceStats(0);
+    allocator->resetPeakStats(0);
+    allocator->resetAccumulatedStats(0);
+    allocator->getMemoryInfo(0);
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+    EXPECT_LT(elapsed.count(), (kDelay / 2).count());
+
+    syncDevice();
+    const auto stats = allocator->getDeviceStats(0);
+    EXPECT_EQ(stats.active_bytes[kAllPool].current - before.active_bytes[kAllPool].current, kBytes);
+    EXPECT_GT(stats.reserved_bytes[kAllPool].current, before.reserved_bytes[kAllPool].current);
+  }
+  g_vnc_stats_available = false;
+  syncDevice();
+  EXPECT_EQ(allocator->getDeviceStats(0).active_bytes[kAllPool].current,
+            before.active_bytes[kAllPool].current);
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorResetsPeakAndAccumulatedStats) {
+  auto* allocator = deviceAllocator();
+  {
+    auto dp = allocate(4096);
+    syncDevice();
+  }
+  syncDevice();
+
+  allocator->resetPeakStats(0);
+  auto stats = allocator->getDeviceStats(0);
+  EXPECT_EQ(stats.allocated_bytes[kAllPool].peak, stats.allocated_bytes[kAllPool].current);
+  EXPECT_EQ(stats.reserved_bytes[kAllPool].peak, stats.reserved_bytes[kAllPool].current);
+
+  allocator->resetAccumulatedStats(0);
+  stats = allocator->getDeviceStats(0);
+  EXPECT_EQ(stats.allocated_bytes[kAllPool].allocated, 0);
+  EXPECT_EQ(stats.allocated_bytes[kAllPool].freed, 0);
+  EXPECT_EQ(stats.requested_bytes[kAllPool].freed, 0);
+  EXPECT_EQ(stats.num_alloc_retries, 0);
+  EXPECT_EQ(stats.num_ooms, 0);
+}
+
+// A statistics read does not report or clear the error of an earlier operation. The error
+// stays for synchronize() to report.
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorReadsKeepAnOperationError) {
+  auto* allocator = deviceAllocator();
+  g_vnc_bytes_limit = uint64_t{1} << 30;
+  g_vnc_bytes_used = 0;
+  g_vnc_stats_available = true;
+
+  auto kernel = std::make_unique<at::neuron::testing::MockNeuronKernelExecution>();
+  ON_CALL(*kernel, GetKernelType()).WillByDefault(Return(at::neuron::KernelTypeEnum::kHLO));
+  ON_CALL(*kernel, RequiresCompilation()).WillByDefault(Return(false));
+  ON_CALL(*kernel, ValidateImpl()).WillByDefault(Return(true));
+  ON_CALL(*kernel, RequiresPrepare()).WillByDefault(Return(false));
+  EXPECT_CALL(*kernel, GetKernelType()).Times(AnyNumber());
+  EXPECT_CALL(*kernel, RequiresCompilation()).Times(AnyNumber());
+  EXPECT_CALL(*kernel, ValidateImpl()).Times(AnyNumber());
+  EXPECT_CALL(*kernel, RequiresPrepare()).Times(AnyNumber());
+  EXPECT_CALL(*kernel, Schedule(_, _, _))
+      .WillOnce([](NRT_STATUS*, at::neuron::nrt::SequenceId*, c10::StreamId) -> bool {
+        throw std::runtime_error("The operation failed.");
+      });
+  at::neuron::SubmitOperationContext(
+      at::neuron::getCurrentNeuronStream(0),
+      std::make_unique<at::neuron::OperationContext>(std::move(kernel)));
+
+  EXPECT_NO_THROW(allocator->getDeviceStats(0));
+  EXPECT_NO_THROW(allocator->resetPeakStats(0));
+  EXPECT_NO_THROW(allocator->resetAccumulatedStats(0));
+  EXPECT_NO_THROW(allocator->getMemoryInfo(0));
+  g_vnc_stats_available = false;
+
+  EXPECT_THROW(at::neuron::synchronize(0), std::runtime_error);
+  EXPECT_NO_THROW(at::neuron::synchronize(0));
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorEmptyCacheReturnsSegmentsToRuntime) {
+  auto* allocator = deviceAllocator();
+  const auto before = allocator->getDeviceStats(0);
+  {
+    auto dp = allocate(4096);
+    syncDevice();
+  }
+  syncDevice();
+  // The freed block stays in its cached segment.
+  EXPECT_GT(allocator->getDeviceStats(0).reserved_bytes[kAllPool].current,
+            before.reserved_bytes[kAllPool].current);
+  ASSERT_FALSE(NeuronCachingAllocator::getSnapshotSegments().empty());
+
+  // The runtime frees the segment. The session teardown verifies the call.
+  EXPECT_CALL(*MockNRT::GetInstance(), nrt_tensor_free(_))
+      .WillOnce(Invoke([](nrt_tensor_t** ptr) {
+        if (ptr) *ptr = nullptr;
+      }))
+      .RetiresOnSaturation();
+  allocator->emptyCache(c10::MempoolId_t{0, 0});
+
+  EXPECT_TRUE(NeuronCachingAllocator::getSnapshotSegments().empty());
+  EXPECT_EQ(allocator->getDeviceStats(0).reserved_bytes[kAllPool].current,
+            before.reserved_bytes[kAllPool].current);
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorEmptyCacheRejectsPrivatePool) {
+  const c10::MempoolId_t private_pool{1, 0};
+  EXPECT_THROW(deviceAllocator()->emptyCache(private_pool), c10::NotImplementedError);
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorRejectsInvalidDeviceIndex) {
+  auto* allocator = deviceAllocator();
+  const auto invalid = static_cast<c10::DeviceIndex>(c10_neuron::device_count());
+  // The statistics hooks take no -1. getMemoryInfo() takes -1 as the current device.
+  EXPECT_THROW(allocator->getDeviceStats(invalid), c10::Error);
+  EXPECT_THROW(allocator->getDeviceStats(-1), c10::Error);
+  EXPECT_THROW(allocator->resetPeakStats(-1), c10::Error);
+  EXPECT_THROW(allocator->resetAccumulatedStats(invalid), c10::Error);
+  EXPECT_THROW(allocator->getMemoryInfo(invalid), c10::Error);
+  EXPECT_THROW(allocator->getMemoryInfo(-2), c10::Error);
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorGetMemoryInfoReportsRuntimeStats) {
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  g_vnc_bytes_limit = 16 * kGiB;
+  g_vnc_bytes_used = 6 * kGiB;
+  g_vnc_stats_available = true;
+  const auto [free_bytes, total_bytes] = deviceAllocator()->getMemoryInfo(0);
+  const auto current_device_info = deviceAllocator()->getMemoryInfo(-1);
+  g_vnc_stats_available = false;
+
+  EXPECT_EQ(free_bytes, 10 * kGiB);
+  EXPECT_EQ(total_bytes, 16 * kGiB);
+  EXPECT_EQ(current_device_info, std::make_pair(free_bytes, total_bytes));
+}
+
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorGetMemoryInfoFailsWithoutRuntimeStats) {
+  auto* allocator = deviceAllocator();
+  EXPECT_THROW(allocator->getMemoryInfo(0), c10::Error);
+}
+
+// The runtime returns no statistics before nrt_init(), and torch.accelerator does not start it.
+// Only getMemoryInfo() starts it: a statistics query must not start the runtime before the
+// process group does.
+TEST_F(NeuronCachingAllocatorTest, DeviceAllocatorOnlyGetMemoryInfoStartsTheRuntime) {
+  torch_neuronx::testing::MockNeuronBindingsSession bindings_session;
+  auto* bindings = torch_neuronx::testing::MockNeuronBindings::GetInstance();
+  auto* allocator = deviceAllocator();
+
+  EXPECT_CALL(*bindings, maybe_lazy_init()).Times(0);
+  allocator->initialized();
+  allocator->getDeviceStats(0);
+  allocator->resetPeakStats(0);
+  allocator->resetAccumulatedStats(0);
+  ::testing::Mock::VerifyAndClearExpectations(bindings);
+
+  g_vnc_bytes_limit = uint64_t{1} << 30;
+  g_vnc_bytes_used = 0;
+  g_vnc_stats_available = true;
+  EXPECT_CALL(*bindings, maybe_lazy_init()).Times(AtLeast(1));
+  allocator->getMemoryInfo(0);
+  g_vnc_stats_available = false;
 }
