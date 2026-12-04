@@ -1466,7 +1466,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // A dispatch, functional or functorch mode needs its own tensor, so return None under one.
   m.def(
       "_cached_scalar_tensor",
-      [](const c10::Scalar& value, at::ScalarType dtype,
+      [](py::handle value, at::ScalarType dtype,
          std::optional<c10::DeviceIndex> device_index) -> std::optional<at::Tensor> {
         if (c10::impl::TorchDispatchModeTLS::any_modes_set() ||
             c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::PreDispatch) ||
@@ -1477,8 +1477,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                 c10::DispatchKey::FuncTorchDynamicLayerBackMode)) {
           return std::nullopt;
         }
+        // pybind11 cannot load a c10::Scalar, so convert the Python number here. bool is an int.
+        c10::Scalar scalar = py::isinstance<py::bool_>(value)  ? c10::Scalar(value.cast<bool>())
+                             : py::isinstance<py::int_>(value) ? c10::Scalar(value.cast<int64_t>())
+                                                               : c10::Scalar(value.cast<double>());
         return c10_neuron::NeuronCachingAllocator::createCachedScalarTensor(
-            value, dtype, device_index.value_or(-1));
+            scalar, dtype, device_index.value_or(-1));
       },
       "Return the device tensor of a scalar from the scalar cache, or None", py::arg("value"),
       py::arg("dtype"), py::arg("device_index") = py::none());
