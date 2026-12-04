@@ -90,6 +90,10 @@ std::vector<NeuronMemorySnapshot::SegmentInfo> getSnapshotSegments();
 std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t data_size,
                                                    c10::ScalarType dtype, int device_id);
 
+// The same for a scalar value, converted to dtype first. A complex dtype is not supported.
+std::optional<at::Tensor> createCachedScalarTensor(const c10::Scalar& value, c10::ScalarType dtype,
+                                                   int device_id);
+
 namespace lazy {
 // Bind physical memory to a lazy allocation VA.
 void AllocBind(void* ptr, size_t size, int device_id);

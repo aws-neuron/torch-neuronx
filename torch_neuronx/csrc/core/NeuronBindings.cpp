@@ -1463,6 +1463,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       },
       "Find the nrt_tensor_t* for a given data pointer", py::arg("data_ptr"));
 
+  // A dispatch, functional or functorch mode needs its own tensor, so return None under one.
+  m.def(
+      "_cached_scalar_tensor",
+      [](const c10::Scalar& value, at::ScalarType dtype,
+         std::optional<c10::DeviceIndex> device_index) -> std::optional<at::Tensor> {
+        if (c10::impl::TorchDispatchModeTLS::any_modes_set() ||
+            c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::PreDispatch) ||
+            c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::Functionalize) ||
+            c10::impl::tls_is_dispatch_key_included(
+                c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
+            c10::impl::tls_is_dispatch_key_included(
+                c10::DispatchKey::FuncTorchDynamicLayerBackMode)) {
+          return std::nullopt;
+        }
+        return c10_neuron::NeuronCachingAllocator::createCachedScalarTensor(
+            value, dtype, device_index.value_or(-1));
+      },
+      "Return the device tensor of a scalar from the scalar cache, or None", py::arg("value"),
+      py::arg("dtype"), py::arg("device_index") = py::none());
+
   m.def(
       "_nrt_barrier",
       [](py::int_ device_id, py::int_ global_device_id, py::int_ global_device_count) {

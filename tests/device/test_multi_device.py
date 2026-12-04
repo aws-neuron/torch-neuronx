@@ -121,11 +121,7 @@ class TestNeuronDevice(unittest.TestCase):
             assert torch.equal(got.cpu(), x.to(dst)), (src, dst)
 
     def test_shard_index_tensor_per_device(self):
-        """Test that each device gets its own cached shard index tensor.
-
-        Stream ids repeat across devices, so the cache key must include the device index.
-        The shard index is injected as the executor injects it, with the cached transform.
-        """
+        """Test that each device gets the shard index from its own scalar cache slot."""
         device_count = torch_neuronx.device_count()
         if device_count < 2:
             pytest.skip("Need at least 2 neuron devices")
@@ -138,19 +134,16 @@ class TestNeuronDevice(unittest.TestCase):
             pass_name="P",
         )
         passes = [PassMutations(pass_name="P", input_mutations=[mutation])]
-        tensors = [
-            apply_input_mutations(["a", "b"], passes, f"neuron:{d}", _EXECUTOR_INPUT_TRANSFORMS)[2]
-            for d in (0, 1)
-        ]
-        assert tensors[0] is not tensors[1]
+
+        def inject(d):
+            return apply_input_mutations(
+                ["a", "b"], passes, f"neuron:{d}", _EXECUTOR_INPUT_TRANSFORMS
+            )[2]
+
+        tensors = [inject(d) for d in (0, 1)]
         for d, tensor in enumerate(tensors):
-            assert (
-                apply_input_mutations(
-                    ["a", "b"], passes, f"neuron:{d}", _EXECUTOR_INPUT_TRANSFORMS
-                )[2]
-                is tensor
-            )
             assert tensor.device == torch.device("neuron", d) and tensor.item() == 5
+            assert inject(d).data_ptr() == tensor.data_ptr()
 
     def test_ones_explicit_device_index(self):
         """Test that explicit device argument is respected, not overridden by current device."""

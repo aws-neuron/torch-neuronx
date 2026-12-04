@@ -9,9 +9,7 @@ Organised into:
        - get_alias_output_buffer_map and get_mutation_copy_back_inputs
 """
 
-import gc
 import threading
-import weakref
 
 import pytest
 import torch
@@ -211,29 +209,15 @@ def test_apply_input_mutations_add_shard():
     assert apply_input_mutations(["a", "b"], passes, "cpu")[2] is not result[2]
 
 
-@pytest.fixture(autouse=True)
-def empty_shard_index_cache():
-    # Each test starts with an empty cache. An entry left by an earlier test can stand in for the
-    # one a test makes, and hide a missing mode check.
-    io_mutation._shard_index_on.cache_clear()
-    yield
-    io_mutation._shard_index_on.cache_clear()
-
-
 def inject(inputs, passes, device):
     # The shard index as the executor injects it: with the cached transform.
     return apply_input_mutations(inputs, passes, device, io_mutation._EXECUTOR_INPUT_TRANSFORMS)
 
 
-@pytest.fixture
-def cache_on_cpu(monkeypatch):
-    # Real execution reuses the tensor only on Neuron. These cache tests run on CPU.
-    monkeypatch.setattr(
-        io_mutation, "_SHARD_INDEX_CACHE_DEVICE_TYPES", frozenset({"neuron", "cpu"})
-    )
+def _forbid_binding(*args):
+    raise AssertionError("the scalar cache binding was called")
 
 
-@pytest.mark.usefixtures("cache_on_cpu")
 @pytest.mark.parametrize(
     "make",
     [
@@ -241,21 +225,25 @@ def cache_on_cpu(monkeypatch):
         lambda: apply_input_mutations(
             ["a"], [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 5})])], "cpu"
         )[1],
+        lambda: inject(
+            ["a"], [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 5})])], "cpu"
+        )[1],
     ],
-    ids=["registry", "apply_input_mutations"],
+    ids=["registry", "apply_input_mutations", "executor_transform_on_cpu"],
 )
-def test_shard_index_transform_new_tensor_each_call(make):
-    # Only the executor reuses the tensor. A caller of the transform that changes the tensor it gets
-    # must not change the next call's: 5, changed to 17, then 5 again.
+def test_shard_index_transform_new_tensor_each_call(monkeypatch, make):
+    # Only the executor on a Neuron device reuses a tensor. Here a caller that changes the tensor
+    # it gets must not change the next call's: 5, changed to 17, then 5 again.
+    monkeypatch.setattr(io_mutation.torch_neuronx._C, "_cached_scalar_tensor", _forbid_binding)
     first = make()
     first.fill_(17)
     again = make()
-    assert again is not first and again.item() == 5
-    assert io_mutation._shard_index_on.cache_info().currsize == 0
+    assert again is not first and again.item() == 5 and again.dtype == torch.int64
 
 
-@pytest.mark.usefixtures("cache_on_cpu")
-def test_cpu_fallback_does_not_use_shard_index_cache():
+def test_cpu_fallback_does_not_use_scalar_cache(monkeypatch):
+    monkeypatch.setattr(io_mutation.torch_neuronx._C, "_cached_scalar_tensor", _forbid_binding)
+
     def vocab_mask(tokens, shard_index):
         return (tokens >= shard_index * 4) & (tokens < shard_index * 4 + 4)
 
@@ -263,41 +251,22 @@ def test_cpu_fallback_does_not_use_shard_index_cache():
     fallback = backend._make_fallback_fn(torch.fx.symbolic_trace(vocab_mask), passes)
     for _ in range(2):
         assert fallback([torch.tensor([1, 5, 9])])[0].tolist() == [False, True, False]
-    assert io_mutation._shard_index_on.cache_info().currsize == 0
 
 
-def _seventeen_for_five(index, device, params, original_inputs):
-    # A replacement TRANSFORM_REGISTRY["shard_index"]: 17 for a request for 5.
-    shard_index = 17 if params["shard_index"] == 5 else params["shard_index"]
-    return torch.tensor(shard_index, dtype=torch.int64, device=device)
+@pytest.mark.parametrize("device, index", [("neuron:3", 3), ("neuron", None)])
+def test_executor_transform_asks_scalar_cache(monkeypatch, device, index):
+    # On a Neuron device, the executor gets the int64 tensor from the scalar cache.
+    calls = []
+    cached = torch.tensor(7)
 
+    def binding(value, dtype, device_index):
+        calls.append((value, dtype, device_index))
+        return cached
 
-@pytest.mark.parametrize("cached_types", [{"neuron"}, {"neuron", "cpu"}], ids=["neuron", "cpu"])
-def test_executor_transform_honors_registry_replacement(monkeypatch, cached_types):
-    # A replaced TRANSFORM_REGISTRY["shard_index"] applies to the executor's injection too, so the
-    # executor and the CPU fallback compute the same mask. With the original factory back, the
-    # executor reuses its tensor again.
-    monkeypatch.setattr(io_mutation, "_SHARD_INDEX_CACHE_DEVICE_TYPES", frozenset(cached_types))
-
-    def vocab_mask(tokens, shard_index):
-        return (tokens >= shard_index * 4) & (tokens < shard_index * 4 + 4)
-
-    passes = [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 5})])]
-    tokens = torch.tensor([1, 5, 9, 20, 69, 70])
-    original = io_mutation.TRANSFORM_REGISTRY["shard_index"]
-    warm = inject([tokens], passes, "cpu")[1]
-    size = io_mutation._shard_index_on.cache_info().currsize
-    monkeypatch.setitem(io_mutation.TRANSFORM_REGISTRY, "shard_index", _seventeen_for_five)
-    injected = inject([tokens], passes, "cpu")
-    fallback = backend._make_fallback_fn(torch.fx.symbolic_trace(vocab_mask), passes)
-    assert injected[1].item() == 17
-    expected = [False, False, False, False, True, True]
-    assert vocab_mask(*injected).tolist() == fallback([tokens])[0].tolist() == expected
-    assert io_mutation._shard_index_on.cache_info().currsize == size
-    monkeypatch.setitem(io_mutation.TRANSFORM_REGISTRY, "shard_index", original)
-    again = inject([tokens], passes, "cpu")[1]
-    assert again.item() == 5
-    assert (again is warm) == ("cpu" in cached_types)
+    monkeypatch.setattr(io_mutation.torch_neuronx._C, "_cached_scalar_tensor", binding)
+    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 7})])]
+    assert inject(["a", "b"], passes, device)[2] is cached
+    assert calls == [(7, torch.int64, index)]
 
 
 class _FalsyTransform:
@@ -316,6 +285,36 @@ class _FalsyTransform:
 def test_apply_input_mutations_transforms_selected_by_key(key):
     passes = [pm("P", in_muts=[inp_add([1], key, {"shard_index": 5})])]
     assert apply_input_mutations(["a"], passes, "cpu", {key: _FalsyTransform(42)})[1].item() == 42
+
+
+requires_neuron = pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+
+
+def _neuron_device():
+    return f"neuron:{torch.neuron.current_device()}"
+
+
+def _slot(value, device):
+    # The data pointer of the scalar cache's slot for an int64 ``value`` on ``device``.
+    import torch_neuronx
+
+    return torch_neuronx._C._cached_scalar_tensor(value, torch.int64, device.index).data_ptr()
+
+
+@pytest.fixture
+def binding_results(monkeypatch):
+    # Record what the scalar cache binding returns. A trace must get None from each call.
+    import torch_neuronx
+
+    results = []
+    real = torch_neuronx._C._cached_scalar_tensor
+
+    def spy(*args):
+        results.append(real(*args))
+        return results[-1]
+
+    monkeypatch.setattr(torch_neuronx._C, "_cached_scalar_tensor", spy)
+    return results
 
 
 def _pre_dispatch_functional_trace(fn, x):
@@ -360,18 +359,18 @@ def _torch_function_mode(fn, x):
         return fn(x)
 
 
-class _CpuDeviceToMeta(TorchFunctionMode):
-    # Turns torch.device("cpu") into the meta device. torch.tensor's own device argument is not
-    # intercepted, so a call that keeps the original argument still makes its tensor on the CPU.
+class _DeviceToMeta(TorchFunctionMode):
+    # Turns torch.device() into the meta device. torch.tensor's own device argument is not
+    # intercepted, so a call that keeps the original argument still makes its tensor on x's device.
     def __torch_function__(self, func, types, args=(), kwargs=None):
-        if func is torch.device and args and args[0] == "cpu":
+        if func is torch.device:
             return torch.device("meta")
         return func(*args, **(kwargs or {}))
 
 
 def _device_constructor_mode(fn, x):
     # A mode that intercepts torch.device(): the mask under the mode must still be right.
-    with _CpuDeviceToMeta():
+    with _DeviceToMeta():
         out = fn(x)
     assert out[0].device == x.device and out[0].tolist() == [False, True, False]
     return out
@@ -388,8 +387,13 @@ def _dynamo_full_graph(fn, x):
     return out
 
 
+def _vmap(fn, x):
+    # A functorch transform: the shard index is made under the transform's dynamic layer.
+    return torch.func.vmap(fn)(x.unsqueeze(0))
+
+
+@requires_neuron
 @pytest.mark.parametrize("warm", [False, True], ids=["empty", "warm"])
-@pytest.mark.parametrize("cached_types", [{"neuron"}, {"neuron", "cpu"}], ids=["neuron", "cpu"])
 @pytest.mark.parametrize(
     "trace",
     [
@@ -402,6 +406,7 @@ def _dynamo_full_graph(fn, x):
         _torch_function_mode,
         _device_constructor_mode,
         _dynamo_full_graph,
+        _vmap,
     ],
     ids=[
         "fake",
@@ -413,56 +418,43 @@ def _dynamo_full_graph(fn, x):
         "torch_function_mode",
         "device_constructor_mode",
         "dynamo_full_graph",
+        "vmap",
     ],
 )
-def test_apply_input_mutations_shard_index_trace_then_run(monkeypatch, cached_types, trace, warm):
+def test_apply_input_mutations_shard_index_trace_then_run(binding_results, trace, warm):
     # Trace the graph with the shard index injected as the executor injects it, then run it with
-    # real tokens. The trace must not read or fill the cache, and the real run must not get the
-    # tensor made while tracing. With CPU in the cached types, only the mode checks prevent it.
-    # "warm" fills the cache with an eager call first: a trace that reads the cache then gets the
-    # real tensor, so only cache_info() shows it.
-    monkeypatch.setattr(
-        io_mutation, "_SHARD_INDEX_CACHE_DEVICE_TYPES", frozenset(cached_types), raising=False
-    )
+    # real tokens. The trace must get a new tensor, not the scalar cache's: each call of the
+    # binding under the trace returns None. "warm" uses the slot with an eager call first.
+    device = torch.device(_neuron_device())
 
     def vocab_mask(tokens, shard_index):
         return (tokens >= shard_index * 4) & (tokens < shard_index * 4 + 4)
 
     passes = [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 1})])]
     gm = torch.fx.symbolic_trace(vocab_mask)
+    tokens = torch.tensor([1, 5, 9], device=device)
 
     def run(inputs):
-        return (gm(*inject(list(inputs), passes, "cpu")),)
+        return (gm(*inject(list(inputs), passes, str(device))),)
 
     if warm:
-        assert run([torch.tensor([1, 5, 9])])[0].tolist() == [False, True, False]
-    before = io_mutation._shard_index_on.cache_info()
-    trace(lambda tokens: run([tokens]), torch.tensor([1, 5, 9]))
-    assert io_mutation._shard_index_on.cache_info() == before
-    assert run([torch.tensor([1, 5, 9])])[0].tolist() == [False, True, False]
+        assert run([tokens])[0].tolist() == [False, True, False]
+    before = len(binding_results)
+    trace(lambda t: run([t]), tokens)
+    assert all(result is None for result in binding_results[before:])
+    injected = inject([tokens], passes, str(device))[1]
+    assert injected.data_ptr() == _slot(1, device)
+    assert run([tokens])[0].tolist() == [False, True, False]
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "neuron",
-            marks=pytest.mark.skipif(
-                not torch.neuron.is_available(), reason="Neuron not available"
-            ),
-        ),
-    ],
-)
-@pytest.mark.usefixtures("cache_on_cpu")
-def test_apply_input_mutations_shard_index_fake_mode_in_other_thread(monkeypatch, device):
+@requires_neuron
+def test_apply_input_mutations_shard_index_fake_mode_in_other_thread(monkeypatch):
     # Two threads enter FakeTensorMode and the first exits. The first then calls outside any mode
     # while the second is still in its mode. Neither call may get the other's kind of tensor.
     # The exits leave torch's process-wide mode flags set; the test puts them back.
     for name in ("_is_in_torch_dispatch_mode", "_is_in_non_infra_torch_dispatch_mode"):
         monkeypatch.setattr(_python_dispatch, name, getattr(_python_dispatch, name))
-    if device == "neuron":
-        device = f"neuron:{torch.neuron.current_device()}"
+    device = _neuron_device()
     passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 2})])]
     steps = {name: threading.Event() for name in ("a_in", "b_in", "a_out", "b_got", "a_got")}
     results, errors = {}, []
@@ -507,72 +499,107 @@ def test_apply_input_mutations_shard_index_fake_mode_in_other_thread(monkeypatch
     real = results["first"]
     assert not isinstance(real, FakeTensor)
     assert real.device == torch.device(device) and real.item() == 2
-    assert inject(["a", "b"], passes, device)[2] is real
+    assert real.data_ptr() == _slot(2, real.device)
 
 
-@pytest.mark.usefixtures("cache_on_cpu")
+@requires_neuron
+def test_registry_shard_index_is_new_on_neuron():
+    # Only the executor uses the shared slot. The registry's transform makes a new tensor at each
+    # call on a Neuron device too, because its caller can write the tensor.
+    make = io_mutation.TRANSFORM_REGISTRY["shard_index"]
+    device = _neuron_device()
+    first = make(0, device, {"shard_index": 11}, None)
+    assert first.data_ptr() != _slot(11, first.device)
+    first.fill_(17)
+    assert make(0, device, {"shard_index": 11}, None).item() == 11
+    passes = [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 11})])]
+    assert inject(["a"], passes, device)[1].item() == 11
+
+
+@requires_neuron
 def test_apply_input_mutations_shard_index_reused():
+    device = _neuron_device()
     passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 3})])]
-    first = inject(["a", "b"], passes, "cpu")[2]
-    second = inject(["a", "b"], passes, "cpu")[2]
-    assert first is second and first.dtype == torch.int64 and first.item() == 3
+    first = inject(["a", "b"], passes, device)[2]
+    second = inject(["a", "b"], passes, device)[2]
+    assert first.data_ptr() == second.data_ptr()
+    assert first.dtype == torch.int64 and first.dim() == 0 and first.item() == 3
     other = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 4})])]
-    assert inject(["a", "b"], other, "cpu")[2].item() == 4
+    fourth = inject(["a", "b"], other, device)[2]
+    assert fourth.data_ptr() != first.data_ptr() and fourth.item() == 4
 
 
-@pytest.mark.usefixtures("cache_on_cpu")
-def test_apply_input_mutations_shard_index_per_stream(monkeypatch):
-    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 6})])]
-    monkeypatch.setattr(io_mutation, "_current_stream_id", lambda device: 1)
-    first = inject(["a", "b"], passes, "cpu")[2]
-    monkeypatch.setattr(io_mutation, "_current_stream_id", lambda device: 2)
-    second = inject(["a", "b"], passes, "cpu")[2]
-    assert first is not second and second.item() == 6
-    assert inject(["a", "b"], passes, "cpu")[2] is second
+@requires_neuron
+def test_apply_input_mutations_shard_index_device_without_index():
+    # A device without an index is the current device.
+    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 9})])]
+    tensor = inject(["a", "b"], passes, _neuron_device())[2]
+    assert inject(["a", "b"], passes, "neuron")[2].data_ptr() == tensor.data_ptr()
 
 
-@pytest.mark.usefixtures("cache_on_cpu")
-def test_apply_input_mutations_shard_index_stream_churn(monkeypatch):
-    # Each new stream gets a new id. Discarded streams must not keep their tensors alive.
-    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 8})])]
-    refs = []
-    for stream_id in range(1000):
-        monkeypatch.setattr(io_mutation, "_current_stream_id", lambda device, s=stream_id: s)
-        refs.append(weakref.ref(inject(["a", "b"], passes, "cpu")[2]))
-    gc.collect()
-    size = io_mutation._SHARD_INDEX_CACHE_SIZE
-    assert io_mutation._shard_index_on.cache_info().currsize <= size
-    assert sum(r() is not None for r in refs) <= size
-    assert refs[-1]() is inject(["a", "b"], passes, "cpu")[2]
+@requires_neuron
+def test_apply_input_mutations_shard_index_scalar_cache_disabled():
+    # With TORCH_NEURONX_ENABLE_SCALAR_CACHE=0, each call makes a new tensor. The setting is read
+    # once a process, so the check runs in a new process.
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import torch, torch_neuronx\n"
+        "from torch_neuronx.neuron_dynamo_backend.fx import io_mutation as m\n"
+        "d = f'neuron:{torch.neuron.current_device()}'\n"
+        "mut = m.IOMutation(kind=m.MutationKind.ADD, indices=[0], transform_key='shard_index',\n"
+        "    transform_params={'shard_index': 6}, pass_name='P')\n"
+        "p = [m.PassMutations(pass_name='P', input_mutations=[mut])]\n"
+        "t = m._EXECUTOR_INPUT_TRANSFORMS\n"
+        "a, b = (m.apply_input_mutations([], p, d, t)[0] for _ in '01')\n"
+        "assert torch_neuronx._C._cached_scalar_tensor(6, torch.int64, None) is None\n"
+        "assert a.data_ptr() != b.data_ptr() and a.item() == b.item() == 6\n"
+    )
+    env = {**os.environ, "TORCH_NEURONX_ENABLE_SCALAR_CACHE": "0"}
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=600)
 
 
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+@requires_neuron
+def test_apply_input_mutations_shard_index_compile_only():
+    # Compile-only mode runs no graph, so the scalar cache returns None and a call gets a new
+    # tensor. The slot is not marked as written: a later real call writes it.
+    import torch_neuronx
+
+    device = _neuron_device()
+    value = 4243
+    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": value})])]
+    torch_neuronx._C._set_compile_only(True)
+    try:
+        assert torch_neuronx._C._cached_scalar_tensor(value, torch.int64, None) is None
+        inject(["a", "b"], passes, device)
+    finally:
+        torch_neuronx._C._set_compile_only(False)
+    real = inject(["a", "b"], passes, device)[2]
+    assert real.data_ptr() == _slot(value, real.device) and real.item() == value
+
+
+@requires_neuron
 def test_apply_input_mutations_shard_index_two_neuron_streams():
-    # The first upload is asynchronous on the current stream. Each stream must get its own tensor.
-    # With TORCH_NEURONX_ENABLE_STREAMS=0, both streams are the default stream and share one.
+    # Each stream writes the shared slot before its first use, so the value is right on both.
     passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 7})])]
-    device = f"neuron:{torch.neuron.current_device()}"
-    streams = [torch.neuron.Stream(), torch.neuron.Stream()]
-    tensors = []
-    for stream in streams:
+    device = _neuron_device()
+    ptrs = []
+    for stream in (torch.neuron.Stream(), torch.neuron.Stream()):
         with torch.neuron.stream(stream):
-            tensors.append(inject(["a", "b"], passes, device)[2])
-            assert inject(["a", "b"], passes, device)[2] is tensors[-1]
-    same_stream = streams[0].stream_id == streams[1].stream_id
-    assert (tensors[0] is tensors[1]) == same_stream
-    for stream, tensor in zip(streams, tensors, strict=True):
-        with torch.neuron.stream(stream):
+            tensor = inject(["a", "b"], passes, device)[2]
             assert tensor.device.type == "neuron" and tensor.dtype == torch.int64
             assert tensor.item() == 7
+            ptrs.append(tensor.data_ptr())
+    assert ptrs[0] == ptrs[1]
 
 
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
-def test_apply_input_mutations_shard_index_compiled_eviction():
-    # Eviction stress: later keys evict a cached tensor while a compiled read of it is still queued.
-    # The read is on a created stream, behind a backlog. The keys that evict it are on the default
-    # stream. All created streams share one runtime stream (kStreamPoolSize is 1). The default
-    # stream is a different runtime stream. With TORCH_NEURONX_ENABLE_STREAMS=0, both are the same.
-    device = f"neuron:{torch.neuron.current_device()}"
+@requires_neuron
+def test_apply_input_mutations_shard_index_first_use_behind_backlog():
+    # A value first used on a created stream behind a backlog: the stream queues the slot's write
+    # before the compiled read, so the read gets the value. Then the default stream uses it too.
+    device = _neuron_device()
     matmul = torch.compile(lambda a: a @ a, backend="neuron", fullgraph=True, dynamic=False)
     add = torch.compile(lambda x, i: x + i, backend="neuron", fullgraph=True, dynamic=False)
     x = torch.arange(4, dtype=torch.float32, device=device)
@@ -580,14 +607,12 @@ def test_apply_input_mutations_shard_index_compiled_eviction():
     add(x, torch.tensor(0, device=device))
     matmul(busy)
     torch.neuron.synchronize()
+    value = 4099
 
-    def read(k):
-        passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": k})])]
+    def read():
+        passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": value})])]
         return add(x, inject(["a", "b"], passes, device)[2])
 
-    # The check reads an event 32 matmuls ahead of the read. An event after the read can still
-    # be pending when the read has run. A stream has no hold that the host releases: a wait on
-    # an event not yet recorded does not wait.
     created, ahead_of_read = torch.neuron.Stream(), torch.neuron.Event()
     with torch.neuron.stream(created):
         out = busy
@@ -595,24 +620,14 @@ def test_apply_input_mutations_shard_index_compiled_eviction():
             if i == 64:
                 ahead_of_read.record()
             out = matmul(out)
-        outputs = [read(0)]
-    # Key 0 is the oldest of these keys, so the last of them evicts it.
-    outputs += [read(k) for k in range(1, io_mutation._SHARD_INDEX_CACHE_SIZE + 1)]
-    queued_at_eviction = not ahead_of_read.query()
+        outputs = [read()]
+    queued = not ahead_of_read.query()
+    outputs.append(read())
     torch.neuron.synchronize()
-    for k, output in enumerate(outputs):
-        assert torch.equal(output.cpu(), torch.arange(4, dtype=torch.float32) + k)
-    if not queued_at_eviction:
-        pytest.skip("The backlog drained before the eviction. The outputs are correct.")
-
-
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
-def test_apply_input_mutations_shard_index_device_without_index():
-    # A device without an index is the current device. It must not get a key of its own.
-    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 9})])]
-    device = f"neuron:{torch.neuron.current_device()}"
-    tensor = inject(["a", "b"], passes, device)[2]
-    assert inject(["a", "b"], passes, "neuron")[2] is tensor
+    for output in outputs:
+        assert torch.equal(output.cpu(), torch.arange(4, dtype=torch.float32) + value)
+    if not queued:
+        pytest.skip("The backlog drained before the read. The outputs are correct.")
 
 
 def _run_shard_index_executor(shard_index, calls=2):
@@ -639,7 +654,7 @@ def _run_shard_index_executor(shard_index, calls=2):
     executor = Executor(
         "g", "k", io, [TensorSpec(dtype=torch.float32, shape=(4,))], pass_mutations=passes
     )
-    device = f"neuron:{torch.neuron.current_device()}"
+    device = _neuron_device()
     x = torch.zeros(4, device=device)
     seen = []
     with patch(
@@ -651,24 +666,13 @@ def _run_shard_index_executor(shard_index, calls=2):
     return device, seen
 
 
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
+@requires_neuron
 def test_executor_reuses_injected_shard_index():
-    # The executor injects the shard index with the cached transform. Two calls with the same
-    # device, stream and shard index pass the graph the same tensor.
+    # The executor passes the graph the scalar cache's slot at each call.
     device, seen = _run_shard_index_executor(3)
-    cached = io_mutation._shard_index_on(device, io_mutation._current_stream_id(device), 3)
-    assert [t.data_ptr() for t in seen] == [cached.data_ptr()] * 2
-
-
-@pytest.mark.skipif(not torch.neuron.is_available(), reason="Neuron not available")
-def test_executor_uses_replaced_shard_index_transform(monkeypatch):
-    # With TRANSFORM_REGISTRY["shard_index"] replaced, the executor passes the graph the
-    # replacement's value, as without the cache, and leaves the cache alone.
-    monkeypatch.setitem(io_mutation.TRANSFORM_REGISTRY, "shard_index", _seventeen_for_five)
-    _, seen = _run_shard_index_executor(5)
+    assert [t.data_ptr() for t in seen] == [_slot(3, torch.device(device))] * 2
     # The graph gets the int64 scalar as a one-element tensor viewed as two int32 words.
-    assert [int(t.cpu().view(torch.int64)) for t in seen] == [17, 17]
-    assert io_mutation._shard_index_on.cache_info().currsize == 0
+    assert [int(t.cpu().view(torch.int64)) for t in seen] == [3, 3]
 
 
 def test_apply_input_mutations_multi_pass():
