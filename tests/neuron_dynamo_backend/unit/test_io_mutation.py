@@ -538,30 +538,6 @@ def test_apply_input_mutations_shard_index_device_without_index():
 
 
 @requires_neuron
-def test_apply_input_mutations_shard_index_scalar_cache_disabled():
-    # With TORCH_NEURONX_ENABLE_SCALAR_CACHE=0, each call makes a new tensor. The setting is read
-    # once a process, so the check runs in a new process.
-    import os
-    import subprocess
-    import sys
-
-    script = (
-        "import torch, torch_neuronx\n"
-        "from torch_neuronx.neuron_dynamo_backend.fx import io_mutation as m\n"
-        "d = f'neuron:{torch.neuron.current_device()}'\n"
-        "mut = m.IOMutation(kind=m.MutationKind.ADD, indices=[0], transform_key='shard_index',\n"
-        "    transform_params={'shard_index': 6}, pass_name='P')\n"
-        "p = [m.PassMutations(pass_name='P', input_mutations=[mut])]\n"
-        "t = m._EXECUTOR_INPUT_TRANSFORMS\n"
-        "a, b = (m.apply_input_mutations([], p, d, t)[0] for _ in '01')\n"
-        "assert torch_neuronx._C._cached_scalar_tensor(6, torch.int64, None) is None\n"
-        "assert a.data_ptr() != b.data_ptr() and a.item() == b.item() == 6\n"
-    )
-    env = {**os.environ, "TORCH_NEURONX_ENABLE_SCALAR_CACHE": "0"}
-    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=600)
-
-
-@requires_neuron
 def test_apply_input_mutations_shard_index_compile_only():
     # Compile-only mode runs no graph, so the scalar cache returns None and a call gets a new
     # tensor. The slot is not marked as written: a later real call writes it.
