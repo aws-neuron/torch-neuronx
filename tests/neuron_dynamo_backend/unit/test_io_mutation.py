@@ -392,47 +392,40 @@ def _vmap(fn, x):
     return torch.func.vmap(fn)(x.unsqueeze(0))
 
 
+_TRACES = [
+    ("fake", lambda fn, x: make_fx(fn, tracing_mode="fake")(x)),
+    ("functionalize", lambda fn, x: torch.func.functionalize(fn)(x)),
+    ("pre_dispatch", _pre_dispatch_functional_trace),
+    ("fake_mode", _fake_mode),
+    ("pre_dispatch_mode", _pre_dispatch_mode),
+    ("native_functionalization", _native_functionalization),
+    ("torch_function_mode", _torch_function_mode),
+    ("device_constructor_mode", _device_constructor_mode),
+    ("dynamo_full_graph", _dynamo_full_graph),
+    ("vmap", _vmap),
+]
+
+
 @requires_neuron
 @pytest.mark.parametrize("warm", [False, True], ids=["empty", "warm"])
 @pytest.mark.parametrize(
-    "trace",
-    [
-        lambda fn, x: make_fx(fn, tracing_mode="fake")(x),
-        lambda fn, x: torch.func.functionalize(fn)(x),
-        _pre_dispatch_functional_trace,
-        _fake_mode,
-        _pre_dispatch_mode,
-        _native_functionalization,
-        _torch_function_mode,
-        _device_constructor_mode,
-        _dynamo_full_graph,
-        _vmap,
-    ],
-    ids=[
-        "fake",
-        "functionalize",
-        "pre_dispatch",
-        "fake_mode",
-        "pre_dispatch_mode",
-        "native_functionalization",
-        "torch_function_mode",
-        "device_constructor_mode",
-        "dynamo_full_graph",
-        "vmap",
-    ],
+    "case, trace", list(enumerate(t for _, t in _TRACES)), ids=[name for name, _ in _TRACES]
 )
-def test_apply_input_mutations_shard_index_trace_then_run(binding_results, trace, warm):
+def test_apply_input_mutations_shard_index_trace_then_run(binding_results, case, trace, warm):
     # Trace the graph with the shard index injected as the executor injects it, then run it with
     # real tokens. The trace must get a new tensor, not the scalar cache's: each call of the
-    # binding under the trace returns None. "warm" uses the slot with an eager call first.
+    # binding under the trace returns None. "warm" uses the slot with an eager call first. Each
+    # case has its own shard index, so an "empty" case finds no slot from an earlier case.
     device = torch.device(_neuron_device())
+    shard = 5000 + 2 * case + warm
 
     def vocab_mask(tokens, shard_index):
         return (tokens >= shard_index * 4) & (tokens < shard_index * 4 + 4)
 
-    passes = [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": 1})])]
+    passes = [pm("P", in_muts=[inp_add([1], "shard_index", {"shard_index": shard})])]
     gm = torch.fx.symbolic_trace(vocab_mask)
-    tokens = torch.tensor([1, 5, 9], device=device)
+    # One token below the shard's range, one in it and one above it.
+    tokens = torch.tensor([4 * shard - 3, 4 * shard + 1, 4 * shard + 5], device=device)
 
     def run(inputs):
         return (gm(*inject(list(inputs), passes, str(device))),)
@@ -443,7 +436,7 @@ def test_apply_input_mutations_shard_index_trace_then_run(binding_results, trace
     trace(lambda t: run([t]), tokens)
     assert all(result is None for result in binding_results[before:])
     injected = inject([tokens], passes, str(device))[1]
-    assert injected.data_ptr() == _slot(1, device)
+    assert injected.data_ptr() == _slot(shard, device)
     assert run([tokens])[0].tolist() == [False, True, False]
 
 
@@ -561,14 +554,17 @@ def test_apply_input_mutations_shard_index_compile_only(binding_results, value, 
 @requires_neuron
 def test_apply_input_mutations_shard_index_two_neuron_streams():
     # Each stream writes the shared slot before its first use, so the value is right on both.
-    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 7})])]
+    # The default stream and a created stream have their own queues; created streams share one.
+    # The value is new to this test, so the default stream writes it first.
+    value = 4245
+    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": value})])]
     device = _neuron_device()
     ptrs = []
-    for stream in (torch.neuron.Stream(), torch.neuron.Stream()):
+    for stream in (torch.neuron.default_stream(), torch.neuron.Stream()):
         with torch.neuron.stream(stream):
             tensor = inject(["a", "b"], passes, device)[2]
             assert tensor.device.type == "neuron" and tensor.dtype == torch.int64
-            assert tensor.item() == 7
+            assert tensor.item() == value
             ptrs.append(tensor.data_ptr())
     assert ptrs[0] == ptrs[1]
 
