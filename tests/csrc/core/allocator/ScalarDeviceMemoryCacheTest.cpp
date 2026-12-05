@@ -1,7 +1,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstring>
+#include <future>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 
 #include "tests/csrc/mocks/MockNRT.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronSegmentAllocator.h"
@@ -212,6 +217,71 @@ TEST_F(ScalarDeviceMemoryCacheTest, DifferentPaddedPatternsGetDifferentVAs) {
 
   EXPECT_NE(va32, va64);
   EXPECT_EQ(cache_->Size(), 2);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, OnReserveRunsOnlyOnAMiss) {
+  int64_t val = 4120;
+  auto key = MakeKey(&val, sizeof(val));
+  std::vector<void*> reserved;
+  auto record = [&](void* va) { reserved.push_back(va); };
+
+  auto [va1, new1] = cache_->GetOrReserveVA(key, sizeof(val), record);
+  auto [va2, new2] = cache_->GetOrReserveVA(key, sizeof(val), record);
+
+  EXPECT_TRUE(new1);
+  EXPECT_FALSE(new2);
+  EXPECT_EQ(va1, va2);
+  EXPECT_EQ(reserved, std::vector<void*>{va1});
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, OnReserveFinishesBeforeAnotherCallerGetsTheVA) {
+  // The first caller's on_reserve waits for a second caller of the same value. The second
+  // caller must not get the VA until on_reserve returns.
+  int64_t val = 4121;
+  auto key = MakeKey(&val, sizeof(val));
+  std::promise<void> in_reserve;
+  std::promise<void> second_done;
+  auto second_done_future = second_done.get_future();
+  bool second_done_during_reserve = true;
+  std::pair<void*, bool> first{}, second{};
+
+  std::thread first_caller([&] {
+    first = cache_->GetOrReserveVA(key, sizeof(val), [&](void*) {
+      in_reserve.set_value();
+      second_done_during_reserve =
+          second_done_future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
+    });
+  });
+  in_reserve.get_future().wait();
+  std::thread second_caller([&] {
+    second = cache_->GetOrReserveVA(key, sizeof(val));
+    second_done.set_value();
+  });
+  first_caller.join();
+  second_caller.join();
+
+  EXPECT_FALSE(second_done_during_reserve);
+  EXPECT_TRUE(first.second);
+  EXPECT_FALSE(second.second);
+  EXPECT_EQ(first.first, second.first);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, OnReserveThatThrowsRecordsNothing) {
+  int64_t val = 4122;
+  auto key = MakeKey(&val, sizeof(val));
+  EXPECT_THROW(
+      cache_->GetOrReserveVA(key, sizeof(val),
+                             [](void*) { throw std::runtime_error("registration failed"); }),
+      std::runtime_error);
+  EXPECT_EQ(cache_->Size(), 0);
+
+  // The next caller reserves the value again.
+  int calls = 0;
+  auto [va, is_new] = cache_->GetOrReserveVA(key, sizeof(val), [&](void*) { ++calls; });
+  EXPECT_TRUE(is_new);
+  EXPECT_NE(va, nullptr);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(cache_->Size(), 1);
 }
 
 // ============================================================================

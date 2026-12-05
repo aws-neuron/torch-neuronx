@@ -4,10 +4,12 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -569,6 +571,45 @@ TEST_F(NeuronCachingAllocatorTest, ScalarValueUsesTheSlotOfItsBytes) {
   EXPECT_EQ(d->data_ptr(), by_bytes(bool_val, c10::kBool)->data_ptr());
   EXPECT_NE(a->data_ptr(), b->data_ptr());
   syncDevice();
+}
+
+TEST_F(NeuronCachingAllocatorTest, ConcurrentFirstUseOfAValueSharesOneRegisteredSlot) {
+  // Threads released together by a barrier ask for the same new value. Each must get the
+  // registered slot: none may find the VA before its registry entry exists.
+  constexpr int kThreads = 8;
+  constexpr int kRounds = 200;
+  for (int round = 0; round < kRounds; ++round) {
+    const int32_t val = 0x51000 + round;
+    std::barrier start(kThreads);
+    std::vector<std::optional<at::Tensor>> tensors(kThreads);
+    std::vector<std::string> errors(kThreads);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&, i] {
+        start.arrive_and_wait();
+        try {
+          tensors[i] = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                                        c10::ScalarType::Int, 0);
+        } catch (const std::exception& e) {
+          errors[i] = e.what();
+        } catch (...) {
+          errors[i] = "unknown exception";
+        }
+      });
+    }
+    for (auto& thread : threads) thread.join();
+    for (int i = 0; i < kThreads; ++i) {
+      ASSERT_EQ(errors[i], "") << "round " << round << ", thread " << i;
+      ASSERT_TRUE(tensors[i].has_value()) << "round " << round << ", thread " << i;
+      ASSERT_EQ(tensors[i]->data_ptr(), tensors[0]->data_ptr()) << "round " << round;
+    }
+  }
+  syncDevice();
+  int32_t last = 0x51000 + kRounds - 1;
+  auto t = NeuronCachingAllocator::createCachedScalarTensor(&last, sizeof(last),
+                                                            c10::ScalarType::Int, 0);
+  ASSERT_TRUE(t.has_value());
+  EXPECT_NE(NeuronCachingAllocator::findTensor(t->data_ptr()), nullptr);
 }
 
 TEST_F(NeuronCachingAllocatorTest, ScalarValueRejectsComplexDtype) {

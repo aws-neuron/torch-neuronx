@@ -509,16 +509,16 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   c10_neuron::ScalarKey key{};
   std::memcpy(key.bits.data(), host_data, data_size);
 
-  // Get VA for scalar
+  // Get VA for scalar. Register a new VA before the cache publishes it, so a caller on another
+  // thread that gets the VA also finds its registry entry. The cache lock is taken before the
+  // registry lock here, as in Clear().
   auto& cache = GetScalarCache(device_id);
-  auto [ptr, is_new] = cache.GetOrReserveVA(key, data_size);
-
   auto& registry = AllocatorRegistry::getInstance();
   auto stream = at::neuron::getCurrentNeuronStream(device_id);
-  if (is_new) {
-    auto* new_info = registry.add(ptr, nullptr, kSlotSize, device_id, stream);
-    new_info->is_scalar = true;
-  }
+  auto register_va = [&](void* va) {
+    registry.add(va, nullptr, kSlotSize, device_id, stream)->is_scalar = true;
+  };
+  void* ptr = cache.GetOrReserveVA(key, data_size, register_va).first;
 
   // Build a 0-dim tensor aliasing the shared scalar VA. The deleter frees
   // nothing: the VA and the slot are shared across every tensor with this value
