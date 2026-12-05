@@ -1464,11 +1464,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "Find the nrt_tensor_t* for a given data pointer", py::arg("data_ptr"));
 
   // A dispatch, functional or functorch mode needs its own tensor, so return None under one.
+  // Compile-only mode runs no kernel, so return None there too, also for a value already written.
   m.def(
       "_cached_scalar_tensor",
       [](py::handle value, at::ScalarType dtype,
          std::optional<c10::DeviceIndex> device_index) -> std::optional<at::Tensor> {
-        if (c10::impl::TorchDispatchModeTLS::any_modes_set() ||
+        if (c10_neuron::is_compile_only() || c10::impl::TorchDispatchModeTLS::any_modes_set() ||
             c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::PreDispatch) ||
             c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::Functionalize) ||
             c10::impl::tls_is_dispatch_key_included(

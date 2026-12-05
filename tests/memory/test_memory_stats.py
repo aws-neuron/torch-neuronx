@@ -695,13 +695,17 @@ class TestCachedScalarTensorBinding:
         assert mode(lambda: _cached(4110)) is None
         assert _cached(4110) is not None
 
-    def test_returns_none_in_compile_only_mode(self):
-        torch_neuronx._C._set_compile_only(True)
-        try:
-            assert _cached(4111) is None
-        finally:
-            torch_neuronx._C._set_compile_only(False)
-        assert _cached(4111).item() == 4111
+    @pytest.mark.parametrize("value, warm", [(4111, False), (4112, True)], ids=["empty", "warm"])
+    def test_returns_none_in_compile_only_mode(self, value, warm):
+        # Compile-only mode runs no kernel, so it gets None also for a value written before.
+        from torch_neuronx.compiler import compile_only
+
+        before = _cached(value) if warm else None
+        with compile_only():
+            assert _cached(value) is None
+        after = _cached(value)
+        assert after.item() == value
+        assert before is None or after.data_ptr() == before.data_ptr()
 
 
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")

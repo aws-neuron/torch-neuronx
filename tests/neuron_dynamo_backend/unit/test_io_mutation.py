@@ -538,20 +538,22 @@ def test_apply_input_mutations_shard_index_device_without_index():
 
 
 @requires_neuron
-def test_apply_input_mutations_shard_index_compile_only():
-    # Compile-only mode runs no graph, so the scalar cache returns None and a call gets a new
-    # tensor. The slot is not marked as written: a later real call writes it.
-    import torch_neuronx
+@pytest.mark.parametrize("value, warm", [(4243, False), (4244, True)], ids=["empty", "warm"])
+def test_apply_input_mutations_shard_index_compile_only(binding_results, value, warm):
+    # Compile-only mode runs no graph, so each call of the binding returns None and the call gets
+    # a new tensor, also for a value used before. "empty" leaves the slot unwritten: a later real
+    # call writes it.
+    from torch_neuronx.compiler import compile_only
 
     device = _neuron_device()
-    value = 4243
     passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": value})])]
-    torch_neuronx._C._set_compile_only(True)
-    try:
-        assert torch_neuronx._C._cached_scalar_tensor(value, torch.int64, None) is None
+    if warm:
+        assert inject(["a", "b"], passes, device)[2].item() == value
+    before = len(binding_results)
+    with compile_only():
         inject(["a", "b"], passes, device)
-    finally:
-        torch_neuronx._C._set_compile_only(False)
+    assert len(binding_results) > before
+    assert all(result is None for result in binding_results[before:])
     real = inject(["a", "b"], passes, device)[2]
     assert real.data_ptr() == _slot(value, real.device) and real.item() == value
 
