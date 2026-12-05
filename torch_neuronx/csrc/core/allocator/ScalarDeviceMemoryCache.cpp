@@ -26,8 +26,8 @@ ScalarDeviceMemoryCache::~ScalarDeviceMemoryCache() {
   Clear();
 }
 
-std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(const ScalarKey& key,
-                                                               size_t data_size) {
+std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
+    const ScalarKey& key, size_t data_size, const std::function<void(void*)>& on_reserve) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = key_to_va_.find(key);
@@ -50,6 +50,16 @@ std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(const ScalarKey& 
       va != MAP_FAILED, "ScalarDeviceMemoryCache: mmap failed for placeholder VA, size=", kSlotSize,
       ": ", strerror(errno));
 
+  // Let the caller set up the VA (its allocator registry entry) before another caller can
+  // find it in key_to_va_.
+  if (on_reserve) {
+    try {
+      on_reserve(va);
+    } catch (...) {
+      munmap(va, kSlotSize);
+      throw;
+    }
+  }
   key_to_va_.emplace(key, va);
   at::neuron::metrics::RecordScalarCacheMiss(device_id_);
   return {va, /*is_new=*/true};

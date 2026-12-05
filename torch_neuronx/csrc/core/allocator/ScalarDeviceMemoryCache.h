@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -76,9 +77,13 @@ class ScalarDeviceMemoryCache {
   // records hit/miss metrics. `data_size` (<= kSlotSize) is the caller's scalar
   // width; the reservation is always a full slot, because a wider dtype can
   // alias the same entry.
+  // `on_reserve` runs on a miss, under mutex_, before the VA is recorded: another
+  // caller cannot get the VA before it returns. It must not call into this cache.
+  // If it throws, the VA is unmapped and not recorded.
   // @return {shared placeholder VA, is_new} — is_new true iff this call reserved
   //         it (caller must then submit the kAlloc + kWrite for the value).
-  std::pair<void*, bool> GetOrReserveVA(const ScalarKey& key, size_t data_size);
+  std::pair<void*, bool> GetOrReserveVA(const ScalarKey& key, size_t data_size,
+                                        const std::function<void(void*)>& on_reserve = {});
 
   // Worker thread. Pack a fresh 16-byte NRT slice from a shared page (allocating
   // a new page when the current one is full). Called once per unique value from
