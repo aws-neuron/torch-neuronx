@@ -451,6 +451,54 @@ TEST_F(ScalarDeviceMemoryCacheTest, ClearKeepsSlotsWhileATensorIsLive) {
   EXPECT_EQ(cache_->PageCount(), 0);
 }
 
+TEST_F(ScalarDeviceMemoryCacheTest, ClearIfUnusedSinceFreesACacheUnusedSinceTheMark) {
+  int32_t val = 8;
+  cache_->GetOrReserveVA(MakeKey(&val, sizeof(val)), sizeof(val));
+  cache_->BindSlot();
+  cache_->RetainTensor();
+  cache_->ReleaseTensor();  // a use that ended before the mark
+
+  auto mark = cache_->MarkForClear();
+  ASSERT_TRUE(mark.has_value());
+  cache_->ClearIfUnusedSince(mark);
+  EXPECT_EQ(cache_->Size(), 0);
+  EXPECT_EQ(cache_->PageCount(), 0);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, ClearIfUnusedSinceKeepsACacheUsedAfterTheMark) {
+  // A use that starts after the mark (during the drain) can have queued an operation that
+  // reads a slot, and dropped its tensor before the drain ends.
+  int32_t val = 9;
+  auto key = MakeKey(&val, sizeof(val));
+  cache_->GetOrReserveVA(key, sizeof(val));
+  cache_->BindSlot();
+
+  auto mark = cache_->MarkForClear();
+  ASSERT_TRUE(mark.has_value());
+  cache_->RetainTensor();
+  cache_->GetOrReserveVA(key, sizeof(val));
+  cache_->ReleaseTensor();
+  cache_->ClearIfUnusedSince(mark);
+  EXPECT_EQ(cache_->Size(), 1);
+  EXPECT_EQ(cache_->PageCount(), 1);
+
+  // A later drain with no use during it frees the cache.
+  cache_->ClearIfUnusedSince(cache_->MarkForClear());
+  EXPECT_EQ(cache_->Size(), 0);
+  EXPECT_EQ(cache_->PageCount(), 0);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, MarkForClearIsEmptyWhileAUseIsLive) {
+  int32_t val = 10;
+  cache_->GetOrReserveVA(MakeKey(&val, sizeof(val)), sizeof(val));
+  cache_->RetainTensor();
+  auto mark = cache_->MarkForClear();
+  EXPECT_FALSE(mark.has_value());
+  cache_->ReleaseTensor();
+  cache_->ClearIfUnusedSince(mark);
+  EXPECT_EQ(cache_->Size(), 1);
+}
+
 TEST_F(ScalarDeviceMemoryCacheTest, CanReuseAfterClear) {
   int32_t val = 5;
   auto key = MakeKey(&val, sizeof(val));
