@@ -5,6 +5,7 @@
 #include <c10/core/DeviceType.h>
 #include <c10/core/ScalarTypeToTypeMeta.h>
 #include <c10/core/TensorImpl.h>
+#include <c10/util/ScopeExit.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <torch_neuronx/csrc/c10/neuron/NeuronEvent.h>
@@ -370,11 +371,18 @@ c10::Allocator* get() { return getAllocator(); }
 
 void emptyCache() {
   int device_count = c10_neuron::device_count();
+  // Mark each scalar cache before the drain: the drain waits on one stream at a time, and a
+  // use that starts meanwhile can queue an operation on a stream already drained. Such a use
+  // keeps its cache until a later emptyCache().
+  std::vector<std::optional<uint64_t>> scalar_marks(device_count);
+  for (int i = 0; i < device_count; ++i) {
+    scalar_marks[i] = GetScalarCache(i).MarkForClear();
+  }
   for (int i = 0; i < device_count; ++i) {
     at::neuron::synchronize(i);
   }
   for (int i = 0; i < device_count; ++i) {
-    GetScalarCache(i).Clear();
+    GetScalarCache(i).ClearIfUnusedSince(scalar_marks[i]);
     GetSegmentPool(i).EmptyCache();
   }
 }
@@ -508,10 +516,16 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   c10_neuron::ScalarKey key{};
   std::memcpy(key.bits.data(), host_data, data_size);
 
+  // Count this use before the lookup, so that emptyCache() keeps the cache if the use starts
+  // during its drain (see MarkForClear). The tensor's deleter drops the count; until the tensor
+  // exists, the guard drops it.
+  auto& cache = GetScalarCache(device_id);
+  cache.RetainTensor();
+  auto release_use = c10::make_scope_exit([&] { cache.ReleaseTensor(); });
+
   // Get VA for scalar. Register a new VA before the cache publishes it, so a caller on another
   // thread that gets the VA also finds its registry entry. The cache lock is taken before the
   // registry lock here, as in Clear().
-  auto& cache = GetScalarCache(device_id);
   auto& registry = AllocatorRegistry::getInstance();
   auto stream = at::neuron::getCurrentNeuronStream(device_id);
   auto register_va = [&](void* va) {
@@ -560,7 +574,6 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
       writers.push_back(fifo);
     }
   }
-  cache.RetainTensor();
   c10::DataPtr data_ptr(
       ptr, /*ctx=*/info,
       /*deleter=*/
@@ -573,6 +586,7 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
         }
       },
       c10::Device(c10::DeviceType::PrivateUse1, device_id));
+  release_use.release();
   auto storage = c10::Storage(c10::Storage::use_byte_size_t(), data_size, std::move(data_ptr),
                               /*allocator=*/nullptr, /*resizable=*/false);
   auto tensor = at::detail::make_tensor<at::TensorImpl>(

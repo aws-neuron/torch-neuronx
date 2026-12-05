@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -93,8 +94,8 @@ class ScalarDeviceMemoryCache {
   // Returns the slice; it stays valid until Clear.
   nrt_tensor_t* BindSlot();
 
-  // Count a tensor that aliases a cached slot. Clear() keeps the cache while
-  // any such tensor is alive. Any thread.
+  // Count a use of the cache: a tensor that aliases a cached slot, or a caller that is
+  // about to make one. Clear() keeps the cache while any use is live. Any thread.
   void RetainTensor();
   void ReleaseTensor();
   size_t LiveTensorCount() const;
@@ -106,6 +107,17 @@ class ScalarDeviceMemoryCache {
   // no-op while LiveTensorCount() > 0.
   void Clear();
 
+  // A queued operation keeps only a slot's address. A use that starts while emptyCache()
+  // drains the streams can queue one on a stream that the drain has already passed, and
+  // drop its tensor before the drain ends. So take a mark before the drain and clear with
+  // it after:
+  //   auto mark = cache.MarkForClear();  // before the drain
+  //   ...                                // synchronize every stream
+  //   cache.ClearIfUnusedSince(mark);    // as Clear(), unless a use started after the mark
+  // The mark is empty while a use is live: that use can still queue such an operation.
+  std::optional<uint64_t> MarkForClear() const;
+  void ClearIfUnusedSince(std::optional<uint64_t> mark);
+
   // Number of unique scalars currently cached.
   size_t Size() const;
 
@@ -116,6 +128,7 @@ class ScalarDeviceMemoryCache {
 
  private:
   ScalarPage* AllocatePage();
+  void ClearLocked();
 
   int device_id_;
   mutable std::mutex mutex_;
@@ -123,6 +136,8 @@ class ScalarDeviceMemoryCache {
   // Live tensors aliasing a cached slot. Atomic, not guarded by mutex_: the
   // tensor deleter must not block on a Clear() in progress.
   std::atomic<size_t> live_tensors_{0};
+  // Uses started (RetainTensor calls). Never decreases.
+  std::atomic<uint64_t> uses_started_{0};
 
   // Dedup index: value -> shared placeholder VA.
   std::unordered_map<ScalarKey, void*, ScalarKeyHash> key_to_va_;

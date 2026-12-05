@@ -9,6 +9,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -612,6 +613,80 @@ TEST_F(NeuronCachingAllocatorTest, CompileOnlyDoesNotRegisterScalar) {
   ASSERT_TRUE(outside.has_value());
   syncDevice();
   EXPECT_NE(NeuronCachingAllocator::findTensor(outside->data_ptr()), nullptr);
+}
+
+namespace {
+// Queue a host operation that runs `fn` on a host worker.
+void submitHostOperation(const at::neuron::NeuronStream& stream, std::function<void()> fn) {
+  auto kernel = std::make_unique<at::neuron::HostKernelExecution>(
+      "test::host", std::vector<at::neuron::TensorDataRef>{},
+      std::vector<at::neuron::TensorDataRef>{},
+      [fn = std::move(fn)](const auto&, const auto&) { fn(); }, /*device_id=*/0);
+  at::neuron::SubmitOperationContext(
+      stream, std::make_unique<at::neuron::OperationContext>(std::move(kernel)));
+}
+}  // namespace
+
+TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuringTheDrainReads) {
+  // emptyCache() drains one stream at a time. While it waits on a user stream, a first use of
+  // a value queues an operation that reads the slot on the default stream, which the drain has
+  // passed, and drops its tensor. A queued operation keeps only the slot's address, so the
+  // slot must outlive the drain.
+  auto default_stream = at::neuron::getDefaultNeuronStream(0);
+  auto user_stream = at::neuron::NeuronStream::createStream(0);
+  if (user_stream.id() == default_stream.id()) {
+    GTEST_SKIP() << "needs TORCH_NEURONX_ENABLE_STREAMS=1";
+  }
+  syncDevice();
+
+  std::promise<void> user_stream_blocked, release_user_stream, drain_joined;
+  auto release_user_stream_future = release_user_stream.get_future().share();
+  auto drain_joined_future = drain_joined.get_future().share();
+  submitHostOperation(user_stream, [&] {
+    user_stream_blocked.set_value();
+    release_user_stream_future.wait_for(std::chrono::seconds(10));
+  });
+  user_stream_blocked.get_future().wait();
+
+  std::atomic<bool> drain_done{false};
+  std::thread drain([&] {
+    NeuronCachingAllocator::emptyCache();
+    drain_done = true;
+  });
+  // The default stream has no work, so the drain passes it at once and waits on the user stream.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool drain_waited = !drain_done.load();
+
+  const int32_t val = 0x52000;
+  void* va = nullptr;
+  std::atomic<bool> read_after_drain{false};
+  std::atomic<nrt_tensor_t*> read_slot{nullptr};
+  {
+    auto t = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                              c10::ScalarType::Int, 0);
+    if (t.has_value()) {
+      va = t->data_ptr();
+      // Bounded wait: if the drain has not passed the default stream, it waits on this operation.
+      submitHostOperation(default_stream, [&] {
+        drain_joined_future.wait_for(std::chrono::seconds(5));
+        read_after_drain = drain_done.load();
+        read_slot = NeuronCachingAllocator::findTensor(va);
+      });
+    }
+  }
+  release_user_stream.set_value();
+  drain.join();
+  drain_joined.set_value();
+  syncDevice();
+
+  ASSERT_TRUE(drain_waited) << "emptyCache() returned while the user stream was blocked";
+  ASSERT_NE(va, nullptr);
+  ASSERT_TRUE(read_after_drain) << "the drain did not pass the default stream within 100 ms";
+  EXPECT_NE(read_slot.load(), nullptr) << "emptyCache() freed a slot that a queued operation reads";
+
+  // With no use during the drain, the next emptyCache() frees the slot.
+  NeuronCachingAllocator::emptyCache();
+  EXPECT_EQ(NeuronCachingAllocator::findTensor(va), nullptr);
 }
 
 TEST_F(NeuronCachingAllocatorTest, RegisteredAllocatorIsDeviceAllocator) {

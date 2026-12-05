@@ -94,7 +94,10 @@ nrt_tensor_t* ScalarDeviceMemoryCache::BindSlot() {
 }
 
 void ScalarDeviceMemoryCache::RetainTensor() {
-  live_tensors_.fetch_add(1, std::memory_order_relaxed);
+  // Count the live use before the start. MarkForClear() reads them in the other order, so
+  // a mark either sees this use live or does not count its start.
+  live_tensors_.fetch_add(1);
+  uses_started_.fetch_add(1);
 }
 
 void ScalarDeviceMemoryCache::ReleaseTensor() {
@@ -112,7 +115,31 @@ void ScalarDeviceMemoryCache::Clear() {
   if (live_tensors_.load(std::memory_order_acquire) > 0) {
     return;
   }
+  ClearLocked();
+}
 
+std::optional<uint64_t> ScalarDeviceMemoryCache::MarkForClear() const {
+  const uint64_t started = uses_started_.load();
+  if (live_tensors_.load() > 0) {
+    return std::nullopt;
+  }
+  return started;
+}
+
+void ScalarDeviceMemoryCache::ClearIfUnusedSince(std::optional<uint64_t> mark) {
+  if (!mark) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  // A use that started after the mark can have queued an operation that reads a slot on a
+  // stream that the drain had passed. Keep the cache for a later emptyCache().
+  if (uses_started_.load() != *mark || live_tensors_.load() > 0) {
+    return;
+  }
+  ClearLocked();
+}
+
+void ScalarDeviceMemoryCache::ClearLocked() {
   // Drop each shared placeholder VA's registry entry, then munmap it.
   for (auto& [key, va] : key_to_va_) {
     NeuronCachingAllocator::remove(va);
