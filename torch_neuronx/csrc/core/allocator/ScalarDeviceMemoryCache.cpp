@@ -27,7 +27,7 @@ ScalarDeviceMemoryCache::~ScalarDeviceMemoryCache() {
 }
 
 std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
-    const ScalarKey& key, size_t data_size, const std::function<void(void*)>& on_reserve) {
+    const ScalarKey& key, size_t data_size, c10::function_ref<void(void*)> on_reserve) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = key_to_va_.find(key);
@@ -40,27 +40,35 @@ std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
                           data_size, " exceeds the slot size ", kSlotSize,
                           ". Use the standard allocation path.");
 
+  // Insert the key first, so that a failed insert (std::bad_alloc) leaves nothing to undo.
+  // No other caller sees the entry before mutex_ is released, and a failed step below erases it.
+  it = key_to_va_.emplace(key, nullptr).first;
+
   // Reserve a placeholder VA for this value. PROT_NONE: it's an address handle
   // (the AllocatorRegistry key + tensor data_ptr), never dereferenced on host.
   // Reserve a full slot, not data_size: a wider dtype can alias this entry and
   // Clear() munmaps kSlotSize.
   void* va =
       mmap(nullptr, kSlotSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  EXECUTION_RUNTIME_CHECK(
-      va != MAP_FAILED, "ScalarDeviceMemoryCache: mmap failed for placeholder VA, size=", kSlotSize,
-      ": ", strerror(errno));
+  if (va == MAP_FAILED) {
+    const int mmap_errno = errno;
+    key_to_va_.erase(it);
+    EXECUTION_RUNTIME_CHECK(false, "ScalarDeviceMemoryCache: mmap failed for placeholder VA, size=",
+                            kSlotSize, ": ", strerror(mmap_errno));
+  }
 
   // Let the caller set up the VA (its allocator registry entry) before another caller can
-  // find it in key_to_va_.
+  // find it. Nothing after this can fail, so a registration is never left behind.
   if (on_reserve) {
     try {
       on_reserve(va);
     } catch (...) {
+      key_to_va_.erase(it);
       munmap(va, kSlotSize);
       throw;
     }
   }
-  key_to_va_.emplace(key, va);
+  it->second = va;
   at::neuron::metrics::RecordScalarCacheMiss(device_id_);
   return {va, /*is_new=*/true};
 }
