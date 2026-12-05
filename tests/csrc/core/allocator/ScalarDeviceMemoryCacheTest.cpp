@@ -2,8 +2,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -21,6 +24,37 @@ using ::testing::AnyNumber;
 using ::testing::DoAll;
 using ::testing::Invoke;
 using ::testing::Return;
+
+// Global operator new for this test binary: counts this thread's allocations while a
+// HeapAllocationWatch is alive, and fails the one that the watch names.
+namespace {
+thread_local bool g_watching_heap = false;
+thread_local size_t g_heap_allocations = 0;
+thread_local size_t g_failing_heap_allocation = SIZE_MAX;
+
+class HeapAllocationWatch {
+ public:
+  explicit HeapAllocationWatch(size_t failing_allocation = SIZE_MAX) {
+    g_heap_allocations = 0;
+    g_failing_heap_allocation = failing_allocation;
+    g_watching_heap = true;
+  }
+  ~HeapAllocationWatch() { g_watching_heap = false; }
+  size_t allocations() const { return g_heap_allocations; }
+};
+}  // namespace
+
+void* operator new(std::size_t size) {
+  if (g_watching_heap && g_heap_allocations++ == g_failing_heap_allocation) {
+    throw std::bad_alloc();
+  }
+  if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
+    return ptr;
+  }
+  throw std::bad_alloc();
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 // ============================================================================
 // ScalarKey tests
@@ -282,6 +316,64 @@ TEST_F(ScalarDeviceMemoryCacheTest, OnReserveThatThrowsRecordsNothing) {
   EXPECT_NE(va, nullptr);
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(cache_->Size(), 1);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, AHitAllocatesNothing) {
+  // Eager dispatch looks up every scalar argument, so a hit must not allocate. The callback
+  // captures three references, as the allocator's does: more than a std::function keeps inline.
+  int64_t val = 4123;
+  auto key = MakeKey(&val, sizeof(val));
+  void *a = nullptr, *b = nullptr, *c = nullptr;
+  auto on_reserve = [&a, &b, &c](void* va) { a = b = c = va; };
+  static_assert(sizeof(on_reserve) > 2 * sizeof(void*));
+  auto [va, is_new] = cache_->GetOrReserveVA(key, sizeof(val), on_reserve);
+  ASSERT_TRUE(is_new);
+
+  std::pair<void*, bool> hit{};
+  size_t allocations = 0;
+  {
+    HeapAllocationWatch watch;
+    hit = cache_->GetOrReserveVA(key, sizeof(val), on_reserve);
+    allocations = watch.allocations();
+  }
+  EXPECT_EQ(allocations, 0u);
+  EXPECT_FALSE(hit.second);
+  EXPECT_EQ(hit.first, va);
+}
+
+TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration) {
+  // Fail each heap allocation of a miss in turn. A miss that throws must not have run
+  // on_reserve to completion: the caller cannot undo a registration that it never learns of.
+  int64_t other = 4124;
+  cache_->GetOrReserveVA(MakeKey(&other, sizeof(other)), sizeof(other));
+  int64_t val = 4125;
+  auto key = MakeKey(&val, sizeof(val));
+  void* registered = nullptr;
+  auto register_va = [&](void* va) { registered = va; };
+  size_t failing = 0;
+  for (;; ++failing) {
+    ASSERT_LT(failing, 16u) << "a miss should finish within 16 allocations";
+    registered = nullptr;
+    std::pair<void*, bool> result{};
+    bool threw = false;
+    {
+      HeapAllocationWatch watch(failing);
+      try {
+        result = cache_->GetOrReserveVA(key, sizeof(val), register_va);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+    }
+    if (!threw) {
+      EXPECT_TRUE(result.second);
+      EXPECT_EQ(registered, result.first);
+      break;
+    }
+    EXPECT_EQ(registered, nullptr) << "allocation " << failing << " failed after on_reserve";
+    EXPECT_EQ(cache_->Size(), 1u) << "allocation " << failing;
+  }
+  EXPECT_GT(failing, 0u) << "the miss made no allocation to fail";
+  EXPECT_EQ(cache_->Size(), 2u);
 }
 
 // ============================================================================
