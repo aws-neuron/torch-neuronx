@@ -531,6 +531,46 @@ def test_apply_input_mutations_shard_index_device_without_index():
 
 
 @requires_neuron
+def test_apply_input_mutations_shard_index_scalar_cache_disabled():
+    # With TORCH_NEURONX_ENABLE_SCALAR_CACHE=0, the binding returns None and each call makes a new
+    # tensor. A process reads the setting one time, so the check runs in a new process.
+    import os
+    import subprocess
+    import sys
+
+    import torch_neuronx
+
+    script = (
+        "import torch, torch_neuronx\n"
+        "from torch_neuronx.neuron_dynamo_backend.fx import io_mutation as m\n"
+        "d = f'neuron:{torch.neuron.current_device()}'\n"
+        "torch.zeros(1, device=d).cpu()\n"
+        "print('RUNTIME_STARTED', flush=True)\n"
+        "mut = m.IOMutation(kind=m.MutationKind.ADD, indices=[0], transform_key='shard_index',\n"
+        "    transform_params={'shard_index': 6}, pass_name='P')\n"
+        "p = [m.PassMutations(pass_name='P', input_mutations=[mut])]\n"
+        "t = m._EXECUTOR_INPUT_TRANSFORMS\n"
+        "a, b = (m.apply_input_mutations([], p, d, t)[0] for _ in '01')\n"
+        "assert torch_neuronx._C._cached_scalar_tensor(6, torch.int64, None) is None\n"
+        "assert a.data_ptr() != b.data_ptr(), (a.data_ptr(), b.data_ptr())\n"
+        "assert a.item() == b.item() == 6, (a.item(), b.item())\n"
+    )
+    env = {**os.environ, "TORCH_NEURONX_ENABLE_SCALAR_CACHE": "0"}
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=600
+    )
+    # The runtime takes every core of NEURON_RT_VISIBLE_CORES, so the child can get no core.
+    window = os.environ.get("NEURON_RT_VISIBLE_CORES")
+    if (
+        "RUNTIME_STARTED" not in result.stdout
+        and window
+        and torch_neuronx._C._is_neuron_runtime_initialized()
+    ):
+        pytest.skip(f"This process holds NEURON_RT_VISIBLE_CORES={window}. Run the test alone.")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@requires_neuron
 @pytest.mark.parametrize("value, warm", [(4243, False), (4244, True)], ids=["empty", "warm"])
 def test_apply_input_mutations_shard_index_compile_only(binding_results, value, warm):
     # Compile-only mode runs no graph, so each call of the binding returns None and the call gets
