@@ -470,6 +470,26 @@ TEST_F(NeuronCachingAllocatorTest, CachedScalarTensorIsResolvableByFindTensor) {
   EXPECT_EQ(NeuronCachingAllocator::getTensorFromContext(ctx), handle);
 }
 
+TEST_F(NeuronCachingAllocatorTest, ScalarLookupWhileTheWorkerBindsTheSlotIsOrdered) {
+  // A host read such as .item() looks up the slot before it synchronizes. The worker can bind
+  // the slot at the same time. The lookup sees nullptr or the bound slice. Under ThreadSanitizer,
+  // the lookup and the bind must not be a data race.
+  constexpr int kRounds = 200;
+  for (int round = 0; round < kRounds; ++round) {
+    const int32_t val = 0x53000 + round;
+    auto t = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                              c10::ScalarType::Int, 0);
+    ASSERT_TRUE(t.has_value());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nrt_tensor_t* seen = nullptr;
+    while ((seen = NeuronCachingAllocator::findTensor(t->data_ptr())) == nullptr) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "round " << round << ": no bind";
+    }
+    syncDevice();
+    EXPECT_EQ(seen, NeuronCachingAllocator::findTensor(t->data_ptr())) << "round " << round;
+  }
+}
+
 TEST_F(NeuronCachingAllocatorTest, IdenticalScalarsShareVAAndSlice) {
   int32_t val = 123;
   auto a =
