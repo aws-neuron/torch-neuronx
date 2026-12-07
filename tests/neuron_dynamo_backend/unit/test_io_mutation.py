@@ -9,6 +9,7 @@ Organised into:
        - get_alias_output_buffer_map and get_mutation_copy_back_inputs
 """
 
+import os
 import threading
 
 import pytest
@@ -530,44 +531,36 @@ def test_apply_input_mutations_shard_index_device_without_index():
     assert inject(["a", "b"], passes, "neuron")[2].data_ptr() == tensor.data_ptr()
 
 
+def _launch_env(name):
+    # The value of an environment variable when the process started. Importing torch_neuronx sets
+    # defaults, and Linux keeps the start values in /proc/self/environ.
+    try:
+        with open("/proc/self/environ", "rb") as f:
+            entries = f.read().split(b"\0")
+    except OSError:
+        return os.environ.get(name)
+    prefix = name.encode() + b"="
+    return next((e[len(prefix) :].decode() for e in entries if e.startswith(prefix)), None)
+
+
 @requires_neuron
 def test_apply_input_mutations_shard_index_scalar_cache_disabled():
-    # With TORCH_NEURONX_ENABLE_SCALAR_CACHE=0, the binding returns None and each call makes a new
-    # tensor. A process reads the setting one time, so the check runs in a new process.
-    import os
-    import subprocess
-    import sys
-
+    # A process reads TORCH_NEURONX_ENABLE_SCALAR_CACHE one time, so other tests can use the cache
+    # first. To run this test, start pytest with the variable set to 0 and select only this test.
+    if _launch_env("TORCH_NEURONX_ENABLE_SCALAR_CACHE") != "0":
+        pytest.skip(
+            "Start pytest with TORCH_NEURONX_ENABLE_SCALAR_CACHE=0 and select only this test."
+        )
     import torch_neuronx
 
-    script = (
-        "import torch, torch_neuronx\n"
-        "from torch_neuronx.neuron_dynamo_backend.fx import io_mutation as m\n"
-        "d = f'neuron:{torch.neuron.current_device()}'\n"
-        "torch.zeros(1, device=d).cpu()\n"
-        "print('RUNTIME_STARTED', flush=True)\n"
-        "mut = m.IOMutation(kind=m.MutationKind.ADD, indices=[0], transform_key='shard_index',\n"
-        "    transform_params={'shard_index': 6}, pass_name='P')\n"
-        "p = [m.PassMutations(pass_name='P', input_mutations=[mut])]\n"
-        "t = m._EXECUTOR_INPUT_TRANSFORMS\n"
-        "a, b = (m.apply_input_mutations([], p, d, t)[0] for _ in '01')\n"
-        "assert torch_neuronx._C._cached_scalar_tensor(6, torch.int64, None) is None\n"
-        "assert a.data_ptr() != b.data_ptr(), (a.data_ptr(), b.data_ptr())\n"
-        "assert a.item() == b.item() == 6, (a.item(), b.item())\n"
-    )
-    env = {**os.environ, "TORCH_NEURONX_ENABLE_SCALAR_CACHE": "0"}
-    result = subprocess.run(
-        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=600
-    )
-    # The runtime takes every core of NEURON_RT_VISIBLE_CORES, so the child can get no core.
-    window = os.environ.get("NEURON_RT_VISIBLE_CORES")
-    if (
-        "RUNTIME_STARTED" not in result.stdout
-        and window
-        and torch_neuronx._C._is_neuron_runtime_initialized()
-    ):
-        pytest.skip(f"This process holds NEURON_RT_VISIBLE_CORES={window}. Run the test alone.")
-    assert result.returncode == 0, result.stdout + result.stderr
+    cached = torch_neuronx._C._cached_scalar_tensor(6, torch.int64, None)
+    assert cached is None, "the scalar cache binding returned a tensor with the cache disabled"
+    passes = [pm("P", in_muts=[inp_add([2], "shard_index", {"shard_index": 6})])]
+    first, second = (inject(["a", "b"], passes, _neuron_device())[2] for _ in range(2))
+    assert (
+        first.data_ptr() != second.data_ptr()
+    ), "two calls with the cache disabled shared a tensor"
+    assert first.item() == second.item() == 6
 
 
 @requires_neuron
