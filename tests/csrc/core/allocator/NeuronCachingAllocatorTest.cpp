@@ -645,6 +645,14 @@ void submitHostOperation(const at::neuron::NeuronStream& stream, std::function<v
   at::neuron::SubmitOperationContext(
       stream, std::make_unique<at::neuron::OperationContext>(std::move(kernel)));
 }
+
+// Set by the hook when synchronize() has drained the default stream of device 0.
+std::atomic<std::promise<void>*> g_default_stream_drained{nullptr};
+
+void SignalDefaultStreamDrained(c10::DeviceIndex device, c10::StreamId stream_id) {
+  if (device != 0 || stream_id != at::neuron::getDefaultNeuronStream(0).id()) return;
+  if (auto* drained = g_default_stream_drained.exchange(nullptr)) drained->set_value();
+}
 }  // namespace
 
 TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuringTheDrainReads) {
@@ -668,13 +676,17 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   });
   user_stream_blocked.get_future().wait();
 
+  // emptyCache() takes its marks, then drains the default stream before the user stream.
+  std::promise<void> default_drained;
+  g_default_stream_drained = &default_drained;
+  at::neuron::SetStreamSynchronizedHookForTesting(&SignalDefaultStreamDrained);
   std::atomic<bool> drain_done{false};
   std::thread drain([&] {
     NeuronCachingAllocator::emptyCache();
     drain_done = true;
   });
-  // The default stream has no work, so the drain passes it at once and waits on the user stream.
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool default_stream_drained =
+      default_drained.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
   const bool drain_waited = !drain_done.load();
 
   const int32_t val = 0x52000;
@@ -684,9 +696,9 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   {
     auto t = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
                                                               c10::ScalarType::Int, 0);
-    if (t.has_value()) {
+    if (t.has_value() && default_stream_drained) {
       va = t->data_ptr();
-      // Bounded wait: if the drain has not passed the default stream, it waits on this operation.
+      // The drain has passed the default stream, so it does not wait on this operation.
       submitHostOperation(default_stream, [&] {
         drain_joined_future.wait_for(std::chrono::seconds(5));
         read_after_drain = drain_done.load();
@@ -696,12 +708,15 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   }
   release_user_stream.set_value();
   drain.join();
+  at::neuron::SetStreamSynchronizedHookForTesting(nullptr);
+  g_default_stream_drained = nullptr;
   drain_joined.set_value();
   syncDevice();
 
+  ASSERT_TRUE(default_stream_drained) << "emptyCache() did not drain the default stream in 10 s";
   ASSERT_TRUE(drain_waited) << "emptyCache() returned while the user stream was blocked";
   ASSERT_NE(va, nullptr);
-  ASSERT_TRUE(read_after_drain) << "the drain did not pass the default stream within 100 ms";
+  ASSERT_TRUE(read_after_drain) << "the reader ran before emptyCache() returned";
   EXPECT_NE(read_slot.load(), nullptr) << "emptyCache() freed a slot that a queued operation reads";
 
   // With no use during the drain, the next emptyCache() frees the slot.

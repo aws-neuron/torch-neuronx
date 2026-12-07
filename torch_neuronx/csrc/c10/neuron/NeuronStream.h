@@ -154,6 +154,10 @@ c10::DeviceIndex current_device();
 /// Synchronize all streams on a device
 void synchronize(c10::DeviceIndex device_index = -1);
 
+/// Test only: synchronize() calls the hook after it drains each stream. Pass nullptr to remove it.
+using StreamSynchronizedHook = void (*)(c10::DeviceIndex device_index, c10::StreamId stream_id);
+void SetStreamSynchronizedHookForTesting(StreamSynchronizedHook hook);
+
 /// Wait for work that completes off-stream, such as RDMA P2P, on a device. Only the
 /// user-facing device syncs call it. An internal sync can run before this rank enqueues the
 /// work that the peer's matching send needs. NeuronBackend installs the function.
