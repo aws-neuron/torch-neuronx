@@ -40,6 +40,9 @@ std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
                           data_size, " exceeds the slot size ", kSlotSize,
                           ". Use the standard allocation path.");
 
+  // Get the stats before the registration: the first miss on a device allocates them.
+  auto& stats = at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().GetDeviceStats(device_id_);
+
   // Insert the key first, so that a failed insert (std::bad_alloc) leaves nothing to undo.
   // No other caller sees the entry before mutex_ is released, and a failed step below erases it.
   it = key_to_va_.emplace(key, nullptr).first;
@@ -69,7 +72,7 @@ std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
     }
   }
   it->second = va;
-  at::neuron::metrics::RecordScalarCacheMiss(device_id_);
+  at::neuron::metrics::RecordScalarCacheMiss(stats);
   return {va, /*is_new=*/true};
 }
 

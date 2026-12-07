@@ -344,8 +344,9 @@ TEST_F(ScalarDeviceMemoryCacheTest, AHitAllocatesNothing) {
 TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration) {
   // Fail each heap allocation of a miss in turn. A miss that throws must not have run
   // on_reserve to completion: the caller cannot undo a registration that it never learns of.
-  int64_t other = 4124;
-  cache_->GetOrReserveVA(MakeKey(&other, sizeof(other)), sizeof(other));
+  // Each try is a first use: a new cache on a device that has no stats yet.
+  static int next_cold_device = 64;
+  auto& registry = at::neuron::metrics::DeviceMemoryStatsRegistry::Instance();
   int64_t val = 4125;
   auto key = MakeKey(&val, sizeof(val));
   void* registered = nullptr;
@@ -353,13 +354,15 @@ TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration
   size_t failing = 0;
   for (;; ++failing) {
     ASSERT_LT(failing, 16u) << "a miss should finish within 16 allocations";
+    const int device = next_cold_device++;
+    ScalarDeviceMemoryCache cache(device);
     registered = nullptr;
     std::pair<void*, bool> result{};
     bool threw = false;
     {
       HeapAllocationWatch watch(failing);
       try {
-        result = cache_->GetOrReserveVA(key, sizeof(val), register_va);
+        result = cache.GetOrReserveVA(key, sizeof(val), register_va);
       } catch (const std::bad_alloc&) {
         threw = true;
       }
@@ -367,13 +370,17 @@ TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration
     if (!threw) {
       EXPECT_TRUE(result.second);
       EXPECT_EQ(registered, result.first);
+      EXPECT_EQ(cache.Size(), 1u);
+      const auto stats = registry.GetMemoryStats(device);
+      EXPECT_EQ(stats.num_scalar_cache_misses, 1);
+      EXPECT_EQ(stats.scalar_cache_size, 1);
+      EXPECT_EQ(stats.num_scalar_cache_hits, 0);
       break;
     }
     EXPECT_EQ(registered, nullptr) << "allocation " << failing << " failed after on_reserve";
-    EXPECT_EQ(cache_->Size(), 1u) << "allocation " << failing;
+    EXPECT_EQ(cache.Size(), 0u) << "allocation " << failing;
   }
   EXPECT_GT(failing, 0u) << "the miss made no allocation to fail";
-  EXPECT_EQ(cache_->Size(), 2u);
 }
 
 // ============================================================================
