@@ -74,8 +74,11 @@ struct AllocatorRegistry {
     std::shared_ptr<at::neuron::EventImpl> alloc_event;           // Event recorded after AllocBind
     bool is_scalar = false;                                       // Scalar allocation flag
     // Scalar path only: slot in the ScalarDeviceMemoryCache (nullptr until
-    // bound). The cache owns the lifetime, so this is a borrowed handle.
-    nrt_tensor_t* scalar_slice = nullptr;
+    // bound). The cache owns the lifetime, so this is a borrowed handle. The worker
+    // stores it once in AllocBind. findTensor() and getTensorFromContext() read it
+    // without a lock on any thread, for example for .item(). Release and acquire
+    // order the handle after the slice that BindSlot() creates.
+    std::atomic<nrt_tensor_t*> scalar_slice{nullptr};
     // Scalar path only: FIFOs that queued a bind and a value write for this slot.
     std::vector<at::neuron::StreamImpl*> scalar_writers;
     std::mutex scalar_writers_mutex;
@@ -419,7 +422,7 @@ nrt_tensor_t* findTensor(void* ptr) {
   auto* info = AllocatorRegistry::getInstance().find(ptr);
   if (!info) return nullptr;
   // Scalar-cache path: use the cache slot.
-  if (info->is_scalar) return info->scalar_slice;
+  if (info->is_scalar) return info->scalar_slice.load(std::memory_order_acquire);
   // Segment-pool path: use block's NRT slice directly
   return info->block ? info->block->nrt_slice : nullptr;
 }
@@ -436,8 +439,9 @@ nrt_tensor_t* getTensorFromContext(void* ctx) {
   TORCH_CHECK(ctx != nullptr, "NeuronAllocator: Context is nullptr");
   auto* info = static_cast<AllocationInfo*>(ctx);
   if (info->is_scalar) {
-    EXECUTION_RUNTIME_CHECK(info->scalar_slice, "NeuronAllocator: scalar not bound in context");
-    return info->scalar_slice;
+    nrt_tensor_t* slice = info->scalar_slice.load(std::memory_order_acquire);
+    EXECUTION_RUNTIME_CHECK(slice, "NeuronAllocator: scalar not bound in context");
+    return slice;
   }
   EXECUTION_RUNTIME_CHECK(info->block && info->block->nrt_slice,
                           "NeuronAllocator: tensor not bound in context");
@@ -614,9 +618,9 @@ void AllocBind(void* ptr, size_t size, int device_id) {
     // Each FIFO queues a bind for the slot. Only the first bind allocates, so every write
     // targets the same slice.
     std::lock_guard<std::mutex> lock(info->recorded_streams_mutex);
-    if (info->scalar_slice) return;
+    if (info->scalar_slice.load(std::memory_order_relaxed)) return;
     // Allocate slot. The value is written by the kWrite (see createCachedScalarTensor).
-    info->scalar_slice = GetScalarCache(device_id).BindSlot();
+    info->scalar_slice.store(GetScalarCache(device_id).BindSlot(), std::memory_order_release);
     return;
   }
 
