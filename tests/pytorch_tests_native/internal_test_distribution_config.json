@@ -131,6 +131,19 @@
       "node": "aten-tail-tests"
     },
     {
+      "also_in_root": true,
+      "comment": "A process reads TORCH_NEURONX_ENABLE_SCALAR_CACHE one time. Thus this run starts pytest with the variable set to 0 and selects only the test of the disabled cache. In all other runs, this test skips.",
+      "env": {
+        "TORCH_NEURONX_ENABLE_SCALAR_CACHE": "0"
+      },
+      "forked": false,
+      "items": [
+        "tests/neuron_dynamo_backend/unit/test_io_mutation.py::test_apply_input_mutations_shard_index_scalar_cache_disabled"
+      ],
+      "node": "aten-tail-tests",
+      "num_workers": 1
+    },
+    {
       "env": {
         "NEURON_TEST_CORE_WINDOW": "8"
       },

@@ -544,6 +544,39 @@ TEST_F(NeuronCachingAllocatorTest, PredictAllocFailureIsFalseForScalar) {
   EXPECT_FALSE(pool.PredictNrtFailure(sizeof(val)));
 }
 
+TEST_F(NeuronCachingAllocatorTest, ScalarValueUsesTheSlotOfItsBytes) {
+  // The scalar overload converts the value to dtype, then uses the slot of those bytes.
+  int64_t long_val = 4100;
+  int32_t int_val = 4101;
+  float float_val = 1.5f;
+  bool bool_val = true;
+  auto by_bytes = [](const auto& v, c10::ScalarType dtype) {
+    return NeuronCachingAllocator::createCachedScalarTensor(&v, sizeof(v), dtype, 0);
+  };
+  auto a = NeuronCachingAllocator::createCachedScalarTensor(c10::Scalar(4100), c10::kLong, 0);
+  auto b = NeuronCachingAllocator::createCachedScalarTensor(c10::Scalar(4101), c10::kInt, 0);
+  auto c = NeuronCachingAllocator::createCachedScalarTensor(c10::Scalar(1.5), c10::kFloat, 0);
+  auto d = NeuronCachingAllocator::createCachedScalarTensor(c10::Scalar(true), c10::kBool, 0);
+  ASSERT_TRUE(a.has_value() && b.has_value() && c.has_value() && d.has_value());
+  EXPECT_EQ(a->scalar_type(), c10::kLong);
+  EXPECT_EQ(b->scalar_type(), c10::kInt);
+  EXPECT_EQ(c->scalar_type(), c10::kFloat);
+  EXPECT_EQ(d->scalar_type(), c10::kBool);
+  EXPECT_EQ(a->dim(), 0);
+  EXPECT_EQ(a->data_ptr(), by_bytes(long_val, c10::kLong)->data_ptr());
+  EXPECT_EQ(b->data_ptr(), by_bytes(int_val, c10::kInt)->data_ptr());
+  EXPECT_EQ(c->data_ptr(), by_bytes(float_val, c10::kFloat)->data_ptr());
+  EXPECT_EQ(d->data_ptr(), by_bytes(bool_val, c10::kBool)->data_ptr());
+  EXPECT_NE(a->data_ptr(), b->data_ptr());
+  syncDevice();
+}
+
+TEST_F(NeuronCachingAllocatorTest, ScalarValueRejectsComplexDtype) {
+  EXPECT_THROW(
+      NeuronCachingAllocator::createCachedScalarTensor(c10::Scalar(1.0), c10::kComplexFloat, 0),
+      c10::Error);
+}
+
 TEST_F(NeuronCachingAllocatorTest, OversizedScalarReturnsNullopt) {
   // Larger than kSlotSize (16 bytes) — not a real scalar; must fall back.
   char buf[32] = {};
