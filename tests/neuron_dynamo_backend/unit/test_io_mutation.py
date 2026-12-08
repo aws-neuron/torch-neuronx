@@ -405,17 +405,22 @@ _TRACES = [
     ("dynamo_full_graph", _dynamo_full_graph),
     ("vmap", _vmap),
 ]
+# The traces that return the graph they capture.
+_GRAPH_TRACES = {"fake", "pre_dispatch"}
 
 
 @requires_neuron
 @pytest.mark.parametrize("warm", [False, True], ids=["empty", "warm"])
 @pytest.mark.parametrize(
-    "case, trace", list(enumerate(t for _, t in _TRACES)), ids=[name for name, _ in _TRACES]
+    "case, name, trace",
+    [(case, name, trace) for case, (name, trace) in enumerate(_TRACES)],
+    ids=[name for name, _ in _TRACES],
 )
-def test_apply_input_mutations_shard_index_trace_then_run(binding_results, case, trace, warm):
+def test_apply_input_mutations_shard_index_trace_then_run(binding_results, case, name, trace, warm):
     # Trace the graph with the shard index injected as the executor injects it, then run it with
     # real tokens. The trace must get a new tensor, not the scalar cache's: each call of the
-    # binding under the trace returns None. "warm" uses the slot with an eager call first. Each
+    # binding under the trace returns None. A captured graph is replayed on the real tokens, so
+    # it must hold this call's shard index. "warm" uses the slot with an eager call first. Each
     # case has its own shard index, so an "empty" case finds no slot from an earlier case.
     device = torch.device(_neuron_device())
     shard = 5000 + 2 * case + warm
@@ -434,8 +439,12 @@ def test_apply_input_mutations_shard_index_trace_then_run(binding_results, case,
     if warm:
         assert run([tokens])[0].tolist() == [False, True, False]
     before = len(binding_results)
-    trace(lambda t: run([t]), tokens)
+    captured = trace(lambda t: run([t]), tokens)
     assert all(result is None for result in binding_results[before:])
+    if name in _GRAPH_TRACES:
+        assert isinstance(captured, torch.fx.GraphModule)
+        mask = captured(tokens)[0].tolist()
+        assert mask == [False, True, False], f"the captured graph's mask is {mask}"
     injected = inject([tokens], passes, str(device))[1]
     assert injected.data_ptr() == _slot(shard, device)
     assert run([tokens])[0].tolist() == [False, True, False]
