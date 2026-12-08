@@ -214,6 +214,12 @@ jobs:
             TORCH_NEURONX_FALLBACK_ONLY_FOR_UNIMPLEMENTED_OPS=1 NEURON_ACCURACY_OUTPUT_DIR=outputs/accuracy python -m pytest tests/vertical/accuracy/test_accuracy.py --traced-model qwen3_235b_ep64_tp4 --max-shapes-per-op 0 -n 16 --dist load --json-report --json-report-file=outputs/test-reports/accuracy.json --tb=short -q \
               && echo "| Op-accuracy tests | PASS |" >> "$rows" \
               || { echo "| Op-accuracy tests | FAIL |" >> "$rows"; rc=1; }
+            # The scalar cache's lock-free slot lookups race only under ThreadSanitizer. Run last:
+            # the sanitizer build replaces the C++ test build.
+            ./tools/run-cpp-test --config=tsan //tests/csrc:NeuronCachingAllocatorTest \
+              && ./tools/run-cpp-test --config=tsan //tests/csrc:ScalarDeviceMemoryCacheTest \
+              && echo "| C++ ThreadSanitizer (scalar cache) | PASS |" >> "$rows" \
+              || { echo "| C++ ThreadSanitizer (scalar cache) | FAIL |" >> "$rows"; rc=1; }
             # Put the command table on top, then the accuracy detail summary.
             summary=outputs/accuracy/step_summary.md
             { cat "$rows"; echo; [ -f "$summary" ] && cat "$summary"; } > outputs/combined-summary.md

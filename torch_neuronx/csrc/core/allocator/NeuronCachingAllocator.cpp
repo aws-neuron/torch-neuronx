@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -142,6 +143,12 @@ struct AllocatorRegistry {
 };
 
 using AllocationInfo = AllocatorRegistry::AllocationInfo;
+
+// findTensor() and getTensorFromContext() read a scalar's slot handle without a lock while the
+// worker binds it (ScalarLookupWhileTheWorkerBindsTheSlotIsOrdered). A plain pointer there is a
+// data race that the ordinary tests do not detect, so keep the handle atomic.
+static_assert(std::is_same_v<decltype(AllocationInfo::scalar_slice), std::atomic<nrt_tensor_t*>>,
+              "AllocationInfo::scalar_slice must stay std::atomic<nrt_tensor_t*>");
 
 // Compile-time materializer hook for PyTorch 2.13+ (StorageImpl::set_materializer).
 #if __has_include(<c10/core/StorageMaterializer.h>)
