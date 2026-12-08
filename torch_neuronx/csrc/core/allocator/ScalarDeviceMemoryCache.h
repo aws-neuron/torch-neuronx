@@ -1,7 +1,5 @@
 #pragma once
 
-#include <c10/util/FunctionRef.h>
-
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -16,6 +14,10 @@
 
 struct nrt_tensor;
 typedef struct nrt_tensor nrt_tensor_t;
+
+namespace at::neuron {
+class NeuronStream;
+}  // namespace at::neuron
 
 namespace c10_neuron {
 
@@ -55,8 +57,8 @@ struct ScalarPage {
 // one slice regardless of dtype; entries are permanent until Clear().
 //
 // Thread model:
-//   - GetOrReserveVA runs on the dispatch (Python) thread: pure map + mmap, no
-//     NRT. Returns the shared VA and whether it is newly reserved.
+//   - GetOrReserveVA runs on the dispatch (Python) thread: map + mmap + allocator
+//     registry entry, no NRT. Returns the shared VA and whether it is newly reserved.
 //   - BindSlot runs on the worker thread (from a scalar kAlloc's AllocBind):
 //     packs a 16-byte NRT slice from a shared page. Called once per unique value.
 //   - Clear runs on the dispatch thread after a device sync.
@@ -75,18 +77,19 @@ class ScalarDeviceMemoryCache {
   ScalarDeviceMemoryCache& operator=(const ScalarDeviceMemoryCache&) = delete;
 
   // Dispatch thread. Look up the shared placeholder VA for `key`. On a miss,
-  // reserves a new placeholder VA (host mmap of kSlotSize) and records it, then
+  // reserves a new placeholder VA (host mmap of kSlotSize), registers it in the
+  // allocator registry as a scalar allocation of `stream`, and records it, then
   // records hit/miss metrics. `data_size` (<= kSlotSize) is the caller's scalar
   // width; the reservation is always a full slot, because a wider dtype can
   // alias the same entry.
-  // `on_reserve` runs on a miss, under mutex_, as the last step that can fail: another
-  // caller cannot get the VA before it returns. It must not call into this cache.
-  // If it throws, the VA is unmapped and not recorded. A function_ref does not allocate,
-  // so a hit costs no heap allocation.
+  // The registration runs under mutex_, so another caller cannot get the VA before its
+  // registry entry exists. The registry lock nests inside mutex_, as in Clear(). If a step
+  // of a miss throws, the VA is unmapped, and neither registered nor recorded. A hit makes
+  // no heap allocation.
   // @return {shared placeholder VA, is_new} — is_new true iff this call reserved
   //         it (caller must then submit the kAlloc + kWrite for the value).
   std::pair<void*, bool> GetOrReserveVA(const ScalarKey& key, size_t data_size,
-                                        c10::function_ref<void(void*)> on_reserve = nullptr);
+                                        const at::neuron::NeuronStream& stream);
 
   // Worker thread. Pack a fresh 16-byte NRT slice from a shared page (allocating
   // a new page when the current one is full). Called once per unique value from

@@ -469,6 +469,20 @@ void recordStream(const c10::DataPtr& data_ptr, c10::Stream stream) {
 
 void remove(void* ptr) { AllocatorRegistry::getInstance().remove(ptr); }
 
+void addScalar(void* ptr, size_t size, int device_id, const at::neuron::NeuronStream& stream) {
+  AllocatorRegistry::getInstance().add(ptr, nullptr, size, device_id, stream)->is_scalar = true;
+}
+
+size_t RegisteredAllocationCountForTesting(int device_id) {
+  auto& registry = AllocatorRegistry::getInstance();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  size_t count = 0;
+  for (const auto& [ptr, info] : registry.allocations) {
+    if (info->device == device_id) ++count;
+  }
+  return count;
+}
+
 // Get snapshot of current allocator state
 // Returns SegmentInfo from NeuronMemorySnapshot
 std::vector<NeuronMemorySnapshot::SegmentInfo> getSnapshotSegments() {
@@ -527,15 +541,11 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   cache.RetainTensor();
   auto release_use = c10::make_scope_exit([&] { cache.ReleaseTensor(); });
 
-  // Get VA for scalar. Register a new VA before the cache publishes it, so a caller on another
-  // thread that gets the VA also finds its registry entry. The cache lock is taken before the
-  // registry lock here, as in Clear().
+  // Get VA for scalar. On a miss, the cache registers the new VA before it publishes it, so a
+  // caller on another thread that gets the VA also finds its registry entry.
   auto& registry = AllocatorRegistry::getInstance();
   auto stream = at::neuron::getCurrentNeuronStream(device_id);
-  auto register_va = [&](void* va) {
-    registry.add(va, nullptr, kSlotSize, device_id, stream)->is_scalar = true;
-  };
-  void* ptr = cache.GetOrReserveVA(key, data_size, register_va).first;
+  void* ptr = cache.GetOrReserveVA(key, data_size, stream).first;
 
   // Build a 0-dim tensor aliasing the shared scalar VA. The deleter frees
   // nothing: the VA and the slot are shared across every tensor with this value
