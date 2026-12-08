@@ -567,6 +567,35 @@ TEST_F(NeuronCachingAllocatorTest, PredictAllocFailureIsFalseForScalar) {
   EXPECT_FALSE(pool.PredictNrtFailure(sizeof(val)));
 }
 
+TEST_F(NeuronCachingAllocatorTest, OversizedScalarReturnsNullopt) {
+  // Larger than kSlotSize (16 bytes) — not a real scalar; must fall back.
+  char buf[32] = {};
+  auto t =
+      NeuronCachingAllocator::createCachedScalarTensor(buf, sizeof(buf), c10::ScalarType::Float, 0);
+  EXPECT_FALSE(t.has_value());
+}
+
+TEST_F(NeuronCachingAllocatorTest, CompileOnlyDoesNotRegisterScalar) {
+  // A compile-only op never runs its kAlloc or kWrite. The process-global cache
+  // must not record a slot for a value that no op binds.
+  int32_t val = 4242;
+  const size_t live_before = GetScalarCache(0).LiveTensorCount();
+  c10_neuron::set_compile_only(true);
+  auto inside =
+      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
+  c10_neuron::set_compile_only(false);
+  EXPECT_FALSE(inside.has_value());
+  EXPECT_EQ(GetScalarCache(0).LiveTensorCount(), live_before);
+
+  // The same value outside compile-only mode binds normally: no FIFO was recorded
+  // as a writer, so the first real use queues the bind and the write.
+  auto outside =
+      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
+  ASSERT_TRUE(outside.has_value());
+  syncDevice();
+  EXPECT_NE(NeuronCachingAllocator::findTensor(outside->data_ptr()), nullptr);
+}
+
 TEST_F(NeuronCachingAllocatorTest, ConcurrentFirstUseOfAValueSharesOneRegisteredSlot) {
   // Threads released together by a barrier ask for the same new value. Each must get the
   // registered slot: none may find the VA before its registry entry exists.
@@ -604,35 +633,6 @@ TEST_F(NeuronCachingAllocatorTest, ConcurrentFirstUseOfAValueSharesOneRegistered
                                                             c10::ScalarType::Int, 0);
   ASSERT_TRUE(t.has_value());
   EXPECT_NE(NeuronCachingAllocator::findTensor(t->data_ptr()), nullptr);
-}
-
-TEST_F(NeuronCachingAllocatorTest, OversizedScalarReturnsNullopt) {
-  // Larger than kSlotSize (16 bytes) — not a real scalar; must fall back.
-  char buf[32] = {};
-  auto t =
-      NeuronCachingAllocator::createCachedScalarTensor(buf, sizeof(buf), c10::ScalarType::Float, 0);
-  EXPECT_FALSE(t.has_value());
-}
-
-TEST_F(NeuronCachingAllocatorTest, CompileOnlyDoesNotRegisterScalar) {
-  // A compile-only op never runs its kAlloc or kWrite. The process-global cache
-  // must not record a slot for a value that no op binds.
-  int32_t val = 4242;
-  const size_t live_before = GetScalarCache(0).LiveTensorCount();
-  c10_neuron::set_compile_only(true);
-  auto inside =
-      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
-  c10_neuron::set_compile_only(false);
-  EXPECT_FALSE(inside.has_value());
-  EXPECT_EQ(GetScalarCache(0).LiveTensorCount(), live_before);
-
-  // The same value outside compile-only mode binds normally: no FIFO was recorded
-  // as a writer, so the first real use queues the bind and the write.
-  auto outside =
-      NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val), c10::ScalarType::Int, 0);
-  ASSERT_TRUE(outside.has_value());
-  syncDevice();
-  EXPECT_NE(NeuronCachingAllocator::findTensor(outside->data_ptr()), nullptr);
 }
 
 namespace {
