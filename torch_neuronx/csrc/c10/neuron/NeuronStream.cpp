@@ -312,6 +312,14 @@ void setCurrentNeuronStream(const NeuronStream& stream) { NeuronStream::setCurre
 
 c10::DeviceIndex current_device() { return c10_neuron::current_device(); }
 
+namespace {
+std::atomic<StreamSynchronizedHook> g_stream_synchronized_hook{nullptr};
+}  // namespace
+
+void SetStreamSynchronizedHookForTesting(StreamSynchronizedHook hook) {
+  g_stream_synchronized_hook.store(hook, std::memory_order_release);
+}
+
 void synchronize(c10::DeviceIndex device_index) {
   device_index = resolve_device_index(device_index);
 
@@ -319,14 +327,17 @@ void synchronize(c10::DeviceIndex device_index) {
     return;
   }
 
+  const auto hook = g_stream_synchronized_hook.load(std::memory_order_acquire);
   // Synchronize default stream
   default_streams[device_index]->Synchronize();
+  if (hook) hook(device_index, default_streams[device_index]->GetStreamId());
 
   // Synchronize all pool streams
   for (int i = 0; i < kStreamPoolSize; i++) {
     auto* stream = stream_pools[device_index][i];
     if (stream == nullptr) continue;
     stream->Synchronize();
+    if (hook) hook(device_index, stream->GetStreamId());
   }
 }
 

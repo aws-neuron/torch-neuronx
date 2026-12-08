@@ -43,6 +43,9 @@ build:posix --host_cxxopt=-std=c++20
 build:generic_gcc --cxxopt=-std=c++20 --host_cxxopt=-std=c++20
 build:linux --config=posix
 
+# ThreadSanitizer build, for example: ./tools/run-cpp-test --config=tsan //tests/csrc:NeuronCachingAllocatorTest
+build:tsan --copt=-fsanitize=thread --copt=-g --linkopt=-fsanitize=thread
+
 ## Pytorch variables.
 # Pytorch version, when local is not available.
 build --action_env=PYTORCH_VERSION="2.14.0"

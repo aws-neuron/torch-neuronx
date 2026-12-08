@@ -94,7 +94,7 @@ while [[ $# -gt 0 ]]; do
             TEST_ENV_ARGS+=("$1")
             shift
             ;;
-        --runs_per_test=*|--cache_test_results=*|--test_timeout=*|--test_filter=*)
+        --runs_per_test=*|--cache_test_results=*|--test_timeout=*|--test_filter=*|--config=*)
             TEST_EXTRA_ARGS+=("$1")
             shift
             ;;
@@ -109,6 +109,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --cache_test_results=no      Force re-run tests (ignore cache)"
             echo "  --test_timeout=SECONDS       Set test timeout"
             echo "  --test_filter=PATTERN         Filter tests by pattern"
+            echo "  --config=NAME                Use a .bazelrc config, for example tsan (ThreadSanitizer)"
             echo "  -h, --help                   Show this help message"
             echo ""
             echo "Examples:"
@@ -118,6 +119,7 @@ while [[ $# -gt 0 ]]; do
             echo "  $0 -c //tests/csrc:all                                    # Clean and run all tests"
             echo "  $0 --test_env=TORCH_NEURONX_LOG_LEVEL=3 //tests/...       # Run with debug logging"
             echo "  $0 --runs_per_test=10 --cache_test_results=no //tests/... # Run 10 times, no cache"
+            echo "  $0 --config=tsan //tests/csrc:NeuronCachingAllocatorTest  # Run under ThreadSanitizer"
             echo ""
             echo "Environment Variables:"
             echo "  PYTORCH_LOCAL_PATH    Path to PyTorch installation (default: .venv/lib/python-<version>/site-packages/torch)"

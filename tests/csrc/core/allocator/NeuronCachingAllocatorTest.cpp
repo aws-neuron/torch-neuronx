@@ -4,10 +4,14 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <future>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -467,6 +471,26 @@ TEST_F(NeuronCachingAllocatorTest, CachedScalarTensorIsResolvableByFindTensor) {
   EXPECT_EQ(NeuronCachingAllocator::getTensorFromContext(ctx), handle);
 }
 
+TEST_F(NeuronCachingAllocatorTest, ScalarLookupWhileTheWorkerBindsTheSlotIsOrdered) {
+  // A host read such as .item() looks up the slot before it synchronizes. The worker can bind
+  // the slot at the same time. The lookup sees nullptr or the bound slice. Under ThreadSanitizer,
+  // the lookup and the bind must not be a data race.
+  constexpr int kRounds = 200;
+  for (int round = 0; round < kRounds; ++round) {
+    const int32_t val = 0x53000 + round;
+    auto t = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                              c10::ScalarType::Int, 0);
+    ASSERT_TRUE(t.has_value());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nrt_tensor_t* seen = nullptr;
+    while ((seen = NeuronCachingAllocator::findTensor(t->data_ptr())) == nullptr) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "round " << round << ": no bind";
+    }
+    syncDevice();
+    EXPECT_EQ(seen, NeuronCachingAllocator::findTensor(t->data_ptr())) << "round " << round;
+  }
+}
+
 TEST_F(NeuronCachingAllocatorTest, IdenticalScalarsShareVAAndSlice) {
   int32_t val = 123;
   auto a =
@@ -571,6 +595,154 @@ TEST_F(NeuronCachingAllocatorTest, CompileOnlyDoesNotRegisterScalar) {
   ASSERT_TRUE(outside.has_value());
   syncDevice();
   EXPECT_NE(NeuronCachingAllocator::findTensor(outside->data_ptr()), nullptr);
+}
+
+TEST_F(NeuronCachingAllocatorTest, ConcurrentFirstUseOfAValueSharesOneRegisteredSlot) {
+  // Threads released together by a barrier ask for the same new value. Each must get the
+  // registered slot: none may find the VA before its registry entry exists.
+  constexpr int kThreads = 8;
+  constexpr int kRounds = 200;
+  for (int round = 0; round < kRounds; ++round) {
+    const int32_t val = 0x51000 + round;
+    std::barrier start(kThreads);
+    std::vector<std::optional<at::Tensor>> tensors(kThreads);
+    std::vector<std::string> errors(kThreads);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&, i] {
+        start.arrive_and_wait();
+        try {
+          tensors[i] = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                                        c10::ScalarType::Int, 0);
+        } catch (const std::exception& e) {
+          errors[i] = e.what();
+        } catch (...) {
+          errors[i] = "unknown exception";
+        }
+      });
+    }
+    for (auto& thread : threads) thread.join();
+    for (int i = 0; i < kThreads; ++i) {
+      ASSERT_EQ(errors[i], "") << "round " << round << ", thread " << i;
+      ASSERT_TRUE(tensors[i].has_value()) << "round " << round << ", thread " << i;
+      ASSERT_EQ(tensors[i]->data_ptr(), tensors[0]->data_ptr()) << "round " << round;
+    }
+  }
+  syncDevice();
+  int32_t last = 0x51000 + kRounds - 1;
+  auto t = NeuronCachingAllocator::createCachedScalarTensor(&last, sizeof(last),
+                                                            c10::ScalarType::Int, 0);
+  ASSERT_TRUE(t.has_value());
+  EXPECT_NE(NeuronCachingAllocator::findTensor(t->data_ptr()), nullptr);
+}
+
+namespace {
+// Queue a host operation that runs `fn` on a host worker.
+void submitHostOperation(const at::neuron::NeuronStream& stream, std::function<void()> fn) {
+  auto kernel = std::make_unique<at::neuron::HostKernelExecution>(
+      "test::host", std::vector<at::neuron::TensorDataRef>{},
+      std::vector<at::neuron::TensorDataRef>{},
+      [fn = std::move(fn)](const auto&, const auto&) { fn(); }, /*device_id=*/0);
+  at::neuron::SubmitOperationContext(
+      stream, std::make_unique<at::neuron::OperationContext>(std::move(kernel)));
+}
+
+// Set by the hook when synchronize() has drained the default stream of device 0.
+std::atomic<std::promise<void>*> g_default_stream_drained{nullptr};
+
+void SignalDefaultStreamDrained(c10::DeviceIndex device, c10::StreamId stream_id) {
+  if (device != 0 || stream_id != at::neuron::getDefaultNeuronStream(0).id()) return;
+  if (auto* drained = g_default_stream_drained.exchange(nullptr)) drained->set_value();
+}
+}  // namespace
+
+TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuringTheDrainReads) {
+  // emptyCache() drains one stream at a time. While it waits on a user stream, a first use of
+  // a value queues an operation that reads the slot on the default stream, which the drain has
+  // passed, and drops its tensor. A queued operation keeps only the slot's address, so the
+  // slot must outlive the drain.
+  // With NEURON_LAUNCH_BLOCKING=1, each submission returns after its operation has run, so a use
+  // keeps its tensor until its reads are done and the case cannot occur. This thread would also
+  // wait on the blocker that it has to release.
+  if (const char* blocking = std::getenv("NEURON_LAUNCH_BLOCKING");
+      blocking != nullptr && std::string(blocking) == "1") {
+    GTEST_SKIP() << "needs NEURON_LAUNCH_BLOCKING=0: the case needs asynchronous submission";
+  }
+  auto default_stream = at::neuron::getDefaultNeuronStream(0);
+  auto user_stream = at::neuron::NeuronStream::createStream(0);
+  if (user_stream.id() == default_stream.id()) {
+    GTEST_SKIP() << "needs TORCH_NEURONX_ENABLE_STREAMS=1";
+  }
+  syncDevice();
+
+  std::promise<void> user_stream_blocked, release_user_stream, drain_joined;
+  auto release_user_stream_future = release_user_stream.get_future().share();
+  auto drain_joined_future = drain_joined.get_future().share();
+  // A blocker that stops its wait early lets the drain end before the use below, and then
+  // the test passes without the fix.
+  std::atomic<bool> user_stream_released{false};
+  submitHostOperation(user_stream, [&] {
+    user_stream_blocked.set_value();
+    user_stream_released =
+        release_user_stream_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  });
+  if (user_stream_blocked.get_future().wait_for(std::chrono::seconds(10)) !=
+      std::future_status::ready) {
+    // Release the operation if it starts late, and wait for it before its state goes away.
+    release_user_stream.set_value();
+    drain_joined.set_value();
+    syncDevice();
+    FAIL() << "the user stream did not start the blocking operation in 10 s";
+  }
+
+  // emptyCache() takes its marks, then drains the default stream before the user stream.
+  std::promise<void> default_drained;
+  g_default_stream_drained = &default_drained;
+  at::neuron::SetStreamSynchronizedHookForTesting(&SignalDefaultStreamDrained);
+  std::atomic<bool> drain_done{false};
+  std::thread drain([&] {
+    NeuronCachingAllocator::emptyCache();
+    drain_done = true;
+  });
+  const bool default_stream_drained =
+      default_drained.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  const bool drain_waited = !drain_done.load();
+
+  const int32_t val = 0x52000;
+  void* va = nullptr;
+  std::atomic<bool> read_after_drain{false};
+  std::atomic<nrt_tensor_t*> read_slot{nullptr};
+  {
+    auto t = NeuronCachingAllocator::createCachedScalarTensor(&val, sizeof(val),
+                                                              c10::ScalarType::Int, 0);
+    if (t.has_value() && default_stream_drained) {
+      va = t->data_ptr();
+      // The drain has passed the default stream, so it does not wait on this operation.
+      submitHostOperation(default_stream, [&] {
+        drain_joined_future.wait_for(std::chrono::seconds(5));
+        read_after_drain = drain_done.load();
+        read_slot = NeuronCachingAllocator::findTensor(va);
+      });
+    }
+  }
+  release_user_stream.set_value();
+  drain.join();
+  at::neuron::SetStreamSynchronizedHookForTesting(nullptr);
+  g_default_stream_drained = nullptr;
+  drain_joined.set_value();
+  syncDevice();
+
+  ASSERT_TRUE(default_stream_drained) << "emptyCache() did not drain the default stream in 10 s";
+  ASSERT_TRUE(user_stream_released)
+      << "the blocking operation on the user stream timed out before the test released it";
+  ASSERT_TRUE(drain_waited) << "emptyCache() returned while the user stream was blocked";
+  ASSERT_NE(va, nullptr);
+  ASSERT_TRUE(read_after_drain) << "the reader ran before emptyCache() returned";
+  EXPECT_NE(read_slot.load(), nullptr) << "emptyCache() freed a slot that a queued operation reads";
+
+  // With no use during the drain, the next emptyCache() frees the slot.
+  NeuronCachingAllocator::emptyCache();
+  EXPECT_EQ(NeuronCachingAllocator::findTensor(va), nullptr);
 }
 
 TEST_F(NeuronCachingAllocatorTest, RegisteredAllocatorIsDeviceAllocator) {
