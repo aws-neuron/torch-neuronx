@@ -543,11 +543,16 @@ def _launch_env(name):
     return next((e[len(prefix) :].decode() for e in entries if e.startswith(prefix)), None)
 
 
+# Read during collection. Before each test, a pytest-xdist worker calls setproctitle if it is
+# installed, and setproctitle writes the title over the memory that /proc/self/environ shows.
+_SCALAR_CACHE_AT_START = _launch_env("TORCH_NEURONX_ENABLE_SCALAR_CACHE")
+
+
 @requires_neuron
 def test_apply_input_mutations_shard_index_scalar_cache_disabled():
     # A process reads TORCH_NEURONX_ENABLE_SCALAR_CACHE one time, so other tests can use the cache
     # first. To run this test, start pytest with the variable set to 0 and select only this test.
-    if _launch_env("TORCH_NEURONX_ENABLE_SCALAR_CACHE") != "0":
+    if _SCALAR_CACHE_AT_START != "0":
         pytest.skip(
             "Start pytest with TORCH_NEURONX_ENABLE_SCALAR_CACHE=0 and select only this test."
         )
