@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <optional>
@@ -660,6 +661,13 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   // a value queues an operation that reads the slot on the default stream, which the drain has
   // passed, and drops its tensor. A queued operation keeps only the slot's address, so the
   // slot must outlive the drain.
+  // With NEURON_LAUNCH_BLOCKING=1, each submission returns after its operation has run, so a use
+  // keeps its tensor until its reads are done and the case cannot occur. This thread would also
+  // wait on the blocker that it has to release.
+  if (const char* blocking = std::getenv("NEURON_LAUNCH_BLOCKING");
+      blocking != nullptr && std::string(blocking) == "1") {
+    GTEST_SKIP() << "needs NEURON_LAUNCH_BLOCKING=0: the case needs asynchronous submission";
+  }
   auto default_stream = at::neuron::getDefaultNeuronStream(0);
   auto user_stream = at::neuron::NeuronStream::createStream(0);
   if (user_stream.id() == default_stream.id()) {
@@ -674,7 +682,14 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
     user_stream_blocked.set_value();
     release_user_stream_future.wait_for(std::chrono::seconds(10));
   });
-  user_stream_blocked.get_future().wait();
+  if (user_stream_blocked.get_future().wait_for(std::chrono::seconds(10)) !=
+      std::future_status::ready) {
+    // Release the operation if it starts late, and wait for it before its state goes away.
+    release_user_stream.set_value();
+    drain_joined.set_value();
+    syncDevice();
+    FAIL() << "the user stream did not start the blocking operation in 10 s";
+  }
 
   // emptyCache() takes its marks, then drains the default stream before the user stream.
   std::promise<void> default_drained;
