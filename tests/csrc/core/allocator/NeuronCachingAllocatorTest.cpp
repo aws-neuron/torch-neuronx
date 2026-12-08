@@ -683,8 +683,8 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   std::atomic<bool> user_stream_released{false};
   submitHostOperation(user_stream, [&] {
     user_stream_blocked.set_value();
-    user_stream_released = release_user_stream_future.wait_for(std::chrono::seconds(10)) ==
-                           std::future_status::ready;
+    user_stream_released =
+        release_user_stream_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
   });
   if (user_stream_blocked.get_future().wait_for(std::chrono::seconds(10)) !=
       std::future_status::ready) {
