@@ -1,15 +1,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <cstdint>
-#include <cstdlib>
 #include <cstring>
-#include <future>
-#include <new>
-#include <stdexcept>
-#include <thread>
-#include <vector>
 
 #include "tests/csrc/mocks/MockNRT.h"
 #include "torch_neuronx/csrc/core/allocator/NeuronSegmentAllocator.h"
@@ -24,37 +16,6 @@ using ::testing::AnyNumber;
 using ::testing::DoAll;
 using ::testing::Invoke;
 using ::testing::Return;
-
-// Global operator new for this test binary: counts this thread's allocations while a
-// HeapAllocationWatch is alive, and fails the one that the watch names.
-namespace {
-thread_local bool g_watching_heap = false;
-thread_local size_t g_heap_allocations = 0;
-thread_local size_t g_failing_heap_allocation = SIZE_MAX;
-
-class HeapAllocationWatch {
- public:
-  explicit HeapAllocationWatch(size_t failing_allocation = SIZE_MAX) {
-    g_heap_allocations = 0;
-    g_failing_heap_allocation = failing_allocation;
-    g_watching_heap = true;
-  }
-  ~HeapAllocationWatch() { g_watching_heap = false; }
-  size_t allocations() const { return g_heap_allocations; }
-};
-}  // namespace
-
-void* operator new(std::size_t size) {
-  if (g_watching_heap && g_heap_allocations++ == g_failing_heap_allocation) {
-    throw std::bad_alloc();
-  }
-  if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
-    return ptr;
-  }
-  throw std::bad_alloc();
-}
-void operator delete(void* ptr) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 // ============================================================================
 // ScalarKey tests
@@ -253,136 +214,6 @@ TEST_F(ScalarDeviceMemoryCacheTest, DifferentPaddedPatternsGetDifferentVAs) {
   EXPECT_EQ(cache_->Size(), 2);
 }
 
-TEST_F(ScalarDeviceMemoryCacheTest, OnReserveRunsOnlyOnAMiss) {
-  int64_t val = 4120;
-  auto key = MakeKey(&val, sizeof(val));
-  std::vector<void*> reserved;
-  auto record = [&](void* va) { reserved.push_back(va); };
-
-  auto [va1, new1] = cache_->GetOrReserveVA(key, sizeof(val), record);
-  auto [va2, new2] = cache_->GetOrReserveVA(key, sizeof(val), record);
-
-  EXPECT_TRUE(new1);
-  EXPECT_FALSE(new2);
-  EXPECT_EQ(va1, va2);
-  EXPECT_EQ(reserved, std::vector<void*>{va1});
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, OnReserveFinishesBeforeAnotherCallerGetsTheVA) {
-  // The first caller's on_reserve waits for a second caller of the same value. The second
-  // caller must not get the VA until on_reserve returns.
-  int64_t val = 4121;
-  auto key = MakeKey(&val, sizeof(val));
-  std::promise<void> in_reserve;
-  std::promise<void> second_done;
-  auto second_done_future = second_done.get_future();
-  bool second_done_during_reserve = true;
-  std::pair<void*, bool> first{}, second{};
-
-  std::thread first_caller([&] {
-    first = cache_->GetOrReserveVA(key, sizeof(val), [&](void*) {
-      in_reserve.set_value();
-      second_done_during_reserve =
-          second_done_future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
-    });
-  });
-  in_reserve.get_future().wait();
-  std::thread second_caller([&] {
-    second = cache_->GetOrReserveVA(key, sizeof(val));
-    second_done.set_value();
-  });
-  first_caller.join();
-  second_caller.join();
-
-  EXPECT_FALSE(second_done_during_reserve);
-  EXPECT_TRUE(first.second);
-  EXPECT_FALSE(second.second);
-  EXPECT_EQ(first.first, second.first);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, OnReserveThatThrowsRecordsNothing) {
-  int64_t val = 4122;
-  auto key = MakeKey(&val, sizeof(val));
-  EXPECT_THROW(
-      cache_->GetOrReserveVA(key, sizeof(val),
-                             [](void*) { throw std::runtime_error("registration failed"); }),
-      std::runtime_error);
-  EXPECT_EQ(cache_->Size(), 0);
-
-  // The next caller reserves the value again.
-  int calls = 0;
-  auto [va, is_new] = cache_->GetOrReserveVA(key, sizeof(val), [&](void*) { ++calls; });
-  EXPECT_TRUE(is_new);
-  EXPECT_NE(va, nullptr);
-  EXPECT_EQ(calls, 1);
-  EXPECT_EQ(cache_->Size(), 1);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, AHitAllocatesNothing) {
-  // Eager dispatch looks up every scalar argument, so a hit must not allocate. The callback
-  // captures three references, as the allocator's does: more than a std::function keeps inline.
-  int64_t val = 4123;
-  auto key = MakeKey(&val, sizeof(val));
-  void *a = nullptr, *b = nullptr, *c = nullptr;
-  auto on_reserve = [&a, &b, &c](void* va) { a = b = c = va; };
-  static_assert(sizeof(on_reserve) > 2 * sizeof(void*));
-  auto [va, is_new] = cache_->GetOrReserveVA(key, sizeof(val), on_reserve);
-  ASSERT_TRUE(is_new);
-
-  std::pair<void*, bool> hit{};
-  size_t allocations = 0;
-  {
-    HeapAllocationWatch watch;
-    hit = cache_->GetOrReserveVA(key, sizeof(val), on_reserve);
-    allocations = watch.allocations();
-  }
-  EXPECT_EQ(allocations, 0u);
-  EXPECT_FALSE(hit.second);
-  EXPECT_EQ(hit.first, va);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration) {
-  // Fail each heap allocation of a miss in turn. A miss that throws must not have run
-  // on_reserve to completion: the caller cannot undo a registration that it never learns of.
-  // Each try is a first use: a new cache on a device that has no stats yet.
-  static int next_cold_device = 64;
-  auto& registry = at::neuron::metrics::DeviceMemoryStatsRegistry::Instance();
-  int64_t val = 4125;
-  auto key = MakeKey(&val, sizeof(val));
-  void* registered = nullptr;
-  auto register_va = [&](void* va) { registered = va; };
-  size_t failing = 0;
-  for (;; ++failing) {
-    ASSERT_LT(failing, 16u) << "a miss should finish within 16 allocations";
-    const int device = next_cold_device++;
-    ScalarDeviceMemoryCache cache(device);
-    registered = nullptr;
-    std::pair<void*, bool> result{};
-    bool threw = false;
-    {
-      HeapAllocationWatch watch(failing);
-      try {
-        result = cache.GetOrReserveVA(key, sizeof(val), register_va);
-      } catch (const std::bad_alloc&) {
-        threw = true;
-      }
-    }
-    if (!threw) {
-      EXPECT_TRUE(result.second);
-      EXPECT_EQ(registered, result.first);
-      EXPECT_EQ(cache.Size(), 1u);
-      const auto stats = registry.GetMemoryStats(device);
-      EXPECT_EQ(stats.num_scalar_cache_misses, 1);
-      EXPECT_EQ(stats.scalar_cache_size, 1);
-      EXPECT_EQ(stats.num_scalar_cache_hits, 0);
-      break;
-    }
-    EXPECT_EQ(registered, nullptr) << "allocation " << failing << " failed after on_reserve";
-    EXPECT_EQ(cache.Size(), 0u) << "allocation " << failing;
-  }
-  EXPECT_GT(failing, 0u) << "the miss made no allocation to fail";
-}
-
 // ============================================================================
 // BindSlot — worker-side slot packing
 // ============================================================================
@@ -456,54 +287,6 @@ TEST_F(ScalarDeviceMemoryCacheTest, ClearKeepsSlotsWhileATensorIsLive) {
   cache_->Clear();
   EXPECT_EQ(cache_->Size(), 0);
   EXPECT_EQ(cache_->PageCount(), 0);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, ClearIfUnusedSinceFreesACacheUnusedSinceTheMark) {
-  int32_t val = 8;
-  cache_->GetOrReserveVA(MakeKey(&val, sizeof(val)), sizeof(val));
-  cache_->BindSlot();
-  cache_->RetainTensor();
-  cache_->ReleaseTensor();  // a use that ended before the mark
-
-  auto mark = cache_->MarkForClear();
-  ASSERT_TRUE(mark.has_value());
-  cache_->ClearIfUnusedSince(mark);
-  EXPECT_EQ(cache_->Size(), 0);
-  EXPECT_EQ(cache_->PageCount(), 0);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, ClearIfUnusedSinceKeepsACacheUsedAfterTheMark) {
-  // A use that starts after the mark (during the drain) can have queued an operation that
-  // reads a slot, and dropped its tensor before the drain ends.
-  int32_t val = 9;
-  auto key = MakeKey(&val, sizeof(val));
-  cache_->GetOrReserveVA(key, sizeof(val));
-  cache_->BindSlot();
-
-  auto mark = cache_->MarkForClear();
-  ASSERT_TRUE(mark.has_value());
-  cache_->RetainTensor();
-  cache_->GetOrReserveVA(key, sizeof(val));
-  cache_->ReleaseTensor();
-  cache_->ClearIfUnusedSince(mark);
-  EXPECT_EQ(cache_->Size(), 1);
-  EXPECT_EQ(cache_->PageCount(), 1);
-
-  // A later drain with no use during it frees the cache.
-  cache_->ClearIfUnusedSince(cache_->MarkForClear());
-  EXPECT_EQ(cache_->Size(), 0);
-  EXPECT_EQ(cache_->PageCount(), 0);
-}
-
-TEST_F(ScalarDeviceMemoryCacheTest, MarkForClearIsEmptyWhileAUseIsLive) {
-  int32_t val = 10;
-  cache_->GetOrReserveVA(MakeKey(&val, sizeof(val)), sizeof(val));
-  cache_->RetainTensor();
-  auto mark = cache_->MarkForClear();
-  EXPECT_FALSE(mark.has_value());
-  cache_->ReleaseTensor();
-  cache_->ClearIfUnusedSince(mark);
-  EXPECT_EQ(cache_->Size(), 1);
 }
 
 TEST_F(ScalarDeviceMemoryCacheTest, CanReuseAfterClear) {

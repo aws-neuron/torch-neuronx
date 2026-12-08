@@ -662,10 +662,9 @@ void RecordMerge(int device_id);
 // Scalar device memory cache counters. Called by ScalarDeviceMemoryCache.
 // A hit reuses an existing slot; a miss allocates a new slot (and increments
 // the live size). RecordScalarCacheClear zeroes the live size when the cache
-// is drained. A miss takes the stats from GetDeviceStats(), which can allocate on the first
-// use of a device: the cache gets them before it registers the VA.
+// is drained.
 void RecordScalarCacheHit(int device_id);
-void RecordScalarCacheMiss(DeviceMemoryStats& stats) noexcept;
+void RecordScalarCacheMiss(int device_id);
 void RecordScalarCacheClear(int device_id);
 
 /**

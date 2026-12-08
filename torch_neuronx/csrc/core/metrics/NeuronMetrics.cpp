@@ -538,7 +538,8 @@ void RecordScalarCacheHit(int device_id) {
   stats.num_scalar_cache_hits.fetch_add(1, std::memory_order_relaxed);
 }
 
-void RecordScalarCacheMiss(DeviceMemoryStats& stats) noexcept {
+void RecordScalarCacheMiss(int device_id) {
+  auto& stats = DeviceMemoryStatsRegistry::Instance().GetDeviceStats(device_id);
   stats.num_scalar_cache_misses.fetch_add(1, std::memory_order_relaxed);
   stats.scalar_cache_size.fetch_add(1, std::memory_order_relaxed);
 }

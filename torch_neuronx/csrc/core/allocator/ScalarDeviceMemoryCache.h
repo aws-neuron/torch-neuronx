@@ -1,7 +1,5 @@
 #pragma once
 
-#include <c10/util/FunctionRef.h>
-
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -9,7 +7,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -79,14 +76,9 @@ class ScalarDeviceMemoryCache {
   // records hit/miss metrics. `data_size` (<= kSlotSize) is the caller's scalar
   // width; the reservation is always a full slot, because a wider dtype can
   // alias the same entry.
-  // `on_reserve` runs on a miss, under mutex_, as the last step that can fail: another
-  // caller cannot get the VA before it returns. It must not call into this cache.
-  // If it throws, the VA is unmapped and not recorded. A function_ref does not allocate,
-  // so a hit costs no heap allocation.
   // @return {shared placeholder VA, is_new} — is_new true iff this call reserved
   //         it (caller must then submit the kAlloc + kWrite for the value).
-  std::pair<void*, bool> GetOrReserveVA(const ScalarKey& key, size_t data_size,
-                                        c10::function_ref<void(void*)> on_reserve = nullptr);
+  std::pair<void*, bool> GetOrReserveVA(const ScalarKey& key, size_t data_size);
 
   // Worker thread. Pack a fresh 16-byte NRT slice from a shared page (allocating
   // a new page when the current one is full). Called once per unique value from
@@ -94,8 +86,8 @@ class ScalarDeviceMemoryCache {
   // Returns the slice; it stays valid until Clear.
   nrt_tensor_t* BindSlot();
 
-  // Count a use of the cache: a tensor that aliases a cached slot, or a caller that is
-  // about to make one. Clear() keeps the cache while any use is live. Any thread.
+  // Count a tensor that aliases a cached slot. Clear() keeps the cache while
+  // any such tensor is alive. Any thread.
   void RetainTensor();
   void ReleaseTensor();
   size_t LiveTensorCount() const;
@@ -107,17 +99,6 @@ class ScalarDeviceMemoryCache {
   // no-op while LiveTensorCount() > 0.
   void Clear();
 
-  // A queued operation keeps only a slot's address. A use that starts while emptyCache()
-  // drains the streams can queue one on a stream that the drain has already passed, and
-  // drop its tensor before the drain ends. So take a mark before the drain and clear with
-  // it after:
-  //   auto mark = cache.MarkForClear();  // before the drain
-  //   ...                                // synchronize every stream
-  //   cache.ClearIfUnusedSince(mark);    // as Clear(), unless a use started after the mark
-  // The mark is empty while a use is live: that use can still queue such an operation.
-  std::optional<uint64_t> MarkForClear() const;
-  void ClearIfUnusedSince(std::optional<uint64_t> mark);
-
   // Number of unique scalars currently cached.
   size_t Size() const;
 
@@ -128,7 +109,6 @@ class ScalarDeviceMemoryCache {
 
  private:
   ScalarPage* AllocatePage();
-  void ClearLocked();
 
   int device_id_;
   mutable std::mutex mutex_;
@@ -136,8 +116,6 @@ class ScalarDeviceMemoryCache {
   // Live tensors aliasing a cached slot. Atomic, not guarded by mutex_: the
   // tensor deleter must not block on a Clear() in progress.
   std::atomic<size_t> live_tensors_{0};
-  // Uses started (RetainTensor calls). Never decreases.
-  std::atomic<uint64_t> uses_started_{0};
 
   // Dedup index: value -> shared placeholder VA.
   std::unordered_map<ScalarKey, void*, ScalarKeyHash> key_to_va_;

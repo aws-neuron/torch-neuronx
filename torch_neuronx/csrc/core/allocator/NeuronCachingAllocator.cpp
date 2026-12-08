@@ -6,7 +6,6 @@
 #include <c10/core/DeviceType.h>
 #include <c10/core/ScalarTypeToTypeMeta.h>
 #include <c10/core/TensorImpl.h>
-#include <c10/util/ScopeExit.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <torch_neuronx/csrc/c10/neuron/NeuronEvent.h>
@@ -75,11 +74,8 @@ struct AllocatorRegistry {
     std::shared_ptr<at::neuron::EventImpl> alloc_event;           // Event recorded after AllocBind
     bool is_scalar = false;                                       // Scalar allocation flag
     // Scalar path only: slot in the ScalarDeviceMemoryCache (nullptr until
-    // bound). The cache owns the lifetime, so this is a borrowed handle. The worker
-    // stores it once in AllocBind. findTensor() and getTensorFromContext() read it
-    // without a lock on any thread, for example for .item(). Release and acquire
-    // order the handle after the slice that BindSlot() creates.
-    std::atomic<nrt_tensor_t*> scalar_slice{nullptr};
+    // bound). The cache owns the lifetime, so this is a borrowed handle.
+    nrt_tensor_t* scalar_slice = nullptr;
     // Scalar path only: FIFOs that queued a bind and a value write for this slot.
     std::vector<at::neuron::StreamImpl*> scalar_writers;
     std::mutex scalar_writers_mutex;
@@ -375,18 +371,11 @@ c10::Allocator* get() { return getAllocator(); }
 
 void emptyCache() {
   int device_count = c10_neuron::device_count();
-  // Mark each scalar cache before the drain: the drain waits on one stream at a time, and a
-  // use that starts meanwhile can queue an operation on a stream already drained. Such a use
-  // keeps its cache until a later emptyCache().
-  std::vector<std::optional<uint64_t>> scalar_marks(device_count);
-  for (int i = 0; i < device_count; ++i) {
-    scalar_marks[i] = GetScalarCache(i).MarkForClear();
-  }
   for (int i = 0; i < device_count; ++i) {
     at::neuron::synchronize(i);
   }
   for (int i = 0; i < device_count; ++i) {
-    GetScalarCache(i).ClearIfUnusedSince(scalar_marks[i]);
+    GetScalarCache(i).Clear();
     GetSegmentPool(i).EmptyCache();
   }
 }
@@ -423,7 +412,7 @@ nrt_tensor_t* findTensor(void* ptr) {
   auto* info = AllocatorRegistry::getInstance().find(ptr);
   if (!info) return nullptr;
   // Scalar-cache path: use the cache slot.
-  if (info->is_scalar) return info->scalar_slice.load(std::memory_order_acquire);
+  if (info->is_scalar) return info->scalar_slice;
   // Segment-pool path: use block's NRT slice directly
   return info->block ? info->block->nrt_slice : nullptr;
 }
@@ -440,9 +429,8 @@ nrt_tensor_t* getTensorFromContext(void* ctx) {
   TORCH_CHECK(ctx != nullptr, "NeuronAllocator: Context is nullptr");
   auto* info = static_cast<AllocationInfo*>(ctx);
   if (info->is_scalar) {
-    nrt_tensor_t* slice = info->scalar_slice.load(std::memory_order_acquire);
-    EXECUTION_RUNTIME_CHECK(slice, "NeuronAllocator: scalar not bound in context");
-    return slice;
+    EXECUTION_RUNTIME_CHECK(info->scalar_slice, "NeuronAllocator: scalar not bound in context");
+    return info->scalar_slice;
   }
   EXECUTION_RUNTIME_CHECK(info->block && info->block->nrt_slice,
                           "NeuronAllocator: tensor not bound in context");
@@ -521,22 +509,16 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   c10_neuron::ScalarKey key{};
   std::memcpy(key.bits.data(), host_data, data_size);
 
-  // Count this use before the lookup, so that emptyCache() keeps the cache if the use starts
-  // during its drain (see MarkForClear). The tensor's deleter drops the count; until the tensor
-  // exists, the guard drops it.
+  // Get VA for scalar
   auto& cache = GetScalarCache(device_id);
-  cache.RetainTensor();
-  auto release_use = c10::make_scope_exit([&] { cache.ReleaseTensor(); });
+  auto [ptr, is_new] = cache.GetOrReserveVA(key, data_size);
 
-  // Get VA for scalar. Register a new VA before the cache publishes it, so a caller on another
-  // thread that gets the VA also finds its registry entry. The cache lock is taken before the
-  // registry lock here, as in Clear().
   auto& registry = AllocatorRegistry::getInstance();
   auto stream = at::neuron::getCurrentNeuronStream(device_id);
-  auto register_va = [&](void* va) {
-    registry.add(va, nullptr, kSlotSize, device_id, stream)->is_scalar = true;
-  };
-  void* ptr = cache.GetOrReserveVA(key, data_size, register_va).first;
+  if (is_new) {
+    auto* new_info = registry.add(ptr, nullptr, kSlotSize, device_id, stream);
+    new_info->is_scalar = true;
+  }
 
   // Build a 0-dim tensor aliasing the shared scalar VA. The deleter frees
   // nothing: the VA and the slot are shared across every tensor with this value
@@ -579,6 +561,7 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
       writers.push_back(fifo);
     }
   }
+  cache.RetainTensor();
   c10::DataPtr data_ptr(
       ptr, /*ctx=*/info,
       /*deleter=*/
@@ -591,7 +574,6 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
         }
       },
       c10::Device(c10::DeviceType::PrivateUse1, device_id));
-  release_use.release();
   auto storage = c10::Storage(c10::Storage::use_byte_size_t(), data_size, std::move(data_ptr),
                               /*allocator=*/nullptr, /*resizable=*/false);
   auto tensor = at::detail::make_tensor<at::TensorImpl>(
@@ -628,9 +610,9 @@ void AllocBind(void* ptr, size_t size, int device_id) {
     // Each FIFO queues a bind for the slot. Only the first bind allocates, so every write
     // targets the same slice.
     std::lock_guard<std::mutex> lock(info->recorded_streams_mutex);
-    if (info->scalar_slice.load(std::memory_order_relaxed)) return;
+    if (info->scalar_slice) return;
     // Allocate slot. The value is written by the kWrite (see createCachedScalarTensor).
-    info->scalar_slice.store(GetScalarCache(device_id).BindSlot(), std::memory_order_release);
+    info->scalar_slice = GetScalarCache(device_id).BindSlot();
     return;
   }
 

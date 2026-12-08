@@ -26,8 +26,8 @@ ScalarDeviceMemoryCache::~ScalarDeviceMemoryCache() {
   Clear();
 }
 
-std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
-    const ScalarKey& key, size_t data_size, c10::function_ref<void(void*)> on_reserve) {
+std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(const ScalarKey& key,
+                                                               size_t data_size) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = key_to_va_.find(key);
@@ -40,40 +40,18 @@ std::pair<void*, bool> ScalarDeviceMemoryCache::GetOrReserveVA(
                           data_size, " exceeds the slot size ", kSlotSize,
                           ". Use the standard allocation path.");
 
-  // Get the stats before the registration: the first miss on a device allocates them.
-  auto& stats =
-      at::neuron::metrics::DeviceMemoryStatsRegistry::Instance().GetDeviceStats(device_id_);
-
-  // Insert the key first, so that a failed insert (std::bad_alloc) leaves nothing to undo.
-  // No other caller sees the entry before mutex_ is released, and a failed step below erases it.
-  it = key_to_va_.emplace(key, nullptr).first;
-
   // Reserve a placeholder VA for this value. PROT_NONE: it's an address handle
   // (the AllocatorRegistry key + tensor data_ptr), never dereferenced on host.
   // Reserve a full slot, not data_size: a wider dtype can alias this entry and
   // Clear() munmaps kSlotSize.
   void* va =
       mmap(nullptr, kSlotSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (va == MAP_FAILED) {
-    const int mmap_errno = errno;
-    key_to_va_.erase(it);
-    EXECUTION_RUNTIME_CHECK(false, "ScalarDeviceMemoryCache: mmap failed for placeholder VA, size=",
-                            kSlotSize, ": ", strerror(mmap_errno));
-  }
+  EXECUTION_RUNTIME_CHECK(
+      va != MAP_FAILED, "ScalarDeviceMemoryCache: mmap failed for placeholder VA, size=", kSlotSize,
+      ": ", strerror(errno));
 
-  // Let the caller set up the VA (its allocator registry entry) before another caller can
-  // find it. Nothing after this can fail, so a registration is never left behind.
-  if (on_reserve) {
-    try {
-      on_reserve(va);
-    } catch (...) {
-      key_to_va_.erase(it);
-      munmap(va, kSlotSize);
-      throw;
-    }
-  }
-  it->second = va;
-  at::neuron::metrics::RecordScalarCacheMiss(stats);
+  key_to_va_.emplace(key, va);
+  at::neuron::metrics::RecordScalarCacheMiss(device_id_);
   return {va, /*is_new=*/true};
 }
 
@@ -98,10 +76,7 @@ nrt_tensor_t* ScalarDeviceMemoryCache::BindSlot() {
 }
 
 void ScalarDeviceMemoryCache::RetainTensor() {
-  // Count the live use before the start. MarkForClear() reads them in the other order, so
-  // a mark either sees this use live or does not count its start.
-  live_tensors_.fetch_add(1);
-  uses_started_.fetch_add(1);
+  live_tensors_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ScalarDeviceMemoryCache::ReleaseTensor() {
@@ -119,31 +94,7 @@ void ScalarDeviceMemoryCache::Clear() {
   if (live_tensors_.load(std::memory_order_acquire) > 0) {
     return;
   }
-  ClearLocked();
-}
 
-std::optional<uint64_t> ScalarDeviceMemoryCache::MarkForClear() const {
-  const uint64_t started = uses_started_.load();
-  if (live_tensors_.load() > 0) {
-    return std::nullopt;
-  }
-  return started;
-}
-
-void ScalarDeviceMemoryCache::ClearIfUnusedSince(std::optional<uint64_t> mark) {
-  if (!mark) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-  // A use that started after the mark can have queued an operation that reads a slot on a
-  // stream that the drain had passed. Keep the cache for a later emptyCache().
-  if (uses_started_.load() != *mark || live_tensors_.load() > 0) {
-    return;
-  }
-  ClearLocked();
-}
-
-void ScalarDeviceMemoryCache::ClearLocked() {
   // Drop each shared placeholder VA's registry entry, then munmap it.
   for (auto& [key, va] : key_to_va_) {
     NeuronCachingAllocator::remove(va);
