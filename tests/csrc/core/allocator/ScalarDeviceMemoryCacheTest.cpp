@@ -294,8 +294,8 @@ TEST_F(ScalarDeviceMemoryCacheTest, AHitAllocatesNothing) {
 
 TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration) {
   // Fail each heap allocation of a miss in turn, the registration's included. A miss that throws
-  // must leave no registry entry and no cache entry, and the next caller reserves the value
-  // again. Each try is a first use: a new cache on a device that has no stats yet.
+  // must leave no registry entry and no cache entry. The next caller reserves the value again
+  // and counts one miss. Each try is a first use: a new cache on a device that has no stats yet.
   static int next_cold_device = 64;
   auto& registry = at::neuron::metrics::DeviceMemoryStatsRegistry::Instance();
   int64_t val = 4125;
@@ -332,6 +332,10 @@ TEST_F(ScalarDeviceMemoryCacheTest, AFailedAllocationOnAMissLeavesNoRegistration
     EXPECT_TRUE(retry.second) << "allocation " << failing;
     EXPECT_EQ(NeuronCachingAllocator::RegisteredAllocationCountForTesting(device), 1u)
         << "allocation " << failing;
+    const auto stats = registry.GetMemoryStats(device);
+    EXPECT_EQ(stats.num_scalar_cache_misses, 1) << "allocation " << failing;
+    EXPECT_EQ(stats.scalar_cache_size, 1) << "allocation " << failing;
+    EXPECT_EQ(stats.num_scalar_cache_hits, 0) << "allocation " << failing;
   }
   EXPECT_GT(failing, 0u) << "the miss made no allocation to fail";
 }

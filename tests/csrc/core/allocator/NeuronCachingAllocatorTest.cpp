@@ -678,9 +678,13 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   std::promise<void> user_stream_blocked, release_user_stream, drain_joined;
   auto release_user_stream_future = release_user_stream.get_future().share();
   auto drain_joined_future = drain_joined.get_future().share();
+  // A blocker that stops its wait early lets the drain end before the use below, and then
+  // the test passes without the fix.
+  std::atomic<bool> user_stream_released{false};
   submitHostOperation(user_stream, [&] {
     user_stream_blocked.set_value();
-    release_user_stream_future.wait_for(std::chrono::seconds(10));
+    user_stream_released = release_user_stream_future.wait_for(std::chrono::seconds(10)) ==
+                           std::future_status::ready;
   });
   if (user_stream_blocked.get_future().wait_for(std::chrono::seconds(10)) !=
       std::future_status::ready) {
@@ -729,6 +733,8 @@ TEST_F(NeuronCachingAllocatorTest, EmptyCacheKeepsASlotThatAnOperationQueuedDuri
   syncDevice();
 
   ASSERT_TRUE(default_stream_drained) << "emptyCache() did not drain the default stream in 10 s";
+  ASSERT_TRUE(user_stream_released)
+      << "the blocking operation on the user stream timed out before the test released it";
   ASSERT_TRUE(drain_waited) << "emptyCache() returned while the user stream was blocked";
   ASSERT_NE(va, nullptr);
   ASSERT_TRUE(read_after_drain) << "the reader ran before emptyCache() returned";
