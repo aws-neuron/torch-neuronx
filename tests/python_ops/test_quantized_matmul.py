@@ -13,7 +13,12 @@ from torch.testing._internal.common_quantization import (
     _group_quantize_tensor_symmetric,
 )
 
-from tests.utils.neuron_test_utils import assert_op_runs_on_neuron, track_neuron_ops
+from tests.utils.neuron_test_utils import (
+    assert_op_runs_on_neuron,
+    force_cold_hlo_cache,
+    track_neuron_ops,
+)
+from torch_neuronx import _quantized_matmul as quantized_matmul
 from torch_neuronx.neuron_dynamo_backend import decompositions
 
 Q_GROUP = 32
@@ -259,9 +264,50 @@ INVALID_INPUTS = {
     "dyn_mm_packed_wrong_size": (
         torch._dyn_quant_matmul_4bit,
         lambda: (torch.rand(4, 32), _dyn_packed()[:100], Q_GROUP, 32, 16),
-        r"expect packed_weights to be 1D with 272 elements \(288 with bias\)",
+        # With KleidiAI, the CPU pack in _dyn_packed has the KleidiAI layout.
+        r"expect packed_weights to be 1D with 448 elements \(the KleidiAI layout\)"
+        if torch.backends.kleidiai.is_available()
+        else r"expect packed_weights to be 1D with 272 elements \(288 with bias\)",
+    ),
+    "dyn_mm_kleidiai_wrong_size": (
+        torch._dyn_quant_matmul_4bit,
+        lambda: (torch.rand(4, 32), _rand_u8(272), Q_GROUP, 32, 16),
+        r"expect packed_weights to be 1D with 448 elements \(the KleidiAI layout\)",
+    ),
+    "dyn_mm_packed_int32": (
+        torch._dyn_quant_matmul_4bit,
+        lambda: (torch.rand(4, 32), torch.zeros(448, dtype=torch.int32), Q_GROUP, 32, 16),
+        r"expect packed_weights to be float32, or uint8 in the KleidiAI layout",
+    ),
+    "dyn_mm_kleidiai_block_size": (
+        torch._dyn_quant_matmul_4bit,
+        lambda: (torch.rand(4, 64), _rand_u8(512), 16, 64, 16),
+        r"Group size should be multiple of 32, in_features \[64\]. Provided 16",
     ),
 }
+
+# (n, k, block_size, scale dtype, with bias). K = 4096 and block_size = 128 is a common
+# LLM linear layer shape.
+_KLEIDIAI_CASES = [
+    (13, 96, 32, torch.bfloat16, True),
+    (13, 40, 40, torch.float32, True),
+    (13, 4096, 128, torch.bfloat16, False),
+]
+
+
+def _fixed_dyn_inputs(n, k, block_size, scale_dtype, with_bias):
+    """Fixed dyn_quant pack inputs."""
+    w = (torch.arange(n * k // 2) * 37 % 256).to(torch.uint8)
+    sz = ((torch.arange(n * k // block_size) % 7 + 1) * 0.01).reshape(n, -1).to(scale_dtype)
+    bias = torch.arange(n, dtype=torch.float32) * 0.5 - 2 if with_bias else None
+    return w, sz, bias
+
+
+def _dyn_reference_weight(w, sz, block_size, n, k):
+    """The weight that a dyn_quant pack holds: (q - 8) * scale, even k in the low nibble."""
+    q = torch.stack([w & 0xF, w >> 4], dim=-1).reshape(n, k).to(torch.float32) - 8
+    return (q.reshape(n, -1, block_size) * sz.float().reshape(n, -1, 1)).reshape(n, k)
+
 
 _DECOMPOSITIONS = {
     torch._weight_int8pack_mm: decompositions._weight_int8pack_mm_decomposition,
@@ -292,20 +338,76 @@ class TestInputValidation:
         with pytest.raises(RuntimeError, match=msg):
             _DECOMPOSITIONS[op](*make_args())
 
-    def test_kleidiai_pack_layout_rejected(self, monkeypatch):
-        """With KleidiAI the meta kernel emits a uint8 blob Neuron does not
-        produce. Reject it rather than disagree with the meta kernel."""
-        monkeypatch.setattr(torch.backends.kleidiai, "is_available", lambda: True)
-        k, n = 64, 16
-        w, sz = _rand_u8(n * k // 2), torch.rand(n, k // Q_GROUP, dtype=torch.bfloat16)
-        with pytest.raises(NotImplementedError, match="KleidiAI packed layout"):
-            torch._dyn_quant_pack_4bit_weight(w.to("neuron"), sz.to("neuron"), None, Q_GROUP, k, n)
 
-    def test_kleidiai_packed_weights_rejected(self):
-        """A KleidiAI uint8 pack made on an aarch64 host cannot be decoded here."""
-        k, n = 32, 16
-        blob = _rand_u8(n * k // 2 + n * k // Q_GROUP)
-        with pytest.raises(NotImplementedError, match="KleidiAI packed layout"):
-            torch._dyn_quant_matmul_4bit(
-                torch.rand(4, k).to("neuron"), blob.to("neuron"), Q_GROUP, k, n
+class TestKleidiAILayout:
+    @pytest.mark.parametrize("n,k,block_size,scale_dtype,with_bias", _KLEIDIAI_CASES)
+    def test_pack_matches_cpu_math(self, monkeypatch, n, k, block_size, scale_dtype, with_bias):
+        """With KleidiAI, the Neuron pack gives the same bytes as the same math on CPU
+        tensors, so the device runs the math as written. The test forces KleidiAI, so it
+        runs on any host. test_pack_matches_cpu_kleidiai_kernel compares the bytes with the
+        CPU kernel on a KleidiAI host."""
+        force_cold_hlo_cache(monkeypatch)
+        monkeypatch.setattr(torch.backends.kleidiai, "is_available", lambda: True)
+        w, sz, bias = _fixed_dyn_inputs(n, k, block_size, scale_dtype, with_bias)
+        dev = lambda t: None if t is None else t.to("neuron")  # noqa: E731
+        with track_neuron_ops():
+            packed = torch._dyn_quant_pack_4bit_weight(dev(w), dev(sz), dev(bias), block_size, k, n)
+            assert_op_runs_on_neuron("aten::_dyn_quant_pack_4bit_weight")
+        expected = quantized_matmul.dyn_quant_pack_4bit_weight(w, sz, bias, block_size, k, n)
+        assert packed.dtype == expected.dtype == torch.uint8
+        assert torch.equal(packed.cpu(), expected)
+        a = torch.rand(5, k)
+        res = torch._dyn_quant_matmul_4bit(a.to("neuron"), packed, block_size, k, n)
+        ref = a @ _dyn_reference_weight(w, sz, block_size, n, k).t() + (0 if bias is None else bias)
+        torch.testing.assert_close(res.cpu(), ref, rtol=2e-2, atol=2e-2)
+
+    @pytest.mark.skipif(
+        not torch.backends.kleidiai.is_available(), reason="needs the CPU KleidiAI kernels"
+    )
+    @pytest.mark.parametrize("n,k,block_size,scale_dtype,with_bias", _KLEIDIAI_CASES)
+    def test_pack_matches_cpu_kleidiai_kernel(self, n, k, block_size, scale_dtype, with_bias):
+        """On a KleidiAI host, the Neuron pack gives the bytes of the CPU kernel."""
+        w, sz, bias = _fixed_dyn_inputs(n, k, block_size, scale_dtype, with_bias)
+        dev = lambda t: None if t is None else t.to("neuron")  # noqa: E731
+        with track_neuron_ops():
+            packed = torch._dyn_quant_pack_4bit_weight(dev(w), dev(sz), dev(bias), block_size, k, n)
+            assert_op_runs_on_neuron("aten::_dyn_quant_pack_4bit_weight")
+        expected = torch._dyn_quant_pack_4bit_weight(w, sz, bias, block_size, k, n)
+        assert packed.dtype == expected.dtype == torch.uint8
+        assert torch.equal(packed.cpu(), expected)
+
+    def test_float64_channelwise_scales_use_float32_layout(self, monkeypatch):
+        """Float64 channelwise scales select the float32 layout, as on CPU. Eager converts
+        the scales to float32 before the lowering. The test forces KleidiAI, so it runs on
+        any host."""
+        force_cold_hlo_cache(monkeypatch)
+        monkeypatch.setattr(torch.backends.kleidiai, "is_available", lambda: True)
+        n, k = 13, 40
+        w, sz, bias = _fixed_dyn_inputs(n, k, k, torch.float64, True)
+        with track_neuron_ops():
+            packed = torch._dyn_quant_pack_4bit_weight(
+                w.to("neuron"), sz.to("neuron"), bias.to("neuron"), k, k, n
             )
+            assert_op_runs_on_neuron("aten::_dyn_quant_pack_4bit_weight")
+        expected = torch._dyn_quant_pack_4bit_weight(w, sz, bias, k, k, n)
+        assert packed.dtype == expected.dtype == torch.float32
+        assert torch.equal(packed.cpu(), expected)
+        a = torch.rand(5, k)
+        res = torch._dyn_quant_matmul_4bit(a.to("neuron"), packed, k, k, n)
+        ref = a @ _dyn_reference_weight(w, sz, k, n, k).t() + bias
+        torch.testing.assert_close(res.cpu(), ref, rtol=2e-2, atol=2e-2)
+
+    @pytest.mark.parametrize("n,k,block_size,scale_dtype,with_bias", _KLEIDIAI_CASES)
+    def test_cpu_pack_then_neuron_matmul(self, n, k, block_size, scale_dtype, with_bias):
+        """A CPU pack works on Neuron: the KleidiAI layout on an aarch64 host, the
+        float32 layout on other hosts."""
+        w, sz, bias = _fixed_dyn_inputs(n, k, block_size, scale_dtype, with_bias)
+        packed = torch._dyn_quant_pack_4bit_weight(w, sz, bias, block_size, k, n)
+        a = torch.rand(5, k)
+        with track_neuron_ops():
+            res = torch._dyn_quant_matmul_4bit(
+                a.to("neuron"), packed.to("neuron"), block_size, k, n
+            )
+            assert_op_runs_on_neuron("aten::_dyn_quant_matmul_4bit")
+        ref = a @ _dyn_reference_weight(w, sz, block_size, n, k).t() + (0 if bias is None else bias)
+        torch.testing.assert_close(res.cpu(), ref, rtol=2e-2, atol=2e-2)

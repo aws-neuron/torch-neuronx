@@ -2463,7 +2463,7 @@ Terms used in `limitations`:
 |215|torch._weight_int8pack_mm|Y|Native|
 |216|torch._convert_weight_to_int4pack|Y|Native. The packed layout is specific to Neuron, so use the result only with `torch._weight_int4pack_mm` on Neuron|
 |217|torch._weight_int4pack_mm|Y|Native. Requires a weight packed on Neuron by `torch._convert_weight_to_int4pack`|
-|218|torch._dyn_quant_pack_4bit_weight|Y|Native. Uses the CPU reference layout without KleidiAI; KleidiAI-packed weights are not supported|
+|218|torch._dyn_quant_pack_4bit_weight|Y|Native. Uses the layout of the CPU kernel on the host: the CPU reference layout, or the KleidiAI layout on an aarch64 host with KleidiAI. `torch._dyn_quant_matmul_4bit` on Neuron reads both layouts. Round-trip via CPU for the `uint8` weight in eager mode|
 |219|torch._dyn_quant_matmul_4bit|Y|Native. Dequantizes the weight and runs a floating-point matmul; activations are not dynamically quantized|
 |220|torch._scaled_mm|Y|Native for tensorwise and rowwise `float32` scales on the fp8 dtypes that the platform supports. `use_fast_accum=True` is ignored with a warning. MXFP8 on Trn3 supports `float8_e8m0fnu` scales in the unswizzled (M, K/32) and (N, K/32) layout of `F.scaled_mm`. The output must be `bfloat16` or `float32`. K must be divisible by 32. Other K values raise `RuntimeError` before compilation. A padding workaround uses 128, 256, or 512 values when K is at most 512. Larger K values pad to a multiple of 512. For example, K=160 and 224 pad to 256; K=768 and 800 pad to 1024. K=0 with static M and N gives a zero matmul result before bias. Other configurations raise `NotImplementedError`|
 

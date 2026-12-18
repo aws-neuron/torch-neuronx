@@ -2,9 +2,12 @@
 
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
+#include <pthread.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include <chrono>
+#include <new>
+#include <optional>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 
 #include "torch_neuronx/csrc/c10/neuron/NeuronStream.h"
@@ -14,7 +17,81 @@
 namespace torch_neuronx {
 namespace distributed {
 
+namespace {
+
+struct ThreadReleaseGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool stopped = false;
+  int active = 0;
+};
+
+// Leaked on purpose: a watchdog thread can use it during static teardown.
+ThreadReleaseGate& releaseGate() {
+  static auto* gate = [] {
+    auto* created = new ThreadReleaseGate();
+    // A forked child has no watchdog threads, but it copies the count of the releases in
+    // progress. Without a reset, stopThreadReleases() in the child waits for them forever.
+    pthread_atfork([] { releaseGate().mutex.lock(); }, [] { releaseGate().mutex.unlock(); },
+                   [] {
+                     auto& child_gate = releaseGate();
+                     const bool stopped = child_gate.stopped;
+                     // The copied mutex is locked, and no child thread waits on the copied
+                     // condition variable. So make a new gate in place.
+                     new (&child_gate) ThreadReleaseGate();
+                     child_gate.stopped = stopped;
+                   });
+    return created;
+  }();
+  return *gate;
+}
+
+// Marks a tensor release on a watchdog thread. stopThreadReleases() waits for it to end.
+class ThreadReleaseScope {
+ public:
+  ThreadReleaseScope() {
+    auto& gate = releaseGate();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    allowed_ = !gate.stopped;
+    if (allowed_) ++gate.active;
+  }
+  ~ThreadReleaseScope() {
+    if (!allowed_) return;
+    auto& gate = releaseGate();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    if (--gate.active == 0) gate.cv.notify_all();
+  }
+  ThreadReleaseScope(const ThreadReleaseScope&) = delete;
+  ThreadReleaseScope& operator=(const ThreadReleaseScope&) = delete;
+
+  bool allowed() const { return allowed_; }
+
+ private:
+  bool allowed_ = false;
+};
+
+}  // namespace
+
+void NeuronWatchdog::stopThreadReleases() {
+  // A release in progress can wait for the GIL, so do not hold it while waiting.
+  std::optional<pybind11::gil_scoped_release> no_gil;
+  if (Py_IsInitialized() && PyGILState_Check()) no_gil.emplace();
+  auto& gate = releaseGate();
+  std::unique_lock<std::mutex> lock(gate.mutex);
+  gate.stopped = true;
+  gate.cv.wait(lock, [&gate] { return gate.active == 0; });
+}
+
+void NeuronWatchdog::resumeThreadReleasesForTesting() {
+  auto& gate = releaseGate();
+  std::lock_guard<std::mutex> lock(gate.mutex);
+  gate.stopped = false;
+}
+
 NeuronWatchdog::NeuronWatchdog() {
+  // Make the gate before a watchdog thread can use it. A fork while a watchdog thread makes it
+  // would leave the child with a static initialization in progress.
+  releaseGate();
   ShelvesCleanupRegistry::instance().registerCleanup(this, [this]() { cleanupCompletedShelves(); });
 }
 
@@ -213,9 +290,10 @@ void NeuronWatchdog::handleCompletion(c10::intrusive_ptr<NeuronWork>& work) {
 
   // Release the tensors on this thread, so that their memory is free before the
   // next collective. The device does not use them now. Do not hold a watchdog lock
-  // here: a tensor free can take the GIL. During stop() and allocator shutdown,
-  // keep the shelf for cleanupCompletedShelves().
-  if (!terminate_.load(std::memory_order_acquire) &&
+  // here: a tensor free can take the GIL. During stop(), allocator shutdown and
+  // interpreter shutdown, keep the shelf for cleanupCompletedShelves().
+  ThreadReleaseScope release_scope;
+  if (release_scope.allowed() && !terminate_.load(std::memory_order_acquire) &&
       !c10_neuron::NeuronCachingAllocator::IsShuttingDown()) {
     try {
       // The free of a lazy allocation also uses the current stream of the freeing
@@ -223,7 +301,12 @@ void NeuronWatchdog::handleCompletion(c10::intrusive_ptr<NeuronWork>& work) {
       const auto& stream = work->getStream();
       const auto prev_stream = at::neuron::getCurrentNeuronStream(stream.device_index());
       at::neuron::setCurrentNeuronStream(stream);
-      shelf->unstash();
+      try {
+        shelf->unstash();
+      } catch (...) {
+        at::neuron::setCurrentNeuronStream(prev_stream);
+        throw;
+      }
       at::neuron::setCurrentNeuronStream(prev_stream);
       return;
     } catch (const std::exception& e) {

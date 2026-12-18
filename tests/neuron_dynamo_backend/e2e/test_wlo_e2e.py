@@ -24,6 +24,14 @@ import torch.nn as nn
 # Check if neuron device is available
 assert torch.neuron.device_count() > 0, "No neuron devices were discovered."
 
+
+# These tests run on the device. Replace the conftest.py fixture, which sets the compile-only
+# target trn2, so that the NEFF matches the device.
+@pytest.fixture(autouse=True)
+def _compile_only_platform_env():
+    yield
+
+
 # Parent logger of both compile.py (async submit) and cache_artifact.py (lazy sidecar fetch).
 WLO_LOGGER = "torch_neuronx.neuron_dynamo_backend"
 

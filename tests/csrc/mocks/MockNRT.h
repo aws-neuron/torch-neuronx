@@ -98,7 +98,9 @@ class MockNRT {
                nrta_seq_t*));
 
  private:
-  MockNRT() = default;
+  // An unstubbed instance query fails. Otherwise it reports family 0, and GetInstanceType reads
+  // the sysfs of the host.
+  MockNRT() { ON_CALL(*this, nrt_get_instance_info).WillByDefault(::testing::Return(NRT_FAILURE)); }
 };
 
 // Helper class to manage mock session lifecycle

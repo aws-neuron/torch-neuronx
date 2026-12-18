@@ -1136,6 +1136,27 @@ def _assert_dynamic_skipped(op_name):
 # ===============================================================================
 
 _ADAMW_HP = {"lr": 1e-3, "beta1": 0.9, "beta2": 0.999, "weight_decay": 1e-2, "eps": 1e-8}
+_F32_TILE = 128 * 2048  # fp32 elements in one [128, 2048] tile of the size tiers
+
+
+def test_fused_adamw_traced_size_fits_every_numel():
+    """The traced size is never above the element count, and it keeps the tier (CPU only)."""
+    from torch_neuronx.python_ops.torch_mlir.ops.dynamic_kernels.fused_adamw_kernel import (
+        _halves,
+        _tier,
+        _traced_tier,
+        padding_numel,
+        trace_numel,
+    )
+
+    numels = {2 * k * _F32_TILE + d for k in range(1, 20) for d in range(-3, 4)}
+    numels |= {2 * h + d for h in (1, 2, 128, 4096, _F32_TILE) for d in (-1, 0, 1)}
+    for n in sorted(x for x in numels if x >= 2):
+        traced = trace_numel(n, "float32", 2)
+        assert traced <= n, (n, traced)
+        assert _traced_tier(traced, 2) == _tier(max(_halves(n, 2)), "float32"), n
+        pad = padding_numel(traced, "float32", 2)
+        assert trace_numel(pad, "float32", 2) == traced, (n, traced, pad)
 
 
 def _adamw_step(lists):
@@ -1202,7 +1223,12 @@ class TestDynamicNkiFusedAdamw:
 
     # 1001: two small tiles. 3145735: a static tier of six tiles. 5505025: all loop-tier loops.
     # 18087937 and 34078724: tile offsets past 2**24 that fp32 cannot hold exactly.
-    @pytest.mark.parametrize("numel", [1, 1001, 3145735, 5505025, 18087937, 34078724])
+    # 2 * k * tile + 1: the smaller half is one element below the static tier of k + 1 tiles.
+    @pytest.mark.parametrize(
+        "numel",
+        [1, 1001, 3145735, 5505025, 18087937, 34078724]
+        + [2 * k * _F32_TILE + d for k in range(2, 8) for d in (0, 1, 2)],
+    )
     def test_fused_adamw_fp32_matches_default_lowering(self, numel, monkeypatch):
         """fp32 results match the default lowering: bit for bit on trn2, near it on trn3.
 

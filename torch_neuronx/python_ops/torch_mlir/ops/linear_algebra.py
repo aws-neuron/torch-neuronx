@@ -9,7 +9,7 @@ from torch_neuronx.dtype_utils import (
 )
 from torch_neuronx.python_ops.scaled_mm import tensorwise_rowwise_declined
 
-from ..operation_registry import register_aten
+from ..operation_registry import logical_arg_dtype, register_aten
 
 
 def _meta_name(dtype):
@@ -723,7 +723,13 @@ def torch_dyn_quant_pack_4bit_weight(
     weights, scales_zeros, bias, block_size, in_features, out_features
 ):
     return quantized_matmul.dyn_quant_pack_4bit_weight(
-        weights, scales_zeros, bias, block_size, in_features, out_features
+        weights,
+        scales_zeros,
+        bias,
+        block_size,
+        in_features,
+        out_features,
+        scales_dtype=logical_arg_dtype(1, scales_zeros.dtype),
     )
 
 

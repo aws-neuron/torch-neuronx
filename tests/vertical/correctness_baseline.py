@@ -55,9 +55,6 @@ BASELINE_GROUPS: list[Group] = [
             ("aten::acosh.out", "*", "float32", "float32[256,4096], out=float32[256,4096]"),
             ("aten::asinh", "*", "float32", "float32[256,4096]"),
             ("aten::asinh.out", "*", "float32", "float32[256,4096], out=float32[256,4096]"),
-            ("aten::erfinv", "*", "float32", "float32[256,4096]"),
-            ("aten::erfinv.out", "*", "float32", "float32[256,4096], out=float32[256,4096]"),
-            ("aten::erfinv_.default", "compile", "float32", "float32[256,4096]"),
             ("aten::celu", "*", "float32", "float32[256,4096], 1.0"),
             ("aten::exp", "*", "float32", "float32[8192,32064]"),
             ("aten::exp", "*", "float32", "float32[4096,50512]"),
@@ -148,9 +145,22 @@ BASELINE_GROUPS: list[Group] = [
         ),
     ),
     Group(
+        "[accuracy: device transcendental precision] The device kernel of erfinv is less accurate than the CPU kernel. A device with a more accurate kernel passes these cases.",  # noqa: E501
+        (
+            ("aten::erfinv", "*", "float32", "float32[256,4096]"),
+            ("aten::erfinv.out", "*", "float32", "float32[256,4096], out=float32[256,4096]"),
+            ("aten::erfinv_.default", "compile", "float32", "float32[256,4096]"),
+        ),
+        may_pass=True,
+    ),
+    Group(
+        "[accuracy: division remainder] The compiled fmod gives a wrong remainder for some inputs. A device with a more accurate division passes this case.",  # noqa: E501
+        (("aten::fmod.Tensor", "compile", "float32", "float32[256,4096], float32[256,4096]"),),
+        may_pass=True,
+    ),
+    Group(
         "[accuracy: division remainder] The device gives a wrong floor quotient or remainder for some inputs. The compile path also gives a wrong value for a zero divisor.",  # noqa: E501
         (
-            ("aten::fmod.Tensor", "compile", "float32", "float32[256,4096], float32[256,4096]"),
             ("aten::remainder.Scalar", "compile", "float32", "float32[262144], 0.0"),
             (
                 "aten::div_.Tensor_mode",

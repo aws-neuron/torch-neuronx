@@ -2,12 +2,20 @@
 #include <Python.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -473,6 +481,203 @@ TEST_F(NeuronWatchdogTest, TimedOutWorkKeepsShelfUntilCleanup) {
   EXPECT_TRUE(record.waitFreed(0ms));
   EXPECT_EQ(record.thread_id, std::this_thread::get_id());
 
+  watchdog.stop();
+}
+
+// Resume the watchdog thread releases at the end of a test that stops them.
+struct ResumeThreadReleases {
+  ~ResumeThreadReleases() { NeuronWatchdog::resumeThreadReleasesForTesting(); }
+};
+
+// A tensor whose free blocks until unblock(), as a free that waits for the GIL does. Must
+// outlive the watchdog. The destructor unblocks the free, also if an assertion returns early.
+struct BlockingRelease {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool started = false;
+  bool unblocked = false;
+
+  ~BlockingRelease() { unblock(); }
+
+  at::Tensor makeTensor() {
+    static float data[4] = {};
+    return at::from_blob(
+        data, {4},
+        [this](void*) {
+          std::unique_lock<std::mutex> lock(mutex);
+          started = true;
+          cv.notify_all();
+          cv.wait(lock, [this] { return unblocked; });
+        },
+        at::TensorOptions().dtype(at::kFloat));
+  }
+
+  bool waitStarted(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout, [this] { return started; });
+  }
+
+  void unblock() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      unblocked = true;
+    }
+    cv.notify_all();
+  }
+};
+
+TEST_F(NeuronWatchdogTest, StopThreadReleasesKeepsShelfUntilCleanup) {
+  ResumeThreadReleases resume;
+  FreeRecord record;  // Must outlive the watchdog.
+  NeuronWatchdog watchdog;
+  watchdog.start();
+  NeuronWatchdog::stopThreadReleases();
+
+  auto work = createWork();
+  {
+    auto tensor = record.makeTensor();
+    work->stash({tensor});
+  }
+  work->setException(std::make_exception_ptr(std::runtime_error("test")));
+  watchdog.enqueueWork(work);
+
+  // The watchdog moves the shelf to the cleanup list without a release. Clean up until the
+  // shelf is there.
+  bool freed = false;
+  for (int i = 0; i < 200 && !freed; ++i) {
+    watchdog.cleanupCompletedShelves();
+    freed = record.waitFreed(10ms);
+  }
+  ASSERT_TRUE(freed);
+  EXPECT_EQ(record.thread_id, std::this_thread::get_id());
+
+  watchdog.stop();
+}
+
+TEST_F(NeuronWatchdogTest, StopThreadReleasesWaitsForReleaseInProgress) {
+  ResumeThreadReleases resume;
+  BlockingRelease release;
+  NeuronWatchdog watchdog;
+  watchdog.start();
+
+  auto work = createWork();
+  work->stash({release.makeTensor()});
+  work->setException(std::make_exception_ptr(std::runtime_error("test")));
+  watchdog.enqueueWork(work);
+  work.reset();
+  ASSERT_TRUE(release.waitStarted(2000ms));
+
+  std::atomic<bool> stopped{false};
+  std::thread stopper([&] {
+    NeuronWatchdog::stopThreadReleases();
+    stopped = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(stopped.load());
+
+  release.unblock();
+  stopper.join();
+  EXPECT_TRUE(stopped.load());
+
+  watchdog.stop();
+}
+
+TEST_F(NeuronWatchdogTest, StopThreadReleasesLetsReleaseTakeTheGil) {
+  ResumeThreadReleases resume;
+  // This thread holds the GIL, as the Python thread that runs the shutdown hook does.
+  const PyGILState_STATE gil = PyGILState_Ensure();
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool started = false;
+  static float data[4] = {};
+
+  NeuronWatchdog watchdog;
+  watchdog.start();
+
+  // The free takes the GIL, as the release of a tensor with a Python object does.
+  auto work = createWork();
+  work->stash({at::from_blob(
+      data, {4},
+      [&](void*) {
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          started = true;
+        }
+        cv.notify_all();
+        const PyGILState_STATE state = PyGILState_Ensure();
+        PyGILState_Release(state);
+      },
+      at::TensorOptions().dtype(at::kFloat))});
+  work->setException(std::make_exception_ptr(std::runtime_error("test")));
+  watchdog.enqueueWork(work);
+  work.reset();
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(cv.wait_for(lock, 2000ms, [&] { return started; }));
+  }
+
+  // If stopThreadReleases() keeps the GIL, the release and the wait block each other forever.
+  std::atomic<bool> done{false};
+  std::thread deadline([&done] {
+    for (int i = 0; i < 200 && !done.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!done.load()) {
+      std::fprintf(stderr, "stopThreadReleases() did not release the GIL for 20 s\n");
+      std::_Exit(1);
+    }
+  });
+  NeuronWatchdog::stopThreadReleases();
+  done = true;
+  deadline.join();
+
+  watchdog.stop();
+  PyGILState_Release(gil);
+}
+
+TEST_F(NeuronWatchdogTest, ForkedChildDoesNotWaitForParentRelease) {
+  ResumeThreadReleases resume;
+  BlockingRelease release;
+  NeuronWatchdog watchdog;
+  watchdog.start();
+
+  // The parent has a release in progress when it forks.
+  auto work = createWork();
+  work->stash({release.makeTensor()});
+  work->setException(std::make_exception_ptr(std::runtime_error("test")));
+  watchdog.enqueueWork(work);
+  work.reset();
+  ASSERT_TRUE(release.waitStarted(2000ms));
+
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    NeuronWatchdog::stopThreadReleases();
+    _exit(0);
+  }
+  int status = 0;
+  pid_t done = 0;
+  for (int i = 0; i < 50 && done == 0; ++i) {
+    done = waitpid(child, &status, WNOHANG);
+    if (done < 0 && errno == EINTR) done = 0;
+    if (done == 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (done != child) {
+    const int wait_errno = errno;
+    // done == 0: the child waits in stopThreadReleases() for a release that only the parent
+    // can end. done < 0: waitpid failed.
+    kill(child, SIGKILL);
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    ADD_FAILURE() << (done == 0 ? "the child waited for a release of the parent"
+                                : std::string("waitpid failed: ") + std::strerror(wait_errno));
+    release.unblock();
+    watchdog.stop();
+    return;
+  }
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  release.unblock();
   watchdog.stop();
 }
 

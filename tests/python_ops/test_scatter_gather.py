@@ -868,7 +868,10 @@ class TestLastDimOneHotScatter:
             base[:, ::7] = -0.0
             base[3, :3] = torch.tensor([float("nan"), float("inf"), float("-inf")])
         index = torch.randint(0, 64, (96, 12), generator=g)
-        expected = base.clone().scatter_(-1, index, value)
+        # Build the expected bits with integer ops. On an aarch64 host, CPU scatter_ changes
+        # the bits of a NaN that it does not write.
+        written = torch.zeros(base.shape, dtype=torch.bool).scatter_(-1, index, True)
+        expected = torch.where(written, _bits(torch.full((), value, dtype=dtype)), _bits(base))
         x, index_n = base.to("neuron"), index.to("neuron")
         with track_neuron_ops():
             if variant == "inplace":
@@ -879,7 +882,7 @@ class TestLastDimOneHotScatter:
                 result = torch.empty(64, 96, dtype=dtype, device="neuron").t()
                 torch.scatter(x, -1, index_n, value, out=result)
             assert_op_runs_on_neuron("aten::scatter")
-        assert torch.equal(_bits(result), _bits(expected))
+        assert torch.equal(_bits(result), expected)
 
     @pytest.mark.parametrize(
         "x_shape,k",

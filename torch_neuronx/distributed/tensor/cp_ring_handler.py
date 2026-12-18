@@ -29,7 +29,7 @@ from torch._ops import OpOverload
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
-from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool
+from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool, _getenv_int
 
 aten = torch.ops.aten
 
@@ -56,6 +56,36 @@ def _warn_fallback_once(reason: str, detail: str) -> None:
         logger.warning(_FALLBACK, detail)
 
 
+# Temporary workaround: on Trn3 the backward kernel's dQ ring uses
+# collective_permute_implicit_reduce, which fails across nodes once one call moves more than
+# 512 KiB (NRT_EXEC_HW_ERR_COLLECTIVES at the first backward). Each call moves
+# lnc * head_dim * seqlen_per_rank * 4 bytes, so such rings use the templated ring instead.
+# TODO: remove this check once collective_permute_implicit_reduce handles more than 512 KiB
+# per call across Trn3 nodes.
+_CROSS_NODE_MAX_PERMUTE_REDUCE_BYTES = 512 * 1024
+
+
+def _ring_spans_nodes(group_ranks: list[int]) -> bool:
+    """True if the ring's ranks sit on more than one node (torchrun's per-node rank blocks)."""
+    local = _getenv_int("LOCAL_WORLD_SIZE", 0)
+    return local > 0 and len({r // local for r in group_ranks}) > 1
+
+
+def _cross_node_reduce_too_large(group_ranks: list[int] | None, seqlen: int, d: int) -> int | None:
+    """Return the dQ permute-reduce bytes per call if above the cross-node limit, else None."""
+    if not group_ranks or not _ring_spans_nodes(group_ranks):
+        return None
+    from torch_neuronx.utils import get_logical_neuron_cores, get_platform_target
+
+    try:
+        if not get_platform_target().startswith("trn3"):
+            return None
+    except RuntimeError:
+        return None
+    nbytes = int(get_logical_neuron_cores()) * d * seqlen * 4
+    return nbytes if nbytes > _CROSS_NODE_MAX_PERMUTE_REDUCE_BYTES else None
+
+
 def _use_ring_kernel(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -65,12 +95,14 @@ def _use_ring_kernel(
     is_causal: bool,
     num_workers: int,
     scale: float | None,
+    group_ranks: list[int] | None = None,
 ) -> bool:
     """Gate for the monolithic fused-NKI ring kernel.
 
     Enabled by default; `TORCH_NEURONX_ENABLE_NKI_RING_ATTENTION=0` forces the templated
     ring. Every other check stands in for a kernel assert: when one rejects, log why
-    (once per reason) and fall back.
+    (once per reason) and fall back. ``group_ranks`` (the ring's global ranks) enables the
+    cross-node check; forward and backward pass the same group, so they always agree.
     """
     from nkilib.core.attention.attention_cte import (
         _MAX_BS,
@@ -163,6 +195,15 @@ def _use_ring_kernel(
             "cp_degree",
             f"attention_cte is untested above global_cp_deg={_MAX_GLOBAL_CP_DEGREE}, "
             f"got {num_workers}.",
+        )
+        return False
+    nbytes = _cross_node_reduce_too_large(group_ranks, seqlen, d)
+    if nbytes is not None:
+        _warn_fallback_once(
+            "cross_node_reduce",
+            f"the ring spans nodes and its backward would move {nbytes} bytes per "
+            "collective_permute_implicit_reduce call, above the "
+            f"{_CROSS_NODE_MAX_PERMUTE_REDUCE_BYTES}-byte limit across Trn3 nodes.",
         )
         return False
     return True
@@ -297,7 +338,10 @@ def _scaled_dot_product_ring_overrideable_attention(
         raise NotImplementedError("attn_bias is not supported yet")
 
     num_workers = torch.distributed.get_world_size(mesh.get_group())
-    if _use_ring_kernel(query, key, value, attn_bias, dropout_p, is_causal, num_workers, scale):
+    group_ranks = torch.distributed.get_process_group_ranks(mesh.get_group())
+    if _use_ring_kernel(
+        query, key, value, attn_bias, dropout_p, is_causal, num_workers, scale, group_ranks
+    ):
         return _scaled_dot_product_monolithic_ring_fwd(mesh, query, key, value, is_causal, scale)
 
     if _templated_ring_attention is None:
@@ -416,7 +460,10 @@ def _scaled_dot_product_ring_overrideable_attention_backward(
     # the forward's, so fwd and bwd can never take different ring paths.
     bias = attn_bias if attn_bias is None or attn_bias.numel() != 0 else None
     num_workers = torch.distributed.get_world_size(mesh.get_group())
-    if _use_ring_kernel(query, key, value, bias, dropout_p, is_causal, num_workers, scale):
+    group_ranks = torch.distributed.get_process_group_ranks(mesh.get_group())
+    if _use_ring_kernel(
+        query, key, value, bias, dropout_p, is_causal, num_workers, scale, group_ranks
+    ):
         return _scaled_dot_product_monolithic_ring_bwd(
             mesh, grad_out, query, key, value, out, logsumexp, is_causal, scale
         )

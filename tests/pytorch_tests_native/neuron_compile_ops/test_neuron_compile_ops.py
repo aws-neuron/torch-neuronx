@@ -246,12 +246,28 @@ class _CompileConsistencyMixin:
             self.skipTest(f"{op.name}: no inputs for {dtype} on {device}")
 
     @staticmethod
-    def _to_cpu_leaf(arg):
+    def _to_cpu_leaf(arg, dtype=None):
         if isinstance(arg, torch.Tensor):
-            leaf = arg.detach().to("cpu").clone()
+            if dtype is None or not arg.is_floating_point():
+                dtype = arg.dtype
+            leaf = arg.detach().to("cpu", dtype).clone()
             leaf.requires_grad_(arg.requires_grad)
             return leaf
         return arg
+
+    @classmethod
+    def _float64_grads(cls, func, sample):
+        """Return the gradients of ``func`` on CPU in float64, for the leaves that need grad."""
+        sample64 = sample.transform(partial(cls._to_cpu_leaf, dtype=torch.float64))
+        leaves = [
+            t
+            for t in cls._iter_tensors((sample64.input, sample64.args, sample64.kwargs))
+            if t.requires_grad
+        ]
+        out = sample64.output_process_fn_grad(
+            func(sample64.input, *sample64.args, **sample64.kwargs)
+        )
+        return torch.autograd.grad(cls._grad_loss(out), leaves, allow_unused=True)
 
     @classmethod
     def _grad_loss(cls, out):
@@ -310,9 +326,23 @@ class _CompileConsistencyMixin:
             cpu_grads = torch.autograd.grad(loss_cpu, cpu_leaves, allow_unused=True)
             dev_grads = [self._result_to_cpu(g) if g is not None else None for g in dev_grads]
 
+            precise_grads = None
             for i, (dg, cg) in enumerate(zip(dev_grads, cpu_grads, strict=False)):
                 if dg is None and cg is None:
                     continue
+                if dtype is torch.bfloat16 and dg is not None and cg is not None:
+                    close = torch.isclose(dg.float(), cg.float(), **tol)
+                    if not close.all():
+                        # The bfloat16 CPU reference has its own rounding error. Compare the
+                        # elements that differ with a float64 reference, with the same tolerance.
+                        if precise_grads is None:
+                            precise_grads = self._float64_grads(func, sample)
+                        ref_grad = precise_grads[i]
+                        if (
+                            ref_grad is not None
+                            and torch.isclose(dg.double(), ref_grad, **tol)[~close].all()
+                        ):
+                            continue
                 self.assertEqual(
                     dg,
                     cg,

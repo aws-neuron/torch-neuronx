@@ -41,7 +41,7 @@ def test_globally_empty_group_skips_payload_collective(monkeypatch):
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
                 if self.kernel is all_to_all_v._all_reduce_max_hbm:
-                    return torch.tensor([[0, 0]], dtype=torch.int32)
+                    return torch.tensor([[0, 0, 0, 0]], dtype=torch.int32)
 
                 observed["payload_launched"] = True
                 return torch.empty((args[3], 1))
@@ -63,6 +63,116 @@ def test_globally_empty_group_skips_payload_collective(monkeypatch):
     assert observed["payload_launched"] is False
 
 
+def test_bucket_rows_bounds_the_padding():
+    """Buckets give at most 8 sizes for each power of two and add less than 12.5%."""
+    from torch_neuronx.distributed.ops.all_to_all_v import _bucket_rows
+
+    assert [_bucket_rows(r) for r in (0, 1, 8, 9, 100, 2048, 2049)] == [0, 1, 8, 9, 104, 2048, 2304]
+    assert all(_bucket_rows(rows) == rows for rows in range(9))
+    for rows in range(9, 5000):
+        assert rows <= _bucket_rows(rows) < rows * 1.125
+    assert len({_bucket_rows(r) for r in range(1025, 2049)}) == 8
+
+
+@pytest.mark.parametrize(
+    ("send_rows", "recv_rows", "max_buffer_bytes", "src_rows", "dst_rows"),
+    [
+        (100, 90, None, 104, 96),
+        # The 1452-row EP capacity fits, but the 1536-row bucket does not. Cap it at 1500 rows.
+        (1450, 1000, 1500 * 4 * 4, 1500, 1024),
+    ],
+    ids=["bucketed", "capped_at_limit"],
+)
+def test_kernel_buffers_use_bucketed_capacities(
+    monkeypatch, send_rows, recv_rows, max_buffer_bytes, src_rows, dst_rows
+):
+    """The kernel buffers use the bucketed group capacities, capped at the runtime limit."""
+    from torch_neuronx.distributed.ops import all_to_all_v
+
+    observed = {}
+
+    class FakeNkiLauncher:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                if self.kernel is all_to_all_v._all_reduce_max_hbm:
+                    return torch.tensor(
+                        [[send_rows, recv_rows, send_rows - 3, -1]], dtype=torch.int32
+                    )
+                observed["src_rows"] = args[0].shape[0]
+                observed["dst_rows"] = args[3]
+                return torch.zeros((args[3], 4))
+
+            return launch
+
+    monkeypatch.setattr(all_to_all_v, "ReplicaGroup", lambda groups: groups)
+    monkeypatch.setattr(all_to_all_v, "get_logical_neuron_cores", lambda: 2)
+    monkeypatch.setattr(all_to_all_v, "wrap_nki", lambda kernel: FakeNkiLauncher(kernel))
+
+    returned = all_to_all_v.nki_all_to_all_v_single(
+        output=torch.empty((recv_rows, 4)),
+        input=torch.zeros((send_rows, 4)),
+        output_split_sizes=[recv_rows - 3, 1, 1, 1],
+        input_split_sizes=[send_rows - 3, 1, 1, 1],
+        replica_groups=[[0, 1, 2, 3]],
+        max_buffer_bytes=max_buffer_bytes,
+    )
+
+    assert returned is None
+    assert observed == {"src_rows": src_rows, "dst_rows": dst_rows}
+
+
+@pytest.mark.parametrize(
+    ("caps", "input_splits", "output_splits", "max_buffer_bytes", "chunk"),
+    [
+        # 700 rows round up to the 704-row bucket.
+        ([1000, 1200, 700, -100], [700, 100, 100, 100], [300, 300, 200, 100], 4 * 4 * 1000, 704),
+        ([1000, 1000, 250, -250], [250] * 4, [250] * 4, None, 250),
+    ],
+    ids=["above_limit", "equal_chunks"],
+)
+def test_returns_group_max_chunk_without_payload(
+    monkeypatch, caps, input_splits, output_splits, max_buffer_bytes, chunk
+):
+    """A buffer above the runtime limit, or equal chunks on all ranks, skip the payload."""
+    from torch_neuronx.distributed.ops import all_to_all_v
+
+    observed = {"payload_launched": False}
+
+    class FakeNkiLauncher:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                if self.kernel is all_to_all_v._all_reduce_max_hbm:
+                    return torch.tensor([caps], dtype=torch.int32)
+                observed["payload_launched"] = True
+                return torch.empty((args[3], 4))
+
+            return launch
+
+    monkeypatch.setattr(all_to_all_v, "ReplicaGroup", lambda groups: groups)
+    monkeypatch.setattr(all_to_all_v, "get_logical_neuron_cores", lambda: 2)
+    monkeypatch.setattr(all_to_all_v, "wrap_nki", lambda kernel: FakeNkiLauncher(kernel))
+
+    output = torch.full((sum(output_splits), 4), -1.0)
+    returned = all_to_all_v.nki_all_to_all_v_single(
+        output=output,
+        input=torch.zeros((sum(input_splits), 4)),
+        output_split_sizes=output_splits,
+        input_split_sizes=input_splits,
+        replica_groups=[[0, 1, 2, 3]],
+        max_buffer_bytes=max_buffer_bytes,
+    )
+
+    assert returned == chunk
+    assert observed["payload_launched"] is False
+    assert torch.all(output == -1.0)
+
+
 def test_list_output_copies_packed_result_into_each_tensor(monkeypatch):
     """List-form output consumes explicit-displacement blocks from a packed prefix."""
     from torch_neuronx.distributed.ops import all_to_all_v
@@ -76,8 +186,9 @@ def test_list_output_copies_packed_result_into_each_tensor(monkeypatch):
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
                 if self.kernel is all_to_all_v._all_reduce_max_hbm:
-                    assert torch.equal(args[0], torch.tensor([[2, 4]], dtype=torch.int32))
-                    return torch.tensor([[2, 4]], dtype=torch.int32)
+                    caps = torch.tensor([[2, 4, 1, 0]], dtype=torch.int32)
+                    assert torch.equal(args[0], caps)
+                    return caps
 
                 assert args[0].shape == (4, 2)
                 assert torch.count_nonzero(args[0][2:]) == 0
@@ -116,7 +227,7 @@ def test_list_output_copies_packed_result_into_each_tensor(monkeypatch):
         replica_groups=[[0, 1, 2, 3]],
     )
 
-    assert returned is outputs
+    assert returned is None
     assert observed["dst_rows"] == 4
     assert observed["recv_counts_known"] is True
     assert observed["has_rdispls"] is True
@@ -282,7 +393,7 @@ def run_isolated_empty_rank_test(rank, world_size, kwargs):
     """An empty rank must still participate while its peers exchange data."""
     group_ranks = list(range(world_size))
 
-    with _nki_alltoallv_flag("1"):
+    with _nki_alltoallv_flag(kwargs.get("use_nki", "1")):
         input_t, output_t, in_sizes, out_sizes = _build_uneven_alltoall_v_input(
             rank, group_ranks, _isolated_rank_send_rows, 1, torch.float32
         )
@@ -337,14 +448,12 @@ def run_permute_pattern_test(rank, world_size, kwargs):
     ), f"Rank {rank}: expected {expected} (from rank {src}), got {actual}."
 
 
-def run_even_split_delegates_test(rank, world_size, kwargs):
-    """Equal split sizes must still take the fast alltoall path (even with the
-    NKI flag ON) and produce correct results -- guards against regressing the
-    even case, which returns before the UseNkiAllToAllV() branch."""
+def run_explicit_even_splits_test(rank, world_size, kwargs):
+    """Explicit equal split sizes give correct results."""
     chunk = 2
     group_ranks = list(range(world_size))
 
-    with _nki_alltoallv_flag("1"):
+    with _nki_alltoallv_flag(kwargs.get("use_nki", "1")):
         input_tensor = torch.zeros(world_size * chunk, dtype=torch.float32)
         for dst_rank in range(world_size):
             start_idx = dst_rank * chunk
@@ -448,7 +557,7 @@ def run_list_form_uneven_test(rank, world_size, kwargs):
         tensor = torch.zeros(_rows(n), dtype=dtype)
         output_tensor_list.append(_test_shape(tensor, n).to("neuron"))
 
-    with _nki_alltoallv_flag("1"):
+    with _nki_alltoallv_flag(kwargs.get("use_nki", "1")):
         dist.all_to_all(output_tensor_list, input_tensor_list)
 
     # Each output_tensor_list[src] must hold what src sent to us.
@@ -474,7 +583,7 @@ def run_list_form_isolated_empty_rank_test(rank, world_size, kwargs):
     ]
     outputs = [torch.zeros((n,), dtype=torch.float32).to("neuron") for n in output_sizes]
 
-    with _nki_alltoallv_flag("1"):
+    with _nki_alltoallv_flag(kwargs.get("use_nki", "1")):
         dist.all_to_all(outputs, inputs)
 
     for src, (output, n) in enumerate(zip(outputs, output_sizes, strict=True)):
@@ -503,6 +612,157 @@ def run_list_form_even_still_delegates_test(rank, world_size, kwargs):
             f"Rank {rank}: expected {expected_value} from rank {src}, "
             f"got {output_tensor_list[src].cpu()}."
         )
+
+
+def _mixed_split_matrix(group_size):
+    """Return the rows that group rank i sends to group rank j.
+
+    Group rank 0 sends and receives the same row count to and from every rank, so its own
+    splits are equal. The splits of the other ranks are not.
+    """
+    if group_size == 2:
+        return [[3, 3], [3, 0]]
+    return [[2, 2, 2, 2], [2, 1, 3, 0], [2, 3, 0, 1], [2, 0, 1, 3]]
+
+
+def run_mixed_equal_and_unequal_ranks_test(rank, world_size, kwargs):
+    """A rank with equal splits and peers with unequal splits run the same collectives."""
+    group_size = kwargs["group_size"]
+    groups = [list(range(s, s + group_size)) for s in range(0, world_size, group_size)]
+    handles = [dist.new_group(g) for g in groups]
+    group = groups[rank // group_size]
+    group_rank = group.index(rank)
+    splits = _mixed_split_matrix(group_size)
+    in_sizes = splits[group_rank]
+    out_sizes = [splits[j][group_rank] for j in range(group_size)]
+    input_t = torch.cat(
+        [torch.full((n, 3), float(100 * rank + j)) for j, n in enumerate(in_sizes)]
+    ).to("neuron")
+    expected = torch.cat(
+        [
+            torch.full((n, 3), float(100 * src + group_rank))
+            for src, n in zip(group, out_sizes, strict=True)
+        ]
+    )
+    output_t = torch.empty((sum(out_sizes), 3), device="neuron")
+    with _nki_alltoallv_flag(kwargs["use_nki"]):
+        dist.all_to_all_single(
+            output_t,
+            input_t,
+            output_split_sizes=out_sizes,
+            input_split_sizes=in_sizes,
+            group=handles[rank // group_size],
+        )
+    output_t = output_t.cpu()
+    assert torch.equal(output_t, expected), f"Rank {rank}: {output_t} != {expected}"
+    dist.barrier()
+
+
+def run_zero_width_chunks_test(rank, world_size, kwargs):
+    """Uneven chunks with a row width of 0 complete at once. ``list_form`` selects
+    dist.all_to_all instead of dist.all_to_all_single.
+    """
+    in_sizes = [_default_send_rows(rank, dst) for dst in range(world_size)]
+    out_sizes = [_default_send_rows(src, rank) for src in range(world_size)]
+    with _nki_alltoallv_flag(kwargs.get("use_nki", "1")):
+        if kwargs.get("list_form"):
+            outputs = [torch.zeros((n, 0), device="neuron") for n in out_sizes]
+            dist.all_to_all(outputs, [torch.zeros((n, 0), device="neuron") for n in in_sizes])
+            assert [tuple(o.shape) for o in outputs] == [(n, 0) for n in out_sizes]
+        else:
+            output_t = torch.zeros((sum(out_sizes), 0), device="neuron")
+            dist.all_to_all_single(
+                output_t,
+                torch.zeros((sum(in_sizes), 0), device="neuron"),
+                output_split_sizes=out_sizes,
+                input_split_sizes=in_sizes,
+            )
+            assert tuple(output_t.shape) == (sum(out_sizes), 0)
+
+
+def run_strided_groups_test(rank, world_size, kwargs):
+    """Uneven all_to_all_v on 2-rank strided groups, for example [0, 4] and [1, 5]. NKI a2a-v
+    does not support a group of 2 ranks, so this takes the padded fallback.
+    """
+    stride = world_size // 2
+    groups = [[start, start + stride] for start in range(stride)]
+    handles = [dist.new_group(g) for g in groups]
+    mine = groups[rank % stride]
+    H = kwargs.get("H", 1)  # noqa: N806
+    input_t, output_t, in_sizes, out_sizes = _build_uneven_alltoall_v_input(
+        rank, mine, _default_send_rows, H, torch.float32
+    )
+    dist.all_to_all_single(
+        output_t,
+        input_t,
+        output_split_sizes=out_sizes,
+        input_split_sizes=in_sizes,
+        group=handles[rank % stride],
+    )
+    verify_alltoall_v_results(rank, output_t, out_sizes, mine, world_size)
+    dist.barrier()
+
+
+def run_above_runtime_buffer_limit_test(rank, world_size, kwargs):
+    """Uneven all-to-all with a 24 MiB buffer on 2 chips, above the trn2 limit for
+    all_to_all_v (8 MiB on two chips). This takes the padded fallback.
+
+    Each rank has a different largest chunk, so the ranks must pad to the group maximum.
+    """
+    H = 4096  # noqa: N806
+    rows = 24 * 2**20 // (2 * H)
+    in_sizes = [rows // world_size] * world_size
+    in_sizes[(rank + 1) % world_size] += 16 * (rank + 1)
+    in_sizes[rank] -= 16 * (rank + 1)
+    counts = torch.tensor(in_sizes, device="neuron")
+    gathered = [torch.empty_like(counts) for _ in range(world_size)]
+    dist.all_gather(gathered, counts)
+    out_sizes = [int(g.cpu()[rank]) for g in gathered]
+    input_t = torch.cat(
+        [torch.full((n, H), float(100 * rank + d)) for d, n in enumerate(in_sizes)]
+    ).to(torch.bfloat16)
+    expected = torch.cat(
+        [torch.full((n, H), float(100 * s + rank)) for s, n in enumerate(out_sizes)]
+    ).to(torch.bfloat16)
+    if kwargs.get("list_form"):
+        outputs = [torch.empty((n, H), dtype=torch.bfloat16, device="neuron") for n in out_sizes]
+        dist.all_to_all(outputs, list(input_t.to("neuron").split(in_sizes)))
+        assert torch.equal(torch.cat([o.cpu() for o in outputs]), expected)
+    else:
+        output_t = torch.empty((sum(out_sizes), H), dtype=torch.bfloat16, device="neuron")
+        dist.all_to_all_single(
+            output_t, input_t.to("neuron"), output_split_sizes=out_sizes, input_split_sizes=in_sizes
+        )
+        assert torch.equal(output_t.cpu(), expected)
+    dist.barrier()
+
+
+def _limit_split(src, n, rows):
+    w = [1 + ((src * 7 + d * 3) % 5) for d in range(n)]
+    split = [rows * x // sum(w) for x in w]
+    split[(src + 1) % n] += rows - sum(split)
+    return split
+
+
+def _limit_chunk(src, dst, rows, H):  # noqa: N803
+    g = torch.Generator().manual_seed(src * 100003 + dst + 7)
+    return torch.randn((rows, H), generator=g).to(torch.bfloat16)
+
+
+def run_buffer_size_test(rank, world_size, kwargs):
+    """Each rank sends ``mib`` MiB of bf16 rows, split unevenly over the group."""
+    H = 4096  # noqa: N806
+    rows = kwargs["mib"] * 2**20 // (2 * H)
+    in_sizes = _limit_split(rank, world_size, rows)
+    out_sizes = [_limit_split(s, world_size, rows)[rank] for s in range(world_size)]
+    input_t = torch.cat([_limit_chunk(rank, d, n, H) for d, n in enumerate(in_sizes)]).to("neuron")
+    output_t = torch.zeros((sum(out_sizes), H), dtype=torch.bfloat16, device="neuron")
+    dist.all_to_all_single(
+        output_t, input_t, output_split_sizes=out_sizes, input_split_sizes=in_sizes
+    )
+    expected = torch.cat([_limit_chunk(s, rank, n, H) for s, n in enumerate(out_sizes)])
+    assert torch.equal(output_t.cpu(), expected), f"Rank {rank}: wrong all-to-all data."
+    dist.barrier()
 
 
 def run_partial_group_test(rank, world_size, kwargs):
@@ -574,18 +834,28 @@ class TestAllToAllV(BaseCollectiveOpTest):
         """2D input [rows, H] with uneven row splits, H > 1."""
         self.distributed_tester.run_test(run_uneven_split_test, H=3)
 
+    @pytest.mark.parametrize("H", [1, 3])
+    def test_padding_fallback_uneven(self, H):  # noqa: N803
+        """The padded fallback with a different largest chunk on each rank."""
+        self.distributed_tester.run_test(run_uneven_split_test, use_nki="0", H=H)
+
     def test_permute_pattern(self):
         """Ring / permute_tensor pattern (0-count columns) via the NKI path."""
         self.distributed_tester.run_test(run_permute_pattern_test, use_nki="1")
 
     def test_flag_off_uses_padding(self):
-        """Flag OFF -> padding fallback; restricted to the permute pattern
-        (equal non-zero chunks), the only case the fallback handles correctly."""
+        """Flag OFF -> padded fallback with the permute pattern (zero-count columns)."""
         self.distributed_tester.run_test(run_permute_pattern_test, use_nki="0")
 
-    def test_even_split_still_delegates(self):
-        """Equal splits still take the fast alltoall path (no regression)."""
-        self.distributed_tester.run_test(run_even_split_delegates_test)
+    @pytest.mark.parametrize("use_nki", ["1", "0"], ids=["nki", "fallback"])
+    def test_explicit_even_splits(self, use_nki):
+        """Explicit equal split sizes run the even all-to-all and give correct results."""
+        self.distributed_tester.run_test(run_explicit_even_splits_test, use_nki=use_nki)
+
+    @pytest.mark.parametrize("H", [1, 3])
+    def test_list_form_padding_fallback(self, H):  # noqa: N803
+        """LIST-FORM dist.all_to_all with unequal chunks and the padded fallback."""
+        self.distributed_tester.run_test(run_list_form_uneven_test, use_nki="0", H=H)
 
     def test_list_form_uneven(self):
         """LIST-FORM dist.all_to_all with UNEQUAL chunk shapes routes to the NKI
@@ -596,6 +866,22 @@ class TestAllToAllV(BaseCollectiveOpTest):
     def test_list_form_isolated_empty_rank(self):
         """List-form rank with all-empty chunks still participates."""
         self.distributed_tester.run_test(run_list_form_isolated_empty_rank_test)
+
+    def test_isolated_empty_rank_padding_fallback(self):
+        """An empty rank joins the padded fallback of its peers."""
+        self.distributed_tester.run_test(run_isolated_empty_rank_test, use_nki="0")
+
+    def test_list_form_isolated_empty_rank_padding_fallback(self):
+        """A list-form rank with all-empty chunks joins the padded fallback of its peers."""
+        self.distributed_tester.run_test(run_list_form_isolated_empty_rank_test, use_nki="0")
+
+    @pytest.mark.parametrize("list_form", [True, False])
+    @pytest.mark.parametrize("use_nki", ["0", "1"])
+    def test_zero_width_chunks(self, use_nki, list_form):
+        """Uneven chunks with a row width of 0 complete at once, with NKI a2a-v on or off."""
+        self.distributed_tester.run_test(
+            run_zero_width_chunks_test, use_nki=use_nki, list_form=list_form
+        )
 
     @pytest.mark.parametrize(
         "dtype",
@@ -608,6 +894,14 @@ class TestAllToAllV(BaseCollectiveOpTest):
     def test_list_form_uneven_2d(self):
         """LIST-FORM uneven all_to_all with 2D chunks [rows, H], H > 1."""
         self.distributed_tester.run_test(run_list_form_uneven_test, H=3)
+
+    @pytest.mark.parametrize("use_nki", ["1", "0"], ids=["nki", "fallback"])
+    @pytest.mark.parametrize("group_size", [2, 4])
+    def test_mixed_equal_and_unequal_ranks(self, group_size, use_nki):
+        """One rank has equal splits and its peers do not. The 2-rank groups use the fallback."""
+        self.distributed_tester.run_test(
+            run_mixed_equal_and_unequal_ranks_test, group_size=group_size, use_nki=use_nki
+        )
 
     def test_list_form_even_still_delegates(self):
         """LIST-FORM equal chunks keep the existing even path (regression guard)."""
@@ -635,6 +929,24 @@ class TestAllToAllVWorldSize8(BaseCollectiveOpTest):
     @property
     def world_size(self) -> int:
         return 8
+
+    @pytest.mark.parametrize("H", [1, 3])
+    def test_strided_groups(self, H):  # noqa: N803
+        """Uneven all_to_all_v on strided groups takes the padded fallback."""
+        self.distributed_tester.run_test(run_strided_groups_test, H=H)
+
+    def test_above_runtime_buffer_limit(self):
+        """An all_to_all_v buffer above the runtime limit takes the padded fallback."""
+        self.distributed_tester.run_test(run_above_runtime_buffer_limit_test)
+
+    def test_list_form_above_runtime_buffer_limit(self):
+        """List-form dist.all_to_all with a buffer above the trn2 runtime limit."""
+        self.distributed_tester.run_test(run_above_runtime_buffer_limit_test, list_form=True)
+
+    @pytest.mark.parametrize("mib", [12, 16])
+    def test_two_chip_buffer_size(self, mib):
+        """Uneven data of 12 or 16 MiB on two trn2 chips, above the 8 MiB all_to_all_v limit."""
+        self.distributed_tester.run_test(run_buffer_size_test, mib=mib)
 
     def test_partial_group(self):
         """Uneven all_to_all_v within a supported 4-rank sub-group [0,1,2,3]."""

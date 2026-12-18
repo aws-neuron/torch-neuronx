@@ -130,6 +130,11 @@ def _copy(x):
     return tree_map_only(torch.Tensor, torch.Tensor.clone, x)
 
 
+# Ops whose float64 run is a different op. On an aarch64 host, the CPU kernel packs
+# float64 scales into another layout than the bf16 or fp32 scales that the device gets.
+_NATIVE_DTYPE_OPS = {torch.ops.aten._dyn_quant_pack_4bit_weight.default}
+
+
 def reference(op, cpu_args, cpu_kwargs):
     """Run the op on CPU in float64. Return ``(output, precision)``.
 
@@ -138,6 +143,8 @@ def reference(op, cpu_args, cpu_kwargs):
     The op runs on copies, so an in-place or out= op does not change the inputs.
     """
     with torch.no_grad():
+        if op in _NATIVE_DTYPE_OPS:
+            return op(*_copy(cpu_args), **_copy(cpu_kwargs)), "native"
         try:
             return op(*_copy_upcast(cpu_args), **_copy_upcast(cpu_kwargs)), "float64"
         except Exception:

@@ -857,6 +857,83 @@ class RingKernelGateTest(TestCase):
             self.assertFalse(self._gate(scale=0.0))
             self.assertEqual(warning.call_count, 2, "a new reason must still be logged")
 
+    def _gate_cross_node(self, group_ranks, target="trn3", local_world_size="16", seqlen=4096):
+        """The gate at 8 heads, head_dim 128 and LNC2, with the node layout mocked."""
+        q = torch.empty(1, 8, seqlen, 128, dtype=torch.bfloat16, device="meta")
+        with (
+            mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": local_world_size}),
+            mock.patch("torch_neuronx.utils.get_platform_target", return_value=target),
+            mock.patch("torch_neuronx.utils.get_logical_neuron_cores", return_value=2),
+        ):
+            return self._gate(
+                query=q, key=q, value=q, num_workers=len(group_ranks), group_ranks=group_ranks
+            )
+
+    def test_rejects_cross_node_ring_above_reduce_limit_on_trn3(self):
+        """A CP16 x TP4 ring over 4 nodes reduces 4 MiB per call: use the templated ring."""
+        self.assertFalse(self._gate_cross_node(list(range(0, 64, 4))))
+
+    def test_accepts_cross_node_ring_within_reduce_limit(self):
+        """seqlen 512 at head_dim 128 and LNC2 moves exactly 512 KiB per call, which passes."""
+        self.assertTrue(self._gate_cross_node(list(range(0, 32, 4)), seqlen=512))
+
+    def test_accepts_single_node_ring(self):
+        """CP4 x TP4 stays on one 16-rank node, where the reduce works up to 4 MiB."""
+        self.assertTrue(self._gate_cross_node([0, 4, 8, 12]))
+
+    def test_accepts_cross_node_ring_off_trn3(self):
+        """The limit is only known on Trn3; other platforms keep the fused kernel."""
+        self.assertTrue(self._gate_cross_node(list(range(0, 64, 4)), target="trn2"))
+
+    def test_accepts_without_local_world_size(self):
+        """Without torchrun's LOCAL_WORLD_SIZE the node layout is unknown; keep the kernel."""
+        self.assertTrue(self._gate_cross_node(list(range(0, 64, 4)), local_world_size="0"))
+
+
+class RingHandlerGroupRanksTest(TestCase):
+    """Both CP handlers pass the ring's ranks to the gate, so the cross-node check can't be skipped.
+
+    With ``group_ranks`` missing the gate keeps the fused kernel, and the forward and backward
+    would also stop agreeing if only one of them passed it.
+    """
+
+    def test_forward_and_backward_pass_group_ranks(self):
+        ranks = list(range(0, 64, 4))
+        q = torch.empty(1, 8, 4096, 128, dtype=torch.bfloat16, device="meta")
+        mesh = mock.Mock()
+        with (
+            mock.patch.object(cp_ring_handler, "_use_ring_kernel", return_value=True) as gate,
+            mock.patch.object(cp_ring_handler, "_scaled_dot_product_monolithic_ring_fwd"),
+            mock.patch.object(cp_ring_handler, "_scaled_dot_product_monolithic_ring_bwd"),
+            mock.patch("torch.distributed.get_world_size", return_value=len(ranks)),
+            mock.patch("torch.distributed.get_process_group_ranks", return_value=ranks),
+        ):
+            cp_ring_handler._scaled_dot_product_ring_overrideable_attention(
+                mesh, q, q, q, is_causal=True
+            )
+            cp_ring_handler._scaled_dot_product_ring_overrideable_attention_backward(
+                mesh,
+                q,
+                q,
+                q,
+                q,
+                None,
+                [True, True, True, False],
+                q,
+                q,
+                None,
+                None,
+                0,
+                0,
+                0.0,
+                True,
+                None,
+                None,
+            )
+        self.assertEqual(gate.call_count, 2)
+        for call in gate.call_args_list:
+            self.assertEqual(call.args[8], ranks, "group_ranks is the gate's 9th argument")
+
 
 class NKIFlashGateTest(TestCase):
     """The per-block NKI flash gates reject scale=0.0.

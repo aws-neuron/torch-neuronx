@@ -57,8 +57,8 @@ SUITE_FILES = {
     "both": [EAGER_SUITE, COMPILE_SUITE],
 }
 
-# Gate: one shape per op and 64 workers by design - a fast, deterministic merge
-# signal. The caller does not tune these.
+# Gate: one shape per op by design - a fast, deterministic merge signal. It runs one
+# worker per logical NeuronCore (--num-workers): 64 on trn2, fewer on a smaller host.
 GATE_SHAPES_PER_OP = "1"
 GATE_WORKERS = "64"
 # Per-op signal backstop for the non-forked runs (gate, eager perf). It bounds a
@@ -133,20 +133,22 @@ def _run(cmd: list[str], timeout: float | None, env: dict | None = None) -> int:
 GATE_OPTS = [
     "--max-shapes-per-op",
     GATE_SHAPES_PER_OP,
-    "-n",
-    GATE_WORKERS,
     f"--timeout={PER_OP_TIMEOUT}",
     "--timeout-method=signal",
 ]
 
 
-def _gate_pytest(suite: str, report_flags: list[str], extra: list[str], timeout: float) -> int:
+def _gate_pytest(
+    suite: str, workers: str, report_flags: list[str], extra: list[str], timeout: float
+) -> int:
     cmd = [
         sys.executable,
         "-m",
         "pytest",
         *SUITE_FILES[suite],
         *GATE_OPTS,
+        "-n",
+        workers,
         *report_flags,
         *extra,
     ]
@@ -269,10 +271,12 @@ def write_candidate(cases: Path, csv_dir: str) -> Path:
     return path
 
 
-def run_gate(csv_dir: str, suite: str = "both", write_baseline: bool = False) -> int:
+def run_gate(
+    csv_dir: str, suite: str = "both", write_baseline: bool = False, workers: str = GATE_WORKERS
+) -> int:
     """Run the gate passes on ``suite``, then report the correctness counts."""
     cases = _use_cases_dir(csv_dir)
-    rc = _run_gate_passes(csv_dir, suite)
+    rc = _run_gate_passes(csv_dir, suite, workers)
     # An incomplete run has no record for some cases, so its counts are not complete.
     if rc not in (0, PYTEST_TESTS_FAILED):
         return rc
@@ -282,7 +286,7 @@ def run_gate(csv_dir: str, suite: str = "both", write_baseline: bool = False) ->
     return rc
 
 
-def _run_gate_passes(csv_dir: str, suite: str) -> int:
+def _run_gate_passes(csv_dir: str, suite: str, workers: str) -> int:
     """Run the gate on ``suite``: one main pass, then a retry of the failed ops."""
     os.environ["NEURON_COVERAGE_GATE"] = "1"
     os.environ["NEURON_COVERAGE_CSV_DIR"] = csv_dir
@@ -292,7 +296,7 @@ def _run_gate_passes(csv_dir: str, suite: str) -> int:
 
     junit_path = Path(csv_dir) / GATE_JUNIT_FILE
     main_exit = _gate_pytest(
-        suite, ["--tb=no", "-q", f"--junitxml={junit_path}"], [], GATE_WALL_CLOCK_SECONDS
+        suite, workers, ["--tb=no", "-q", f"--junitxml={junit_path}"], [], GATE_WALL_CLOCK_SECONDS
     )
     # Only a complete main pass has a full report. Any other exit fails below.
     if main_exit in (0, PYTEST_TESTS_FAILED) and not check_skip_rate(junit_path):
@@ -313,7 +317,11 @@ def _run_gate_passes(csv_dir: str, suite: str) -> int:
         return GATE_TIMEOUT_EXIT
     print("Main pass reported test failures. Retry the failed ops once.")
     retry_exit = _gate_pytest(
-        suite, ["--tb=short", "-rf"], ["--last-failed", "--last-failed-no-failures=none"], remaining
+        suite,
+        workers,
+        ["--tb=short", "-rf"],
+        ["--last-failed", "--last-failed-no-failures=none"],
+        remaining,
     )
     if retry_exit == PYTEST_NO_TESTS:
         print("Retry collected no test to re-run. Treat as pass.")
@@ -477,7 +485,9 @@ def main(argv: list[str]) -> int:
     os.environ.setdefault("NEURON_CACHE_KEY_SHAPES", "1")
 
     if args.mode == "gate":
-        return run_gate(args.csv_dir, args.suite, write_baseline=args.write_baseline)
+        return run_gate(
+            args.csv_dir, args.suite, write_baseline=args.write_baseline, workers=args.num_workers
+        )
     if args.mode == "dispatch":
         return run_dispatch(args.csv_dir)
     return run_record(

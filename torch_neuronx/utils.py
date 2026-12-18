@@ -481,11 +481,11 @@ def get_platform_target():
 
     Returns:
         str: ``NEURON_PLATFORM_TARGET_OVERRIDE`` when nonempty, otherwise the
-        target mapped from the runtime instance family.
+        target mapped from the instance type.
 
     Raises:
         RuntimeError: If runtime instance information cannot be queried or the
-        instance family is unknown or unsupported.
+        instance type is unknown.
     """
     import torch_neuronx._C as _C
 
@@ -497,11 +497,11 @@ def get_lnc_setting():
 
     Returns:
         str: ``NEURON_LOGICAL_NC_CONFIG`` when set, otherwise the default for
-        the runtime instance family.
+        the instance type.
 
     Raises:
         RuntimeError: If runtime instance information cannot be queried or the
-        instance family is unknown or unsupported.
+        instance type is unknown.
     """
     import torch_neuronx._C as _C
 
@@ -666,7 +666,7 @@ def is_mxocp_supported():
 
     Raises:
         RuntimeError: If runtime instance information cannot be queried or the
-        instance family is unknown or unsupported.
+        instance type is unknown.
     """
     return get_platform_target() != "trn2"
 

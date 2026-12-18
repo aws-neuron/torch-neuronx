@@ -255,7 +255,9 @@ class TestGradInputVariants:
         )
         grad = torch.arange(1, x.numel() + 1, dtype=dtype)
         expected_fwd = torch.nn.functional.hardshrink(x, 0.5)
-        expected_bwd = torch.ops.aten.hardshrink_backward(grad, x, 0.5)
+        # The reference is the PyTorch formula, as in the CUDA kernel and the CPU scalar path.
+        # The vectorized CPU path of hardshrink_backward returns 0 at NaN.
+        expected_bwd = torch.where((x >= -0.5) & (x <= 0.5), 0, grad)
         with track_neuron_ops():
             actual_fwd = torch.nn.functional.hardshrink(x.to("neuron"), 0.5).cpu()
             actual_bwd = torch.ops.aten.hardshrink_backward(

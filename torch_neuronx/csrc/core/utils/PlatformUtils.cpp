@@ -3,6 +3,7 @@
 #include <c10/util/Exception.h>
 
 #include <cstdlib>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -37,8 +38,40 @@ nrt_instance_info_t QueryInstanceInfo() {
   return info;
 }
 
-// Maps NRT instance family to a readable instance type name.
-std::string FamilyToInstanceType(uint32_t family) {
+std::string& SysfsRoot() {
+  static std::string root = "/sys/class/neuron_device";
+  return root;
+}
+
+// Returns "" when the driver does not publish the platform attribute.
+std::string ReadPlatformAttribute(const std::string& name) {
+  std::ifstream file(SysfsRoot() + "/platform/" + name);
+  std::string value;
+  file >> value;
+  return value;
+}
+
+// Maps a driver platform to an instance type name, or returns nullptr.
+const char* PlatformToInstanceType(const std::string& family, const std::string& switch_type) {
+  static const std::unordered_map<std::string, const char*> instance_types = {
+      {"inf2", "inf2"},
+      {"trn1", "trn1"},
+      {"trn1n", "trn1n"},
+      {"trn2", "trn2"},
+      {"trn2_ultraserver", "trn2u"},
+      {"trn3_gen1_ultraserver/v1", "trn3u"},
+      {"trn3_gen1_ultraserver/v2", "trn3n"},
+      {"trn3_gen2_ultraserver/v1", "trn3e"},
+      {"trn3_gen2_ultraserver/v2", "trn3en"}};
+  auto it = instance_types.find(family);
+  if (it == instance_types.end()) {
+    it = instance_types.find(family + "/" + switch_type);
+  }
+  return it == instance_types.end() ? nullptr : it->second;
+}
+
+// Maps an NRT instance family to an instance type name, or returns nullptr.
+const char* FamilyToInstanceType(uint32_t family) {
   switch (family) {
     case NRT_INSTANCE_TRN1:
       return "trn1";
@@ -61,41 +94,57 @@ std::string FamilyToInstanceType(uint32_t family) {
     case NRT_INSTANCE_TRN3EN:
       return "trn3en";
     default:
-      throw std::runtime_error(
-          "Unknown Neuron instance family: " + std::to_string(family) +
-          ". This version of torch-neuronx may need to be updated to support this device.");
+      return nullptr;
   }
 }
 
 // Gets the platform configuration for the given instance type.
 const PlatformConfig& GetPlatformConfigFor(const std::string& instance_type) {
   static const std::unordered_map<std::string, PlatformConfig> platform_configs = {
-      {"inf1", {"inf1", "1"}},  {"trn1", {"trn1", "1"}}, {"trn1n", {"trn1", "1"}},
-      {"inf2", {"trn1", "1"}},  {"trn2", {"trn2", "2"}}, {"trn2n", {"trn2", "2"}},
-      {"trn2u", {"trn2", "2"}}, {"trn3", {"trn3", "2"}}, {"trn3u", {"trn3", "2"}},
-      {"trn3en", {"trn3", "2"}}};
+      {"inf1", {"inf1", "1"}},  {"trn1", {"trn1", "1"}},  {"trn1n", {"trn1", "1"}},
+      {"inf2", {"trn1", "1"}},  {"trn2", {"trn2", "2"}},  {"trn2n", {"trn2", "2"}},
+      {"trn2u", {"trn2", "2"}}, {"trn3", {"trn3", "2"}},  {"trn3u", {"trn3", "2"}},
+      {"trn3n", {"trn3", "2"}}, {"trn3e", {"trn3", "2"}}, {"trn3en", {"trn3", "2"}}};
 
   auto it = platform_configs.find(instance_type);
   if (it == platform_configs.end()) {
     throw std::runtime_error(
         "Unknown instance type: " + instance_type +
-        ". Supported types: inf1, trn1, trn1n, inf2, trn2, trn2n, trn2u, trn3, trn3u, trn3en");
+        ". Supported types: inf1, trn1, trn1n, inf2, trn2, trn2n, trn2u, trn3, trn3u, "
+        "trn3n, trn3e, trn3en");
   }
   return it->second;
 }
 
 }  // namespace
 
-std::string GetInstanceType() { return FamilyToInstanceType(QueryInstanceInfo().family); }
+void SetSysfsRootForTesting(const std::string& root) { SysfsRoot() = root; }
+
+std::string GetInstanceType() {
+  const uint32_t family = QueryInstanceInfo().family;
+  if (const char* instance_type = FamilyToInstanceType(family)) {
+    return instance_type;
+  }
+  // The runtime can report family 0 on a new platform. The driver family does not depend
+  // on the instance name, so it identifies the platform.
+  const std::string platform_family = ReadPlatformAttribute("family");
+  const std::string switch_type = ReadPlatformAttribute("intra_rack_switch_type");
+  if (const char* instance_type = PlatformToInstanceType(platform_family, switch_type)) {
+    return instance_type;
+  }
+  throw std::runtime_error(
+      "Unknown Neuron instance family: " + std::to_string(family) +
+      ", platform family: " + (platform_family.empty() ? "not published" : platform_family) +
+      ", switch type: " + (switch_type.empty() ? "not published" : switch_type) +
+      ". Update torch-neuronx to a version that supports this device.");
+}
 
 std::string GetPlatformTarget() {
   auto env_target = GetEnv("NEURON_PLATFORM_TARGET_OVERRIDE");
   if (env_target && !env_target->empty()) {
     return *env_target;
   }
-  const auto info = QueryInstanceInfo();
-  std::string instance_type = FamilyToInstanceType(info.family);
-  return GetPlatformConfigFor(instance_type).target;
+  return GetPlatformConfigFor(GetInstanceType()).target;
 }
 
 std::string GetLogicalNeuronCores() {

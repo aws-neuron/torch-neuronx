@@ -93,12 +93,24 @@ def trace_numel(numel, dtype, num_programs):
 
     The runtime rejects a tensor below the traced size, and the compiler checks
     static patterns against it. So there is one NEFF for each size tier. The tier comes
-    from the larger half; the smaller half is never below it. A one-element tensor has
-    its own NEFF (traced size 1), in which both programs update the same element.
+    from the larger half. A one-element tensor has its own NEFF (traced size 1), in which
+    both programs update the same element.
+
+    A static tier of n tiles is (n - 1) * tile + 1 elements per program, but a smaller half
+    can be (n - 1) * tile. So a static tier traces ``num_programs - 1`` elements fewer, and the
+    kernel rounds the per-program size up (see ``_traced_tier``).
     """
     if numel < num_programs:
         return numel
-    return num_programs * _tier(max(_halves(numel, num_programs)), dtype)
+    tier = _tier(max(_halves(numel, num_programs)), dtype)
+    if tier > 2 * _tile_elems(dtype):
+        return num_programs * tier - (num_programs - 1)
+    return num_programs * tier
+
+
+def _traced_tier(traced, num_programs):
+    """Per-program tier of a traced size of ``num_programs`` or more elements."""
+    return -(-traced // num_programs)
 
 
 def fused_adamw_ctrl(numel, dtype, num_programs, padding=False):
@@ -141,7 +153,7 @@ def padding_numel(traced, dtype, num_programs):
     """
     if traced < num_programs:
         return traced
-    half = traced // num_programs
+    half = _traced_tier(traced, num_programs)
     if half == 2 * _tile_elems(dtype):
         half = _STATIC_TILES * _tile_elems(dtype)
     return num_programs * (half + 1)
@@ -606,7 +618,7 @@ def fused_adamw_slots(hyper, bias_table, ctrl, slots):
     num_progs = nl.num_programs(axes=0)
     if param.shape[0] < num_progs:
         return _small_tier_slots(slots, hp, bias, ctrl_sb, 1, single=True)
-    tier = param.shape[0] // num_progs
+    tier = _traced_tier(param.shape[0], num_progs)
     tile = _tile_elems(_NAMES[param.dtype])
     if tier == 2 * tile:
         outs = []

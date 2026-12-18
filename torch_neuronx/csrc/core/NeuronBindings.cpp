@@ -2846,6 +2846,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("enqueue_work", &torch_neuronx::distributed::NeuronWatchdog::enqueueWork,
            "Add work to monitoring queue", py::arg("work"));
 
+  m.def("_stop_watchdog_thread_releases",
+        &torch_neuronx::distributed::NeuronWatchdog::stopThreadReleases,
+        "Stop the tensor release on watchdog threads. Python calls it at interpreter shutdown.");
+
   py::class_<torch_neuronx::distributed::NeuronBackend, c10d::Backend,
              c10::intrusive_ptr<torch_neuronx::distributed::NeuronBackend>>(m, "NeuronBackend")
       .def(py::init([](const c10::intrusive_ptr<c10d::Store>& store,

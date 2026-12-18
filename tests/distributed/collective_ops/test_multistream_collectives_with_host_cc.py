@@ -1,6 +1,8 @@
 """Multi-stream collective tests for HostCC."""
 
+import json
 import os
+import subprocess
 
 import pytest
 import torch
@@ -28,6 +30,14 @@ _DEFAULT_WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 2))
 _SMALL_TENSOR_SIZE = 1024
 _MEDIUM_TENSOR_SIZE = 256 * 1024
 _LARGE_TENSOR_SIZE = 4 * 1024 * 1024
+
+
+def _host_core_count():
+    """Return the nc_count sum that neuron-ls reports for the host (64 on trn2.48xlarge)."""
+    result = subprocess.run(
+        ["/opt/aws/neuron/bin/neuron-ls", "-j"], capture_output=True, text=True, check=True
+    )
+    return sum(device["nc_count"] for device in json.loads(result.stdout))
 
 
 class FirstStreamTester(DistributedTester):
@@ -794,19 +804,17 @@ def run_full_pattern(rank, world_size, kwargs):
 
 
 # =============================================================================
-# Module-level run functions for TestMultiStreamScaling64
+# Module-level run functions for TestMultiStreamScaling
 # =============================================================================
 
 
-def run_tp1_fsdp64(rank, world_size, kwargs):
-    if world_size != 64:
-        pytest.skip("Requires 64 ranks")
+def run_tp1_fsdp(rank, world_size, kwargs):
     default_stream = torch_neuronx.default_stream()
     fsdp_group = dist.new_group(ranks=list(range(world_size)))
     fsdp_stream = torch.neuron.Stream()
     event = torch.neuron.Event()
     shard = torch.ones(_SMALL_TENSOR_SIZE, dtype=torch.float32, device="neuron") * (rank + 1)
-    gathered = [torch.zeros_like(shard) for _ in range(64)]
+    gathered = [torch.zeros_like(shard) for _ in range(world_size)]
     fsdp_stream.wait_stream(default_stream)
     with torch.neuron.stream(fsdp_stream):
         dist.all_gather(gathered, shard, group=fsdp_group)
@@ -819,10 +827,9 @@ def run_tp1_fsdp64(rank, world_size, kwargs):
         assert torch.allclose(g.cpu(), expected, rtol=1e-5)
 
 
-def run_tp4_fsdp16(rank, world_size, kwargs):
-    if world_size != 64:
-        pytest.skip("Requires 64 ranks")
-    tp_size, fsdp_size = 4, 16
+def run_tp4_fsdp(rank, world_size, kwargs):
+    tp_size = 4
+    fsdp_size = world_size // tp_size
     tp_group, fsdp_group = create_tp_fsdp_groups(rank, world_size, tp_size)
     default_stream = torch_neuronx.default_stream()
     fsdp_stream = torch.neuron.Stream()
@@ -1130,20 +1137,23 @@ class TestMultiStreamTP4FSDP4(BaseCollectiveOpTest):
         distributed_tester.run_test(run_full_pattern)
 
 
-class TestMultiStreamScaling64(BaseCollectiveOpTest):
-    """64-rank scaling tests."""
+class TestMultiStreamScaling(BaseCollectiveOpTest):
+    """Scaling tests with 64 ranks, or with all cores of a host that has fewer."""
 
     @property
     def world_size(self):
-        return 64
+        return min(64, _host_core_count())
 
-    def test_tp1_fsdp64(self, distributed_tester):
-        """TP1xFSDP64 pattern."""
-        distributed_tester.run_test(run_tp1_fsdp64)
+    def test_tp1_fsdp(self, distributed_tester):
+        """TP1xFSDP pattern: one group of all ranks."""
+        distributed_tester.run_test(run_tp1_fsdp)
 
-    def test_tp4_fsdp16(self, distributed_tester):
-        """TP4xFSDP16 pattern."""
-        distributed_tester.run_test(run_tp4_fsdp16)
+    def test_tp4_fsdp(self, distributed_tester):
+        """TP4xFSDP pattern: TP groups of 4 ranks, and FSDP groups across them."""
+        # Skip here, not in a rank: a skip in a spawned rank fails the test.
+        if self.world_size % 4:
+            pytest.skip("Requires a multiple of 4 ranks")
+        distributed_tester.run_test(run_tp4_fsdp)
 
 
 class TestMultiStreamCoalesced(BaseCollectiveOpTest):

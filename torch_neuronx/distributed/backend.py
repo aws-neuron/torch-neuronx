@@ -1,5 +1,6 @@
 """Neuron distributed backend — registration, factory, and runtime setup."""
 
+import atexit
 import contextlib
 import logging
 import os
@@ -17,7 +18,7 @@ from .core_reset import (
     wait_core_reset,
 )
 from .ops.functional_collectives import register_neuron_collectives
-from .utils import get_free_port, local_agent_id
+from .utils import local_agent_id
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,12 @@ _graph_break_object_collectives()
 
 start_core_reset_at_import()
 
+# A tensor release on a watchdog thread can take the GIL. Python 3.13 and earlier end a thread
+# that waits for the GIL after finalization starts, and the process aborts. atexit runs this hook
+# after Python joins the threads and before finalization. atexit hooks that are registered later,
+# for example hooks that issue collectives, run before it.
+atexit.register(torch_neuronx._C._stop_watchdog_thread_releases)
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Runtime setup helpers
@@ -176,11 +183,29 @@ def _set_rt_visible_cores(rank, world_size, store):
     return local_rank, local_world_size
 
 
+# Rank 0 keeps the root port bound until the process exits. HostCC binds the port again at the
+# first collective on a non-default stream. A released port can go to another socket before that.
+# Both the hold and NRT must use SO_REUSEPORT. The hold never listens or accepts connections.
+_ROOT_PORT_HOLD = None
+
+
+def _hold_root_port():
+    """Return a free TCP port that stays bound until the process exits."""
+    global _ROOT_PORT_HOLD
+    if _ROOT_PORT_HOLD is None:
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        # Reserve the port on every local interface that NRT can use.
+        sock.bind(("", 0))
+        _ROOT_PORT_HOLD = sock
+    return str(_ROOT_PORT_HOLD.getsockname()[1])
+
+
 def _set_root_comm_id(rank, local_rank, world_size, store):
     """Set root communication address/port for NRT barrier."""
     if os.environ.get("NEURON_RT_ROOT_COMM_ID") is None:
         if rank == 0:
-            root_port = get_free_port()
+            root_port = _hold_root_port()
             store.set("NEURON_RT_PORT", root_port)
         else:
             root_port = store.get("NEURON_RT_PORT").decode("UTF-8")
