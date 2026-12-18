@@ -1059,13 +1059,16 @@ class TestExecutor:
             ],
         )
 
-        with _mock_empty_output(), patch("torch.tensor") as mock_tensor:
-            mock_tensor.return_value = MagicMock(spec=torch.Tensor)
+        with (
+            _mock_empty_output(),
+            patch("torch_neuronx._C._cached_scalar_tensor") as mock_cached,
+        ):
+            mock_cached.return_value = MagicMock(spec=torch.Tensor)
             executor(_make_cpu_tensor(), _make_device_mesh_mock())
 
             neuron_inputs = mock_execute.call_args[0][2]
             assert len(neuron_inputs) == 2
-            mock_tensor.assert_called_once_with(3, dtype=torch.int64, device="neuron:0")
+            mock_cached.assert_called_once_with(3, torch.int64, 0)
 
     @patch("torch_neuronx._C.execute_compiled_graph")
     @patch("torch.neuron.current_device")

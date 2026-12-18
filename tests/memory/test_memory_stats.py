@@ -631,6 +631,83 @@ class TestMemoryStats:
         assert analysis["reserved_bytes"] >= analysis["allocated_bytes"]
 
 
+def _cached(value, dtype=torch.int64):
+    return torch_neuronx._C._cached_scalar_tensor(value, dtype, torch.neuron.current_device())
+
+
+def _fake_mode(fn):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        return fn()
+
+
+def _pre_dispatch_mode(fn):
+    from torch._dispatch.python import enable_python_dispatcher
+    from torch._subclasses.functional_tensor import FunctionalTensorMode
+
+    with enable_python_dispatcher(), FunctionalTensorMode(pre_dispatch=True):
+        return fn()
+
+
+def _native_functionalization(fn):
+    torch._enable_functionalization(reapply_views=True)
+    try:
+        return fn()
+    finally:
+        torch._disable_functionalization()
+
+
+def _vmap(fn):
+    out = []
+    torch.func.vmap(lambda x: out.append(fn()) or x)(torch.zeros(1))
+    return out[0]
+
+
+@pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
+class TestCachedScalarTensorBinding:
+    """Test _C._cached_scalar_tensor, the Python binding of the scalar cache."""
+
+    @pytest.mark.parametrize(
+        "value, dtype",
+        [(4105, torch.int64), (4106, torch.int32), (2.5, torch.float32), (True, torch.bool)],
+    )
+    def test_returns_the_same_slot_for_a_value(self, value, dtype):
+        a, b = _cached(value, dtype), _cached(value, dtype)
+        assert a.device.type == "neuron" and a.dtype == dtype and a.dim() == 0
+        assert a.item() == value and a.data_ptr() == b.data_ptr()
+
+    def test_distinct_values_get_distinct_slots(self):
+        assert _cached(4107).data_ptr() != _cached(4108).data_ptr()
+
+    def test_device_without_index_is_the_current_device(self):
+        a = torch_neuronx._C._cached_scalar_tensor(4109, torch.int64, None)
+        assert a.device == torch.device("neuron", torch.neuron.current_device())
+        assert a.data_ptr() == _cached(4109).data_ptr()
+
+    @pytest.mark.parametrize(
+        "mode",
+        [_fake_mode, _pre_dispatch_mode, _native_functionalization, _vmap],
+        ids=["fake_mode", "pre_dispatch_mode", "native_functionalization", "vmap"],
+    )
+    def test_returns_none_under_a_mode(self, mode):
+        # A trace or a transform needs its own tensor, so the binding returns None.
+        assert mode(lambda: _cached(4110)) is None
+        assert _cached(4110) is not None
+
+    @pytest.mark.parametrize("value, warm", [(4111, False), (4112, True)], ids=["empty", "warm"])
+    def test_returns_none_in_compile_only_mode(self, value, warm):
+        # Compile-only mode runs no kernel, so it gets None also for a value written before.
+        from torch_neuronx.compiler import compile_only
+
+        before = _cached(value) if warm else None
+        with compile_only():
+            assert _cached(value) is None
+        after = _cached(value)
+        assert after.item() == value
+        assert before is None or after.data_ptr() == before.data_ptr()
+
+
 @pytest.mark.skipif(torch_neuronx.device_count() == 0, reason="No Neuron devices available")
 @pytest.mark.usefixtures("clean_device_state")
 @pytest.mark.xdist_group("oom_serial")

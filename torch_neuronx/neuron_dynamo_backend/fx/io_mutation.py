@@ -28,6 +28,8 @@ from typing import Any
 
 import torch
 
+import torch_neuronx
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,6 +98,19 @@ class PassMutations:
     output_mutations: list[IOMutation] = field(default_factory=list)
 
 
+def _cached_shard_index_tensor(index, device, params, original_inputs):
+    """Return the scalar cache's int64 tensor of ``params["shard_index"]`` on ``device``."""
+    value = int(params["shard_index"])
+    cached = None
+    # The binding cannot see Dynamo or a torch function mode. Under one, make a new tensor.
+    if not torch.compiler.is_compiling() and not torch._C._is_torch_function_mode_enabled():
+        device = torch.device(device)
+        if device.type == "neuron":
+            # The slot is shared by the process. This is safe because the NEFF only reads it.
+            cached = torch_neuronx._C._cached_scalar_tensor(value, torch.int64, device.index)
+    return cached if cached is not None else torch.tensor(value, dtype=torch.int64, device=device)
+
+
 TRANSFORM_REGISTRY: dict[str, Callable[[int, str, dict, list], Any]] = {
     "none": lambda index, device, params, original_inputs: None,
     "shard_index": lambda index, device, params, original_inputs: torch.tensor(
@@ -106,14 +121,25 @@ TRANSFORM_REGISTRY: dict[str, Callable[[int, str, dict, list], Any]] = {
     ),
 }
 
+# Input transforms that only the executor passes to apply_input_mutations. The executor reuses one
+# tensor at each call: a new host-to-device write makes the next graph wait for the previous one.
+_EXECUTOR_INPUT_TRANSFORMS: dict[str, Callable[[int, str, dict, list], Any]] = {
+    "shard_index": _cached_shard_index_tensor,
+}
 
-def _apply_input_mutation(values: list, m: IOMutation, device: str) -> list:
+
+def _apply_input_mutation(
+    values: list, m: IOMutation, device: str, transforms: dict | None = None
+) -> list:
     """Apply one input ADD/REMOVE mutation. ALIAS mutations are skipped."""
     if m.kind == MutationKind.REMOVE:
         remove_set = set(m.indices)
         return [v for i, v in enumerate(values) if i not in remove_set]
     if m.kind == MutationKind.ADD:
-        fn = TRANSFORM_REGISTRY[m.transform_key]
+        if transforms is not None and m.transform_key in transforms:
+            fn = transforms[m.transform_key]
+        else:
+            fn = TRANSFORM_REGISTRY[m.transform_key]
         params = m.transform_params or {}
         add_set = set(m.indices)
         result = []
@@ -472,6 +498,7 @@ def apply_input_mutations(
     inputs: list,
     pass_mutations: list[PassMutations],
     device: str,
+    transforms: dict | None = None,
 ) -> list:
     """Apply input mutations from caller space to NEFF space.
 
@@ -479,6 +506,8 @@ def apply_input_mutations(
         inputs (list): Values matching the original caller signature.
         pass_mutations (list[PassMutations]): Ordered pass-local mutation records.
         device (str): Device used by transforms that generate values.
+        transforms (dict | None, optional): Transforms used instead of the TRANSFORM_REGISTRY
+            entries with the same keys. Defaults to ``None``.
 
     Returns:
         list: Values matching the post-pass NEFF input signature.
@@ -490,7 +519,7 @@ def apply_input_mutations(
     values = inputs
     for pm in pass_mutations:
         for m in pm.input_mutations:
-            values = _apply_input_mutation(values, m, device)
+            values = _apply_input_mutation(values, m, device, transforms)
     return values
 
 

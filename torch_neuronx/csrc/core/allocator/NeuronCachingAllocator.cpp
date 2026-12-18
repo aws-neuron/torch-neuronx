@@ -1,5 +1,6 @@
 #include "NeuronCachingAllocator.h"
 
+#include <ATen/Dispatch.h>
 #include <ATen/core/TensorBody.h>
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/DeviceType.h>
@@ -581,6 +582,15 @@ std::optional<at::Tensor> createCachedScalarTensor(const void* host_data, size_t
   // 0-dim scalar tensor: empty sizes and strides.
   tensor.unsafeGetTensorImpl()->set_sizes_and_strides(c10::IntArrayRef{}, c10::IntArrayRef{});
   return tensor;
+}
+
+std::optional<at::Tensor> createCachedScalarTensor(const c10::Scalar& value, c10::ScalarType dtype,
+                                                   int device_id) {
+  return AT_DISPATCH_ALL_TYPES_AND3(
+      at::kBool, at::kHalf, at::kBFloat16, dtype, "createCachedScalarTensor", [&] {
+        scalar_t host_value = value.to<scalar_t>();
+        return createCachedScalarTensor(&host_value, sizeof(host_value), dtype, device_id);
+      });
 }
 
 namespace lazy {
