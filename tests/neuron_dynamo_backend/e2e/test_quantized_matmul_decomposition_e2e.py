@@ -12,6 +12,7 @@ from torch.testing._internal.common_quantization import (
     _group_quantize_tensor_symmetric,
 )
 
+from torch_neuronx import _quantized_matmul as quantized_matmul
 from torch_neuronx.neuron_dynamo_backend.decompositions import get_decomposition_table
 
 Q_GROUP = 32
@@ -97,3 +98,27 @@ class TestQuantizedMatmulDecompositionE2E:
         assert _mean_rel_err(res.cpu(), ref) < 0.05
         rel = (res.cpu() - ref).abs() / ref.abs().clamp(min=torch.finfo(ref.dtype).eps)
         assert bool((rel < 0.06).all())
+
+    @pytest.mark.parametrize(
+        "n,k,block_size,scale_dtype", [(13, 96, 32, torch.bfloat16), (13, 40, 40, torch.float32)]
+    )
+    def test_dyn_quant_kleidiai_layout(self, monkeypatch, n, k, block_size, scale_dtype):
+        """The KleidiAI pack and matmul run in one graph, and give the same math on CPU. The
+        test forces KleidiAI, so it runs on any host."""
+        monkeypatch.setattr(torch.backends.kleidiai, "is_available", lambda: True)
+        torch.manual_seed(1)
+        a = torch.rand(5, k)
+        w, sz = _group_quantize_tensor_symmetric(torch.rand(k, n), n_bit=4, groupsize=block_size)
+        sz = sz.to(scale_dtype)
+        bias = torch.rand(n)
+
+        def fn(a, w, sz, bias):
+            packed = torch._dyn_quant_pack_4bit_weight(w, sz, bias, block_size, k, n)
+            return torch._dyn_quant_matmul_4bit(a, packed, block_size, k, n)
+
+        with torch.no_grad():
+            res = _compile(fn)(a.to("neuron"), w.to("neuron"), sz.to("neuron"), bias.to("neuron"))
+        packed = quantized_matmul.dyn_quant_pack_4bit_weight(w, sz, bias, block_size, k, n)
+        assert packed.dtype == torch.uint8
+        ref = quantized_matmul.dyn_quant_matmul_4bit(a, packed, block_size, k, n)
+        torch.testing.assert_close(res.cpu(), ref, rtol=2e-2, atol=2e-2)

@@ -136,6 +136,7 @@
       },
       "forked": true,
       "ignore": [
+        "tests/distributed/collective_ops/test_alltoall_v_16_ranks.py",
         "tests/distributed/collective_ops/test_multistream_collectives_with_host_cc.py",
         "tests/distributed/collective_ops/test_strided_collectives_perf.py",
         "tests/distributed/test_neuron_token_switch_ep64.py"
@@ -150,6 +151,7 @@
     {
       "forked": true,
       "items": [
+        "tests/distributed/collective_ops/test_alltoall_v_16_ranks.py",
         "tests/distributed/collective_ops/test_strided_collectives_perf.py"
       ],
       "node": "dist-unit-tests",
@@ -161,6 +163,7 @@
       },
       "forked": true,
       "ignore": [
+        "tests/distributed/collective_ops/test_alltoall_v_16_ranks.py",
         "tests/distributed/collective_ops/test_multistream_collectives_with_host_cc.py",
         "tests/distributed/collective_ops/test_strided_collectives_perf.py",
         "tests/distributed/test_neuron_token_switch_ep64.py"

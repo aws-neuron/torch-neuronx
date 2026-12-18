@@ -241,6 +241,7 @@ constexpr LoweringVariable kLoweringEnvironment[] = {
     {"NEURON_USE_SPLIT_ALLGATHER", ValueAtFirstCall},
     {"NEURON_USE_SPLIT_REDUCE_SCATTER", ValueAtFirstCall},
     {"NEURON_USE_NKI_ALLTOALLV"},
+    {"NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE"},
     // Read by the NKI compiler when a lowering traces an NKI kernel.
     {"NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"},
     {"NKI_USE_COLZ"},

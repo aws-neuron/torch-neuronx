@@ -8,10 +8,12 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
@@ -238,6 +240,20 @@ std::vector<std::pair<at::Tensor, at::Tensor>> UseInt64Words(std::vector<at::Ten
     t = dense.dim() == 0 ? words.reshape({1, 2}) : words;
   }
   return copies;
+}
+
+// A trn2 chip has 8 physical cores, so it holds 8 / LNC ranks.
+int64_t RanksPerChip() {
+  return 8 / std::max(1, std::atoi(at::neuron::utils::GetLogicalNeuronCores().c_str()));
+}
+
+// Round a row count up to one of 8 sizes for each power of two (at most 12.5% padding).
+// MoE routing changes the splits on each step, and this limits the compiled NEFF shapes to a
+// few sizes. Use the same rule as _bucket_rows in torch_neuronx/distributed/ops/all_to_all_v.py.
+int64_t BucketRows(int64_t rows) {
+  if (rows <= 8) return rows;
+  const int64_t step = int64_t{1} << (63 - __builtin_clzll(static_cast<uint64_t>(rows)) - 3);
+  return (rows + step - 1) / step * step;
 }
 
 }  // namespace
@@ -1575,52 +1591,86 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::barrier(const c10d::BarrierOptions
   return work;
 }
 
-std::vector<std::vector<int>> NeuronBackend::ValidateNkiAllToAllV() {
-  auto current_ranks = GetReplicaGroups()[0];
-  int64_t rg_size = static_cast<int64_t>(current_ranks.size());
-  auto replica_groups = CreateGlobalReplicaGroups(global_world_size_, current_ranks);
-
-  TORCH_CHECK(rg_size == 4 || rg_size == 8 || rg_size == 16 || rg_size % 32 == 0,
-              "all_to_all_v: unsupported world size ", rg_size,
-              ", supported sizes: 4, 8, 16, or multiples of 32");
-  for (size_t i = 0; i < replica_groups.size(); ++i) {
-    const auto& g = replica_groups[i];
-    TORCH_CHECK(!g.empty() && g[0] % rg_size == 0,
-                "all_to_all_v: replica group start ranks must be multiples of world size (",
-                rg_size, "), found: group[", i, "] starts at rank ", g.empty() ? -1 : g[0]);
+bool NeuronBackend::NkiAllToAllVSupportsGroup() const {
+  const int64_t n = static_cast<int64_t>(group_ranks_.size());
+  if (!(n == 4 || n == 8 || n == 16 || n % 32 == 0)) return false;
+  // The NKI kernel needs each replica group to start at a multiple of the group size.
+  bool aligned = true;
+  for (const auto& g : GetFullReplicaGroups()) aligned = aligned && !g.empty() && g[0] % n == 0;
+  const std::string instance_type = at::neuron::utils::GetInstanceType();
+  if (instance_type.rfind("trn3", 0) == 0) {
+    // trn3 all_to_all_v needs LNC=2.
+    return aligned && at::neuron::utils::GetLogicalNeuronCores() == "2";
   }
+  if (instance_type.rfind("trn2", 0) != 0) return aligned;
+  // trn2 all_to_all_v supports a group on one chip, or 8 ranks on two chips.
+  return aligned && (n <= RanksPerChip() || n == 8);
+}
+
+int64_t NeuronBackend::NkiAllToAllVMaxBytes() const {
+  // trn2 all_to_all_v on more than one chip supports buffers up to 8 MiB, and up to half of
+  // the RDH channel buffer (NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE, 40 MiB by default).
+  constexpr int64_t kNoLimit = std::numeric_limits<int64_t>::max();
+  if (at::neuron::utils::GetInstanceType().rfind("trn2", 0) != 0) return kNoLimit;
+  const int64_t ranks_per_chip = RanksPerChip();
+  std::set<int64_t> chips;
+  for (int r : group_ranks_) chips.insert(r / ranks_per_chip);
+  if (chips.size() < 2) return kNoLimit;
+  const char* env = std::getenv("NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE");
+  // Parse the value as the runtime does (strtol with base 0).
+  const int64_t buffer_bytes = env != nullptr ? std::strtoll(env, nullptr, 0) : 0;
+  return std::min(int64_t{8} << 20, (buffer_bytes > 0 ? buffer_bytes : int64_t{40} << 20) / 2);
+}
+
+std::vector<int64_t> NeuronBackend::AllReduceMax(const std::vector<int64_t>& values,
+                                                 const at::Device& device) {
+  std::vector<at::Tensor> tensors = {
+      torch::tensor(values, torch::dtype(torch::kInt64)).to(torch::kInt32).to(device)};
+  c10d::AllreduceOptions opts;
+  opts.reduceOp = c10d::ReduceOp::MAX;
+  allreduce(tensors, opts)->wait();
+  auto reduced = tensors[0].to(torch::kCPU, torch::kInt64);
+  return {reduced.data_ptr<int64_t>(), reduced.data_ptr<int64_t>() + reduced.numel()};
+}
+
+std::vector<std::vector<int>> NeuronBackend::ValidateNkiAllToAllV() {
   // TRN3 NeuronSwitch fabric requires LNC=2 (host-side guard; see api doc restrictions).
   const std::string lnc = at::neuron::utils::GetLogicalNeuronCores();
   const std::string instance_type = at::neuron::utils::GetInstanceType();
-  const bool is_switch_fabric = (instance_type == "trn3" || instance_type == "trn3u");
+  const bool is_switch_fabric = instance_type.rfind("trn3", 0) == 0;
   TORCH_CHECK(!is_switch_fabric || lnc == "2",
               "all_to_all_v requires LNC=2 on NeuronSwitch (Trn3) instances, got LNC=", lnc);
-  return replica_groups;
+  return GetFullReplicaGroups();
 }
 
-void NeuronBackend::SubmitNkiAllToAllV(at::Tensor& output_tensor, at::Tensor& input_tensor,
-                                       const std::vector<int64_t>& output_split_sizes,
-                                       const std::vector<int64_t>& input_split_sizes) {
+std::optional<int64_t> NeuronBackend::SubmitNkiAllToAllV(
+    at::Tensor& output_tensor, at::Tensor& input_tensor,
+    const std::vector<int64_t>& output_split_sizes, const std::vector<int64_t>& input_split_sizes) {
   auto replica_groups = ValidateNkiAllToAllV();
   // Reentrant-safe: this method is entered from Python with the GIL held, so nested
   // acquisition here does not deadlock. One driver serves both backends.
   py::gil_scoped_acquire gil;
   py::object fn = py::module_::import("torch_neuronx.distributed.ops.all_to_all_v")
                       .attr("nki_all_to_all_v_single");
-  fn(output_tensor, input_tensor, py::cast(output_split_sizes), py::cast(input_split_sizes),
-     py::cast(replica_groups));
+  py::object max_chunk =
+      fn(output_tensor, input_tensor, py::cast(output_split_sizes), py::cast(input_split_sizes),
+         py::cast(replica_groups), py::arg("max_buffer_bytes") = NkiAllToAllVMaxBytes());
+  if (max_chunk.is_none()) return std::nullopt;
+  return max_chunk.cast<int64_t>();
 }
 
-void NeuronBackend::SubmitNkiAllToAllV(std::vector<at::Tensor>& output_tensors,
-                                       at::Tensor& input_tensor,
-                                       const std::vector<int64_t>& output_split_sizes,
-                                       const std::vector<int64_t>& input_split_sizes) {
+std::optional<int64_t> NeuronBackend::SubmitNkiAllToAllV(
+    std::vector<at::Tensor>& output_tensors, at::Tensor& input_tensor,
+    const std::vector<int64_t>& output_split_sizes, const std::vector<int64_t>& input_split_sizes) {
   auto replica_groups = ValidateNkiAllToAllV();
   py::gil_scoped_acquire gil;
   py::object fn = py::module_::import("torch_neuronx.distributed.ops.all_to_all_v")
                       .attr("nki_all_to_all_v_single");
-  fn(py::cast(output_tensors), input_tensor, py::cast(output_split_sizes),
-     py::cast(input_split_sizes), py::cast(replica_groups));
+  py::object max_chunk = fn(py::cast(output_tensors), input_tensor, py::cast(output_split_sizes),
+                            py::cast(input_split_sizes), py::cast(replica_groups),
+                            py::arg("max_buffer_bytes") = NkiAllToAllVMaxBytes());
+  if (max_chunk.is_none()) return std::nullopt;
+  return max_chunk.cast<int64_t>();
 }
 
 c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall(std::vector<at::Tensor>& output_tensors,
@@ -1666,16 +1716,16 @@ c10::intrusive_ptr<NeuronWork> NeuronBackend::SubmitAllToAll(
     }
   }
 
-  // Early return for all-empty inputs
+  // The row width is the same on all ranks. If it is 0, no rank has data.
+  if (!input_tensors.empty() && c10::multiply_integers(input_tensors[0].sizes().slice(1)) == 0) {
+    return CreateWork(output_tensors, {}, c10d::OpType::ALLTOALL, async_op);
+  }
   bool all_empty = true;
   for (const auto& t : input_tensors) {
     if (t.numel() > 0) {
       all_empty = false;
       break;
     }
-  }
-  if (all_empty && !UseNkiAllToAllV()) {
-    return CreateWork(output_tensors, {}, c10d::OpType::ALLTOALL, async_op);
   }
   // An empty local rank may still have peers exchanging data with each other. It must
   // enter the same variable-count collective rather than returning locally.
@@ -1686,15 +1736,8 @@ c10::intrusive_ptr<NeuronWork> NeuronBackend::SubmitAllToAll(
   // The even list-form path below is untouched (bit-identical for the common equal-chunk
   // case). This enables torchtitan's standard MoE token dispatcher (dist.all_to_all with
   // per-rank-variable input/output chunks) on Neuron.
-  if (unequal_chunks) {
-    TORCH_CHECK(UseNkiAllToAllV(),
-                "alltoall: input/output chunks have unequal shapes (variable-split all-to-all), "
-                "which requires the native NKI all_to_all_v path. Remove "
-                "NEURON_USE_NKI_ALLTOALLV=0 or set it to 1; this requires NRT runtime-lib >= "
-                "2.x.62579 and "
-                "its matched collectives >= 2.x.63596. The equal-shape list form does not support "
-                "per-rank variable counts.");
-
+  std::optional<int64_t> group_max_rows;
+  if (unequal_chunks && UseNkiAllToAllV() && NkiAllToAllVSupportsGroup()) {
     std::vector<int64_t> in_sizes(input_tensors.size());
     std::vector<int64_t> out_sizes(output_tensors.size());
     for (size_t i = 0; i < input_tensors.size(); ++i) in_sizes[i] = input_tensors[i].size(0);
@@ -1707,11 +1750,54 @@ c10::intrusive_ptr<NeuronWork> NeuronBackend::SubmitAllToAll(
 
     auto work = CreateWork(output_tensors, input_tensors, c10d::OpType::ALLTOALL, async_op);
     try {
-      SubmitNkiAllToAllV(output_tensors, concat_in, out_sizes, in_sizes);
+      group_max_rows = SubmitNkiAllToAllV(output_tensors, concat_in, out_sizes, in_sizes);
       work->stash({concat_in});
     } catch (...) {
       work->setException(std::current_exception());
       FinishWork(work, async_op);
+      throw;
+    }
+    if (!group_max_rows) return work;
+    FinishWork(work, false);
+    TORCH_WARN_ONCE("alltoall: the all_to_all_v buffer is larger than the runtime limit of ",
+                    NkiAllToAllVMaxBytes(), " bytes. The backend uses the padded even all-to-all.");
+  }
+
+  if (unequal_chunks && !group_max_rows && UseNkiAllToAllV()) {
+    TORCH_WARN_ONCE("alltoall: the runtime cannot run all_to_all_v on this ", group_ranks_.size(),
+                    "-rank group. The backend uses the padded even all-to-all.");
+  }
+  if (unequal_chunks) {
+    // Pad every chunk to the largest chunk of the group, so all ranks compile the same NEFF.
+    if (!group_max_rows) {
+      int64_t local_max = 0;
+      for (const auto& t : input_tensors) local_max = std::max(local_max, t.size(0));
+      group_max_rows = AllReduceMax({local_max}, input_tensors[0].device())[0];
+    }
+    if (*group_max_rows == 0) {
+      return CreateWork(output_tensors, {}, c10d::OpType::ALLTOALL, async_op);
+    }
+    const int64_t max_rows = BucketRows(*group_max_rows);
+    auto padded = [max_rows](const at::Tensor& t) {
+      auto shape = t.sizes().vec();
+      shape[0] = max_rows;
+      return torch::zeros(shape, t.options());
+    };
+    std::vector<at::Tensor> padded_in, padded_out;
+    for (const auto& t : input_tensors) {
+      padded_in.push_back(padded(t));
+      if (t.size(0) > 0) padded_in.back().slice(0, 0, t.size(0)).copy_(t);
+    }
+    for (const auto& t : output_tensors) padded_out.push_back(padded(t));
+    auto work = SubmitAllToAll(padded_out, padded_in, opts);
+    try {
+      for (size_t i = 0; i < output_tensors.size(); ++i) {
+        const int64_t rows = output_tensors[i].size(0);
+        if (rows > 0) output_tensors[i].copy_(padded_out[i].slice(0, 0, rows));
+      }
+    } catch (...) {
+      work->setException(std::current_exception());
+      FinishWork(work, opts.asyncOp);
       throw;
     }
     return work;
@@ -1777,71 +1863,91 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall_base(
   // With implicit equal splits, a locally empty rank implies that every peer also has
   // empty equal splits. Explicit zero splits can instead describe a rank that sends and
   // receives nothing while other peers exchange data, so that rank must participate.
-  if (locally_empty && !has_explicit_splits) {
+  // The row width is the same on all ranks. If it is 0, no rank has data.
+  const bool zero_width = c10::multiply_integers(input_tensor.sizes().slice(1)) == 0;
+  if (locally_empty && (!has_explicit_splits || zero_width)) {
     auto work = CreateWork({output_tensor}, {input_tensor}, c10d::OpType::ALLTOALL_BASE, false);
     FinishWork(work, false);
     return work;
   }
 
-  // Fast path: even splits (all sizes equal on both sides) — delegate to alltoall.
-  bool even_in = std::all_of(in_sizes.begin() + 1, in_sizes.end(),
-                             [&](int64_t s) { return s == in_sizes[0]; });
-  bool even_out = std::all_of(out_sizes.begin() + 1, out_sizes.end(),
-                              [&](int64_t s) { return s == out_sizes[0]; });
-  if (even_in && even_out && !locally_empty) {
+  // Select the path from whether split sizes are given, not from their values. A rank sees
+  // only its own splits.
+  if (!has_explicit_splits) {
     auto input_list = input_tensor.split(in_sizes[0], 0);
     auto output_list = output_tensor.split(out_sizes[0], 0);
     std::vector<at::Tensor> in_vec(input_list.begin(), input_list.end());
     std::vector<at::Tensor> out_vec(output_list.begin(), output_list.end());
-    return alltoall(out_vec, in_vec, opts);
+    auto work = SubmitAllToAll(out_vec, in_vec, opts);
+    FinishWork(work, opts.asyncOp);
+    return work;
   }
 
-  // Uneven splits with the NKI all_to_all_v kernel. Sends exactly the requested
-  // per-rank counts with no send-side padding. The NKI branch bypasses alltoall(),
-  // so we re-check the
-  // world-size / replica-group constraints enforced by alltoall(), plus an LNC=2
-  // guard for the NeuronSwitch (Trn3) fabric.
-  //
-  // The kernel only serves replica groups made of whole devices (4 ranks per device
-  // under LNC=2): sizes 4, 8, 16, or multiples of 32. A 2-rank group is half a device;
-  // the kernel does not reject it, it hangs. Such groups take the padded even
-  // all-to-all below instead. This is what torch's ring-attention backward needs: it
-  // expresses the grad-KV rotation as a permute_tensor, i.e. an uneven
-  // all_to_all_single, on the context-parallel group.
   const bool use_nki = UseNkiAllToAllV();
-  const bool nki_supports_group =
-      group_size == 4 || group_size == 8 || group_size == 16 || group_size % 32 == 0;
+  const bool nki_supports_group = NkiAllToAllVSupportsGroup();
+  std::optional<int64_t> group_max_rows;
   if (use_nki && nki_supports_group) {
     auto work =
         CreateWork({output_tensor}, {input_tensor}, c10d::OpType::ALLTOALL_BASE, opts.asyncOp);
     try {
-      SubmitNkiAllToAllV(output_tensor, input_tensor, out_sizes, in_sizes);
+      group_max_rows = SubmitNkiAllToAllV(output_tensor, input_tensor, out_sizes, in_sizes);
     } catch (...) {
       work->setException(std::current_exception());
       FinishWork(work, opts.asyncOp);
       throw;
     }
+    if (!group_max_rows) {
+      FinishWork(work, opts.asyncOp);
+      return work;
+    }
+    FinishWork(work, false);
+    const auto chunk_is_max = [&](int64_t rows) { return rows == *group_max_rows; };
+    if (!std::all_of(in_sizes.begin(), in_sizes.end(), chunk_is_max)) {
+      TORCH_WARN_ONCE("alltoall_base: the all_to_all_v buffer is larger than the runtime limit of ",
+                      NkiAllToAllVMaxBytes(),
+                      " bytes. The backend uses the padded even all-to-all.");
+    }
+  } else if (use_nki) {
+    TORCH_WARN_ONCE("alltoall_base: the runtime cannot run all_to_all_v on this ", group_size,
+                    "-rank group. The backend uses the padded even all-to-all.");
+  }
+
+  // Uneven splits: pad each chunk to the largest chunk of the group, do an even alltoall via
+  // SubmitAllToAll(), then unpad into output. The returned Work also covers the unpad
+  // copies, so a consumer on another stream that waits for it reads the final output.
+  // HW capability checks live in SubmitAllToAll() itself.
+  if (!group_max_rows) {
+    const auto [lo, hi] = std::minmax_element(in_sizes.begin(), in_sizes.end());
+    const auto group = AllReduceMax({*hi, -*lo}, input_tensor.device());
+    // Chunks of one size on all ranks keep their size. Other chunks round up to a bucket.
+    group_max_rows = group[0] == -group[1] ? group[0] : BucketRows(group[0]);
+  }
+  const int64_t max_in_size = *group_max_rows;
+  if (max_in_size == 0) {
+    auto work = CreateWork({output_tensor}, {input_tensor}, c10d::OpType::ALLTOALL_BASE, false);
+    FinishWork(work, false);
+    return work;
+  }
+
+  // A rank whose chunks all have the padded size sends and receives them in place. The
+  // collective has the same shapes as on the ranks that pad.
+  const auto is_padded_size = [max_in_size](int64_t rows) { return rows == max_in_size; };
+  if (std::all_of(in_sizes.begin(), in_sizes.end(), is_padded_size) &&
+      std::all_of(out_sizes.begin(), out_sizes.end(), is_padded_size)) {
+    auto input_list = input_tensor.split(max_in_size, 0);
+    auto output_list = output_tensor.split(max_in_size, 0);
+    std::vector<at::Tensor> in_vec(input_list.begin(), input_list.end());
+    std::vector<at::Tensor> out_vec(output_list.begin(), output_list.end());
+    auto work = SubmitAllToAll(out_vec, in_vec, opts);
     FinishWork(work, opts.asyncOp);
     return work;
   }
 
-  if (use_nki) {
-    TORCH_WARN_ONCE("alltoall_base: uneven splits on a ", group_size,
-                    "-rank group cannot use the NKI all_to_all_v kernel (supported group "
-                    "sizes: 4, 8, 16, or multiples of 32); using the padded even all-to-all "
-                    "fallback. The fallback is only correct when every rank's largest send "
-                    "chunk has the same size, e.g. the permute_tensor pattern.");
-  }
-
-  // Uneven splits: pad each sender's chunks to max_in_size, do an even alltoall via
-  // SubmitAllToAll(), then unpad into output. The returned Work also covers the unpad
-  // copies, so a consumer on another stream that waits for it reads the final output.
-  // HW capability checks live in SubmitAllToAll() itself.
-  int64_t max_in_size = *std::max_element(in_sizes.begin(), in_sizes.end());
-
   // Build padded_input: single allocation, copy each non-empty chunk into its slot.
   // Shorter chunks / empty slots are implicitly zero-padded (torch::zeros init).
-  auto padded_input = torch::zeros({group_size * max_in_size}, input_tensor.options());
+  auto padded_in_shape = input_tensor.sizes().vec();
+  padded_in_shape[0] = group_size * max_in_size;
+  auto padded_input = torch::zeros(padded_in_shape, input_tensor.options());
   int64_t in_offset = 0;
   for (int64_t i = 0; i < group_size; ++i) {
     int64_t size = in_sizes[i];
@@ -1853,7 +1959,9 @@ c10::intrusive_ptr<c10d::Work> NeuronBackend::alltoall_base(
   }
   // padded_output uses max_in_size as the uniform recv stride: every sender pads to the
   // same max_in_size, so every receiver slot is max_in_size.
-  auto padded_output = torch::zeros({group_size * max_in_size}, output_tensor.options());
+  auto padded_out_shape = output_tensor.sizes().vec();
+  padded_out_shape[0] = group_size * max_in_size;
+  auto padded_output = torch::zeros(padded_out_shape, output_tensor.options());
 
   auto padded_in_list = padded_input.split(max_in_size, 0);
   auto padded_out_list = padded_output.split(max_in_size, 0);

@@ -8,7 +8,8 @@ namespace at::neuron {
 // Provides platform-specific settings like target architecture and logical core configuration.
 namespace utils {
 
-// Gets the current Neuron instance type from the runtime.
+// Gets the current Neuron instance type from the runtime. When the runtime does not know the
+// instance family, uses the platform family and switch type that the driver publishes in sysfs.
 //
 // Returns:
 //   Instance type string (e.g., "trn1", "trn2", "inf1", "inf2", etc.)
@@ -16,6 +17,8 @@ namespace utils {
 // Throws:
 //   std::runtime_error if the instance type cannot be determined or is unsupported
 std::string GetInstanceType();
+
+void SetSysfsRootForTesting(const std::string& root);
 
 // Gets the compilation target platform based on the current instance type.
 // Maps instance types (inf1, trn1, trn2, etc.) to compiler targets.

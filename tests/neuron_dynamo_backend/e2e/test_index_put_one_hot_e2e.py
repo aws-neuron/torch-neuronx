@@ -165,9 +165,7 @@ class TestIndexPutOneHotE2E:
     def test_zero_target_matches_bf16_matmul(self):
         """The GPT-OSS bias-gradient shape into zeros: bitwise equal to the bf16 one-hot matmul."""
         e, n, d = 33, 1 << 16, 2880
-        g = torch.Generator().manual_seed(14)
-        idx = torch.randint(0, e, (n,), generator=g)
-        v = torch.randn(n, d, generator=g).bfloat16()
+        idx, v = _rows(n, e, seed=14), _ints(n, d, seed=14, dtype=torch.bfloat16)
 
         def put(idx, v):
             return torch.zeros(e, d, dtype=v.dtype, device=v.device).index_put((idx,), v, True)

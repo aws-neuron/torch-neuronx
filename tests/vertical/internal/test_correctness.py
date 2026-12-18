@@ -192,3 +192,13 @@ class TestOutputFilters:
             aten.topk.default, (x, 4, -1, True, False), {}, lambda: actual, "aten::topk"
         )
         assert verdict.passed, verdict.detail
+
+
+class TestNativeDtypeOps:
+    def test_dyn_quant_pack_reference_keeps_the_scale_dtype(self):
+        op = aten._dyn_quant_pack_4bit_weight.default
+        w = torch.randint(0, 256, (8, 32), dtype=torch.uint8)
+        args = (w, torch.randn(16, dtype=torch.bfloat16), None, 32, 64, 8)
+        ref, precision = correctness.reference(op, args, {})
+        assert precision == "native"
+        torch.testing.assert_close(ref, op(*args), rtol=0, atol=0)

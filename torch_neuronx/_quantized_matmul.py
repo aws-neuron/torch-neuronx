@@ -10,11 +10,10 @@ with the meta kernel's output shape and dtype, nothing else.
 
 The dyn_quant pack is the weight bytes, then the scales, then the bias, all as
 float32. That is the CPU reference kernel's layout on a build without KleidiAI.
-With KleidiAI (aarch64), the CPU kernel and the meta kernel instead produce a
-KleidiAI-specific uint8 blob. Neuron does not implement that layout, so
-``check_dyn_quant_pack_4bit_weight`` and ``check_dyn_quant_matmul_4bit`` reject
-it instead of returning a result whose shape and dtype disagree with the meta
-kernel.
+With KleidiAI (aarch64), the CPU kernel and the meta kernel instead produce the
+KleidiAI uint8 layout. Neuron then produces the same bytes as CPU (see "KleidiAI
+layout" below), so a pack from either device works on the other.
+``_dyn_quant_matmul_4bit`` reads the layout from the dtype of ``packed_weights``.
 
 Input validation lives in the ``check_*`` functions, not in the math. They must
 see the caller's original dtypes. The eager lowering runs them through
@@ -25,6 +24,7 @@ widened int32 weights.
 """
 
 import torch
+from torch._meta_registrations import get_kai_packed_weight_size
 
 _FLOAT_INPUT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
@@ -101,19 +101,19 @@ def check_weight_int4pack_mm(x, w, q_group_size, q_scale_and_zeros, *args, **kwa
     )
 
 
-def _uses_kleidiai_layout(scales_zeros, block_size, in_features):
+def _uses_kleidiai_layout(scales_dtype, block_size, in_features):
     """True when the CPU and meta kernels would emit the KleidiAI uint8 blob.
 
     Same condition as ``meta__dyn_quant_pack_4bit_weight`` in
     torch/_meta_registrations.py.
     """
     return torch.backends.kleidiai.is_available() and (
-        (block_size == in_features and scales_zeros.dtype == torch.float)
+        (block_size == in_features and scales_dtype == torch.float)
         or (
             block_size < in_features
             and block_size % 32 == 0
             and in_features % block_size == 0
-            and scales_zeros.dtype == torch.bfloat16
+            and scales_dtype == torch.bfloat16
         )
     )
 
@@ -142,10 +142,6 @@ def check_dyn_quant_pack_4bit_weight(
         bias is None or bias.numel() == out_features,
         lambda: f"{op} : expect bias to have out_features = {out_features} elements",
     )
-    torch._check_not_implemented(
-        not _uses_kleidiai_layout(scales_zeros, block_size, in_features),
-        lambda: f"{op} : the KleidiAI packed layout is not supported on Neuron",
-    )
 
 
 def check_dyn_quant_matmul_4bit(
@@ -163,16 +159,28 @@ def check_dyn_quant_matmul_4bit(
         inp.size(1) == in_features,
         lambda: f"{op} : expect input.size(1) == in_features = {in_features}, got {inp.size(1)}",
     )
-    torch._check_not_implemented(
-        packed_weights.dtype == torch.float32,
-        lambda: f"{op} : expect packed_weights to be the float32 layout of "
-        f"_dyn_quant_pack_4bit_weight, got {packed_weights.dtype} "
-        "(the KleidiAI packed layout is not supported on Neuron)",
-    )
     torch._check(
         block_size > 0 and in_features % block_size == 0,
         lambda: f"{op} : expect in_features = {in_features} to be a multiple of "
         f"block_size = {block_size}",
+    )
+    if packed_weights.dtype == torch.uint8:
+        torch._check(
+            block_size == in_features or block_size % 32 == 0,
+            lambda: f"{op}: Group size should be multiple of 32, in_features [{in_features}]. "
+            f"Provided {block_size}",
+        )
+        size = get_kai_packed_weight_size(4, out_features, in_features, block_size)
+        torch._check(
+            packed_weights.dim() == 1 and packed_weights.numel() == size,
+            lambda: f"{op} : expect packed_weights to be 1D with {size} elements "
+            f"(the KleidiAI layout), got shape {list(packed_weights.shape)}",
+        )
+        return
+    torch._check(
+        packed_weights.dtype == torch.float32,
+        lambda: f"{op} : expect packed_weights to be float32, or uint8 in the KleidiAI "
+        f"layout, got {packed_weights.dtype}",
     )
     base = out_features * in_features // 2 + out_features * in_features // block_size
     torch._check(
@@ -273,8 +281,173 @@ def weight_int4pack_mm(x, w, q_group_size, q_scale_and_zeros):
     return torch.mm(x.to(torch.float32), w_deq.t()).to(x.dtype)
 
 
-def dyn_quant_pack_4bit_weight(weights, scales_zeros, bias, block_size, in_features, out_features):
-    """Concatenate the weight bytes, the scales, and the bias into one float32 vector."""
+# KleidiAI layout
+#
+# On a KleidiAI host, PyTorch packs with the dotprod micro-kernel parameters nr = 8,
+# kr = 16, sr = 2 on every CPU (get_kai_packed_weight_size in
+# torch/_meta_registrations.py). The functions below write and read the bytes of the
+# KleidiAI pack routines for those parameters:
+#   groupwise, bf16 scales:     kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0
+#   channelwise, fp32 scales:   kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0
+# Each group of 8 rows holds the 4-bit values, then per-row values. A row past N
+# repeats row N - 1, like the clamped reads of the pack routines.
+
+_KAI_NR = 8
+
+
+def _round_up(x, multiple):
+    return (x + multiple - 1) // multiple * multiple
+
+
+def _pad_rows(x, rows):
+    """Repeat the last row of x until x has ``rows`` rows."""
+    if x.shape[0] == rows:
+        return x
+    return torch.cat([x, x[-1:].expand(rows - x.shape[0], *x.shape[1:])])
+
+
+def _f32_bytes(x):
+    """float32 [...] -> its little-endian bytes [..., 4] as int32."""
+    return _int32_to_bytes(x.to(torch.float32).contiguous().view(torch.int32))
+
+
+def _bytes_f32(b):
+    """Inverse of ``_f32_bytes``."""
+    return _bytes_to_int32(b).view(torch.float32)
+
+
+def _kai_interleave(q):
+    """4-bit values [N', K'] -> KleidiAI bytes [N'/8, K'/32, 2, 8, 8].
+
+    N' is a multiple of 8 and K' a multiple of 32. The output dims are the row group,
+    the 32-value chunk of K, the half s, the row in the group, and the byte u. Byte u
+    holds k = 8 * s + u of the chunk in the low nibble and k + 16 in the high nibble.
+    The stored nibble is q ^ 8, a signed int4 for a zero point of 8.
+    """
+    n, k = q.shape
+    q = q.reshape(n // _KAI_NR, _KAI_NR, k // 32, 2, 2, 8)  # [R, row, chunk, lo/hi, s, u]
+    b = (q[:, :, :, 0] | (q[:, :, :, 1] << _shift_amount(q, 4))) ^ 0x88
+    return b.permute(0, 2, 3, 1, 4)
+
+
+def _kai_deinterleave(b, rows, cols):
+    """Inverse of ``_kai_interleave``: bytes [N'/8, K'/32, 2, 8, 8] -> int32 [N', K']."""
+    b = b.to(torch.int32)
+    lo = (b & 0xF) ^ 8
+    hi = ((b >> _shift_amount(b, 4)) & 0xF) ^ 8
+    q = torch.stack([lo, hi], dim=2)  # [R, chunk, lo/hi, s, row, u]
+    return q.permute(0, 4, 1, 2, 3, 5).reshape(rows, cols)
+
+
+def _kai_pack_groupwise(q, scales, bias, block_size):
+    """Per row group: for each block, the bytes then the bf16 scales. Then the float32
+    row sums and the float32 bias."""
+    n, k = q.shape
+    n_pad = _round_up(n, _KAI_NR)
+    groups, blocks = n_pad // _KAI_NR, k // block_size
+    q = _pad_rows(q, n_pad)
+    scales = _pad_rows(scales.reshape(n, blocks).to(torch.bfloat16), n_pad)
+    data = _kai_interleave(q).reshape(groups, blocks, -1)
+    # Read the bf16 bits with a same-size view. On Neuron, a 16-bit shift of the
+    # float32 bits gives zeros for some shapes (for example K = 4096, block_size = 128).
+    bits = scales.view(torch.int16).to(torch.int32) & 0xFFFF
+    scale_bytes = torch.stack([bits & 0xFF, (bits >> _shift_amount(bits, 8)) & 0xFF], dim=-1)
+    scale_bytes = scale_bytes.reshape(groups, _KAI_NR, blocks, 2)
+    scale_bytes = scale_bytes.permute(0, 2, 1, 3).reshape(groups, blocks, -1)
+    scales = scales.to(torch.float32)
+    # The pack routine adds (q - 8) * scale for each 16 values to a float32 sum, in pack
+    # order. A product has at most 8 + 8 significant bits, so it is exact, and the same
+    # sequence of adds gives the same bits.
+    piece = (q - 8).reshape(n_pad, k // 32, 2, 2, 8).sum(dim=(2, 4), dtype=torch.int32)
+    terms = piece.reshape(n_pad, blocks, -1).to(torch.float32) * scales.unsqueeze(-1)
+    sums = torch.zeros(n_pad, dtype=torch.float32, device=q.device)
+    for term in terms.reshape(n_pad, -1).unbind(1):
+        sums = sums + term
+    if bias is None:
+        bias = torch.zeros(n_pad, dtype=torch.float32, device=q.device)
+    else:
+        bias = _pad_rows(bias.reshape(n).to(torch.float32), n_pad)
+    row_groups = [
+        torch.cat([data, scale_bytes], dim=-1).reshape(groups, -1),
+        _f32_bytes(sums).reshape(groups, -1),
+        _f32_bytes(bias).reshape(groups, -1),
+    ]
+    return torch.cat(row_groups, dim=-1).reshape(-1)
+
+
+def _kai_pack_channelwise(q, scales, bias):
+    """Per row group: the bytes, then the int32 row sums * 16, the float32 scales / 16,
+    and the float32 bias. K is padded to a multiple of 32 with the zero point."""
+    n, k = q.shape
+    n_pad, k_pad = _round_up(n, _KAI_NR), _round_up(k, 32)
+    groups = n_pad // _KAI_NR
+    q = _pad_rows(q, n_pad)
+    if k_pad > k:
+        q = torch.cat([q, torch.full((n_pad, k_pad - k), 8, dtype=q.dtype, device=q.device)], 1)
+    sums = (q - 8).sum(dim=1, dtype=torch.int32) * 16
+    scales = _pad_rows(scales.reshape(n).to(torch.float32), n_pad) * 0.0625
+    if bias is None:
+        bias = torch.zeros(n_pad, dtype=torch.float32, device=q.device)
+    else:
+        bias = _pad_rows(bias.reshape(n).to(torch.float32), n_pad)
+    row_groups = [
+        _kai_interleave(q).reshape(groups, -1),
+        _int32_to_bytes(sums).reshape(groups, -1),
+        _f32_bytes(scales).reshape(groups, -1),
+        _f32_bytes(bias).reshape(groups, -1),
+    ]
+    return torch.cat(row_groups, dim=-1).reshape(-1)
+
+
+def _kai_unpack(packed, block_size, k, n):
+    """KleidiAI bytes -> 4-bit values [N, K], scales [N, K / block_size], bias [N]."""
+    n_pad = _round_up(n, _KAI_NR)
+    rows = packed.reshape(n_pad // _KAI_NR, -1)
+    groups = rows.shape[0]
+    tail = rows[:, -2 * 4 * _KAI_NR :].reshape(groups, 2, _KAI_NR, 4)
+    bias = _bytes_f32(tail[:, 1]).reshape(n_pad)
+    if block_size == k:
+        k_pad = _round_up(k, 32)
+        data = rows[:, : _KAI_NR * k_pad // 2].reshape(groups, k_pad // 32, 2, _KAI_NR, 8)
+        q = _kai_deinterleave(data, n_pad, k_pad)[:, :k]
+        scales = (_bytes_f32(tail[:, 0]).reshape(n_pad) * 16).unsqueeze(1)
+    else:
+        blocks, block_bytes = k // block_size, _KAI_NR * (block_size // 2 + 2)
+        data = rows[:, : blocks * block_bytes].reshape(groups, blocks, block_bytes)
+        q = _kai_deinterleave(
+            data[..., : _KAI_NR * block_size // 2].reshape(groups, k // 32, 2, _KAI_NR, 8),
+            n_pad,
+            k,
+        )
+        sb = data[..., _KAI_NR * block_size // 2 :].reshape(groups, blocks, _KAI_NR, 2)
+        scales = _bytes_f32(torch.cat([torch.zeros_like(sb), sb], dim=-1))
+        scales = scales.permute(0, 2, 1).reshape(n_pad, blocks)
+    return q[:n], scales[:n], bias[:n]
+
+
+def dyn_quant_pack_4bit_weight(
+    weights, scales_zeros, bias, block_size, in_features, out_features, scales_dtype=None
+):
+    """Pack the weights in the layout of the CPU and meta kernels on this host.
+
+    Without KleidiAI: the weight bytes, the scales, and the bias in one float32 vector.
+    With KleidiAI: the KleidiAI bytes in the dtype of ``weights``. That is uint8, except
+    in eager, where the dispatcher widens the inputs to int32. The dispatcher infers the
+    output dtype from the uint8 inputs, so it narrows the int32 bytes back to uint8.
+
+    ``scales_dtype`` is the caller's dtype of ``scales_zeros``. It selects the layout.
+    Eager passes it, because the dispatcher converts float64 scales to float32.
+    """
+    if scales_dtype is None:
+        scales_dtype = scales_zeros.dtype
+    if _uses_kleidiai_layout(scales_dtype, block_size, in_features):
+        n, k = out_features, in_features
+        q = _unpack_nibbles(weights.to(torch.int32).reshape(n, k // 2), high_first=False)
+        if block_size == k:
+            packed = _kai_pack_channelwise(q, scales_zeros, bias)
+        else:
+            packed = _kai_pack_groupwise(q, scales_zeros, bias, block_size)
+        return packed.to(weights.dtype)
     parts = [weights.reshape(-1).to(torch.float32), scales_zeros.reshape(-1).to(torch.float32)]
     if bias is not None:
         parts.append(bias.reshape(-1).to(torch.float32))
@@ -284,17 +457,25 @@ def dyn_quant_pack_4bit_weight(weights, scales_zeros, bias, block_size, in_featu
 def dyn_quant_matmul_4bit(inp, packed_weights, block_size, in_features, out_features):
     """Unpack ``dyn_quant_pack_4bit_weight`` output, dequantize, then matmul.
 
-    Each weight byte holds two 4-bit values, the even k in the low nibble. The
-    values encode q + 8 with a symmetric per-block scale: w = (q - 8) * scale.
+    A float32 ``packed_weights`` holds the reference layout: each weight byte holds two
+    4-bit values, the even k in the low nibble. Any other dtype holds the KleidiAI
+    layout (uint8, or int32 after the eager dispatcher widens it). The values encode
+    q + 8 with a symmetric per-block scale: w = (q - 8) * scale.
     """
     n, k = out_features, in_features
-    n_w = n * k // 2
-    n_s = n * k // block_size
-    q = _unpack_nibbles(packed_weights[:n_w].to(torch.int32).reshape(n, k // 2), high_first=False)
-    scales = packed_weights[n_w : n_w + n_s].reshape(n, k // block_size)
+    if packed_weights.dtype != torch.float32:
+        q, scales, bias = _kai_unpack(packed_weights, block_size, k, n)
+    else:
+        n_w = n * k // 2
+        n_s = n * k // block_size
+        q = _unpack_nibbles(
+            packed_weights[:n_w].to(torch.int32).reshape(n, k // 2), high_first=False
+        )
+        scales = packed_weights[n_w : n_w + n_s].reshape(n, k // block_size)
+        bias = packed_weights[n_w + n_s :] if packed_weights.shape[0] > n_w + n_s else None
     w_deq = _dequantize_groups(q, block_size, scales)  # [N, K]
     # TODO: Dequantize and matmul in inp.dtype instead of float32 (see weight_int8pack_mm).
     out = torch.mm(inp.to(torch.float32), w_deq.t())
-    if packed_weights.shape[0] > n_w + n_s:
-        out = out + packed_weights[n_w + n_s :]
+    if bias is not None:
+        out = out + bias
     return out.to(inp.dtype)

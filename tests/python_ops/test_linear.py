@@ -42,7 +42,8 @@ class TestLinearRegistration:
             weight_cpu = torch.rand(shape2)
             input_neuron = input_cpu.to("neuron")
             weight_neuron = weight_cpu.to("neuron")
-            output_cpu = torch.nn.functional.linear(input_cpu, weight_cpu)
+            # A float64 reference. The float32 CPU result depends on the BLAS of the host.
+            output_cpu = torch.nn.functional.linear(input_cpu.double(), weight_cpu.double()).float()
             output_neuron = torch.nn.functional.linear(input_neuron, weight_neuron)
             assert_op_runs_on_neuron("aten::linear")
             torch.testing.assert_close(output_neuron.cpu(), output_cpu)
@@ -67,7 +68,9 @@ class TestLinearRegistration:
             input_neuron = input_cpu.to("neuron")
             weight_neuron = weight_cpu.to("neuron")
             bias_neuron = bias_cpu.to("neuron")
-            output_cpu = torch.nn.functional.linear(input_cpu, weight_cpu, bias=bias_cpu)
+            output_cpu = torch.nn.functional.linear(
+                input_cpu.double(), weight_cpu.double(), bias=bias_cpu.double()
+            ).float()
             output_neuron = torch.nn.functional.linear(
                 input_neuron, weight_neuron, bias=bias_neuron
             )

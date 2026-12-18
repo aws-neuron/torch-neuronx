@@ -59,7 +59,7 @@ builds host-side metadata and invokes the NKI kernel.
 retaining tensor refs in `NeuronWork`'s Future.
 
 **Runtime setup** (`_neuron_runtime_setup`, once on first PG creation): derive
-`LOCAL_RANK`/`LOCAL_WORLD_SIZE` -> set `NEURON_RT_VISIBLE_CORES`; rank 0 picks
+`LOCAL_RANK`/`LOCAL_WORLD_SIZE` -> set `NEURON_RT_VISIBLE_CORES`; rank 0 reserves
 a free port -> all ranks set `NEURON_RT_ROOT_COMM_ID`; call `_C._set_world_size`
 / `_set_rank` / `_set_local_world_size` / `_set_local_device_start_index`;
 `_lazy_init()`. With `LOCAL_RANK`/`LOCAL_WORLD_SIZE`, the first local rank of each
@@ -68,6 +68,13 @@ device peers in one request (`core_reset.py`, a claim file per device in a priva
 per-user dir under the temp dir). `_lazy_init()` always waits for the helper first;
 `init_process_group` ranks then call it with `NEURON_RT_RESET_CORES=0`. Local rank 0 runs `neuron-ls`
 once and shares its output through the store for `pin_to_numa`.
+
+Rank 0 holds the root port on all local interfaces until process exit. The socket
+never listens, so it accepts no connections. Both this socket and the NRT listeners
+must use `SO_REUSEPORT`. The hold prevents ordinary sockets from taking the port
+before a later HostCC bind. A process with the same user ID can still share the
+port if it explicitly sets `SO_REUSEPORT`; this is not a security boundary.
+A preset `NEURON_RT_ROOT_COMM_ID` skips the reservation.
 
 ## SPMD / mesh registry (contract)
 

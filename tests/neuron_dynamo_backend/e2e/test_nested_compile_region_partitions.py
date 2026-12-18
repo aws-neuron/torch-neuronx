@@ -49,6 +49,13 @@ pytestmark = [
 ]
 
 
+# These tests run on the device. Replace the conftest.py fixture, which sets the compile-only
+# target trn2, so that the NEFF matches the device.
+@pytest.fixture(autouse=True)
+def _compile_only_platform_env():
+    yield
+
+
 def _model(region: bool) -> nn.Module:
     def maybe_region(fn):
         return torch.compiler.nested_compile_region(fn) if region else fn
@@ -135,8 +142,6 @@ def _compile_and_train(tmp_path: Path, region: bool) -> Path:
     debug_dir = tmp_path / ("region" if region else "no_region")
     env = dict(os.environ)
     env.pop(INLINE_INVOKE_SUBGRAPH_ENV_VAR, None)
-    # The compile-only fixture of this directory sets it. The child process uses the device.
-    env.pop("NEURON_RT_FAKE_INSTANCE_TYPE", None)
     env.update(
         TORCH_NEURONX_DEBUG_DIR=str(debug_dir),
         TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS="1",

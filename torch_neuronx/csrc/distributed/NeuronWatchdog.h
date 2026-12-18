@@ -76,6 +76,25 @@ class NeuronWatchdog {
    */
   void cleanupCompletedShelves();
 
+  /**
+   * Stop the tensor release on all watchdog threads, and wait for a release in progress.
+   *
+   * A tensor release can take the GIL. Python 3.13 and earlier end a thread that waits for
+   * the GIL after interpreter finalization starts. The forced unwind of the watchdog thread
+   * then aborts the process. An atexit hook calls this function after Python joins the
+   * threads and before finalization starts. The function releases the GIL while it waits.
+   * After the call, a watchdog keeps the shelves of completed work for
+   * cleanupCompletedShelves(). Thus, a collective that completes after this call frees its
+   * tensors at the next enqueueWork() or at stop(), not at completion.
+   *
+   * The call does not stop the completion of work futures on watchdog threads. A Python
+   * then() callback on such a future can still take the GIL on a watchdog thread.
+   */
+  static void stopThreadReleases();
+
+  // Undo stopThreadReleases(). For tests only.
+  static void resumeThreadReleasesForTesting();
+
  private:
   /**
    * Main watchdog loop.
@@ -121,7 +140,7 @@ class NeuronWatchdog {
   std::condition_variable work_cv_;
 
   // Tensor shelves for deferred cleanup by cleanupCompletedShelves(): shelves of
-  // timed-out work, and of work that completes during stop().
+  // timed-out work, and of work that completes during stop() or after stopThreadReleases().
   // Stores unique_ptr<TensorShelf> moved from completed work.
   // Ownership transfers from work -> watchdog via detachStashedTensorShelf().
   std::vector<std::unique_ptr<TensorShelf>> shelvesToUnstash_;

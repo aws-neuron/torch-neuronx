@@ -23,8 +23,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs only where the repository variable BASE_IMAGE_ENABLED is true.
   check-branch:
     name: Check the branch
+    if: vars.BASE_IMAGE_ENABLED == 'true'
     runs-on: [self-hosted, linux, "neuron.image:neuron-gate-tools", "neuron.run-${{ github.run_id }}-check-branch"]
     timeout-minutes: 10
     steps:

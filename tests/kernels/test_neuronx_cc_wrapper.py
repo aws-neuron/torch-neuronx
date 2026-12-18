@@ -81,8 +81,10 @@ class TestNeuronxCCWrapper:
         wrapper = NeuronxCCWrapper()
         assert wrapper.compiler is not None
 
-    def test_parse_arguments(self, sample_hlo, temp_dirs):
+    def test_parse_arguments(self, sample_hlo, temp_dirs, monkeypatch):
         """Test NeuronxCCWrapper argument parsing"""
+        # The wrapper puts NEURON_CC_FLAGS before the parsed arguments.
+        monkeypatch.delenv("NEURON_CC_FLAGS", raising=False)
         wrapper = NeuronxCCWrapper()
         input_file = temp_dirs["temp"] / "test.hlo.pb"
         output = temp_dirs["temp"] / "test.neff"

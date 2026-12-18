@@ -3,6 +3,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Types.hpp>
@@ -189,20 +190,29 @@ class NeuronBackend : public c10d::Backend {
                            int reduce_op, c10::intrusive_ptr<NeuronWork>& work);
 
   // Submit a variable-split (uneven) all-to-all via the native NKI all_to_all_v kernel.
-  // Enforces the world-size / replica-group start-rank / LNC=2 guards, then invokes the
-  // Python driver, which sends exactly the per-rank row counts in `input_split_sizes` and
+  // Call it only if NkiAllToAllVSupportsGroup() is true. Enforces the LNC=2 guard, then invokes
+  // the Python driver, which sends exactly the per-rank row counts in `input_split_sizes` and
   // receives `output_split_sizes` (no send-side padding). `input_tensor` must be contiguously
   // packed by destination rank along dim 0. The output may be one rank-ordered tensor or the
   // caller's per-rank output list.
   // Throws on guard failure or kernel error; does NOT create or finish the Work. Shared by
   // both `alltoall` (list form, unequal chunks) and `alltoall_base` (uneven splits).
-  void SubmitNkiAllToAllV(at::Tensor& output_tensor, at::Tensor& input_tensor,
-                          const std::vector<int64_t>& output_split_sizes,
-                          const std::vector<int64_t>& input_split_sizes);
-  void SubmitNkiAllToAllV(std::vector<at::Tensor>& output_tensors, at::Tensor& input_tensor,
-                          const std::vector<int64_t>& output_split_sizes,
-                          const std::vector<int64_t>& input_split_sizes);
+  // Returns the row count of each chunk for the even all-to-all if all chunks of the group
+  // have one size, or if the buffer is larger than NkiAllToAllVMaxBytes(). The output is then
+  // unchanged.
+  std::optional<int64_t> SubmitNkiAllToAllV(at::Tensor& output_tensor, at::Tensor& input_tensor,
+                                            const std::vector<int64_t>& output_split_sizes,
+                                            const std::vector<int64_t>& input_split_sizes);
+  std::optional<int64_t> SubmitNkiAllToAllV(std::vector<at::Tensor>& output_tensors,
+                                            at::Tensor& input_tensor,
+                                            const std::vector<int64_t>& output_split_sizes,
+                                            const std::vector<int64_t>& input_split_sizes);
   std::vector<std::vector<int>> ValidateNkiAllToAllV();
+  // True if the runtime can run all_to_all_v natively on this group.
+  bool NkiAllToAllVSupportsGroup() const;
+  // The largest all_to_all_v buffer, in bytes, that the runtime runs on this group.
+  int64_t NkiAllToAllVMaxBytes() const;
+  std::vector<int64_t> AllReduceMax(const std::vector<int64_t>& values, const at::Device& device);
 
   // Resolve a `c10d::ReduceOp` to the integer reduce code used by the submit path.
   // For `PREMUL_SUM`, scales the provided tensors in-place by the supplement's factor

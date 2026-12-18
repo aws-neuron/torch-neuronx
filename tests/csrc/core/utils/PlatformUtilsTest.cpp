@@ -1,8 +1,13 @@
 /* Copyright Amazon Web Services and its Affiliates. All Rights Reserved.
 ==============================================================================*/
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <tuple>
 
 #include "tests/csrc/mocks/MockNRT.h"
 #include "torch_neuronx/csrc/core/utils/PlatformUtils.h"
@@ -23,8 +28,45 @@ nrt_instance_info_t MakeInstanceInfo(uint32_t family, const char* revision = "")
   return info;
 }
 
+// Points the platform reads at an empty temporary directory, so no test reads the sysfs of
+// the host.
+class ScopedSysfsRoot {
+ public:
+  ScopedSysfsRoot() {
+    const auto* test = ::testing::UnitTest::GetInstance()->current_test_info();
+    root_ = std::filesystem::temp_directory_path() /
+            ("platform_utils_" + std::to_string(::getpid()) + "_" + test->name());
+    std::filesystem::create_directories(root_ / "platform");
+    SetSysfsRootForTesting(root_.string());
+  }
+
+  ~ScopedSysfsRoot() {
+    SetSysfsRootForTesting("/sys/class/neuron_device");
+    std::filesystem::remove_all(root_);
+  }
+
+  void WritePlatform(const std::string& family, const std::string& switch_type) {
+    std::ofstream(root_ / "platform" / "family") << family << "\n";
+    std::ofstream(root_ / "platform" / "intra_rack_switch_type") << switch_type << "\n";
+  }
+
+ private:
+  std::filesystem::path root_;
+};
+
 class PlatformUtilsTest : public ::testing::Test {
  protected:
+  void WritePlatform(const std::string& family, const std::string& switch_type = "none") {
+    sysfs_.WritePlatform(family, switch_type);
+  }
+
+  void ExpectInstanceFamily(uint32_t family) {
+    auto info = MakeInstanceInfo(family);
+    EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
+        .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  }
+
+  ScopedSysfsRoot sysfs_;
   torch_neuronx::testing::MockNRTSession mock_session_;
   torch_neuronx::testing::MockNRT* mock_nrt_ = torch_neuronx::testing::MockNRT::GetInstance();
 };
@@ -57,6 +99,58 @@ TEST_F(PlatformUtilsTest, GetInstanceType_NrtFailure) {
   EXPECT_THROW(GetInstanceType(), std::runtime_error);
 }
 
+TEST_F(PlatformUtilsTest, GetInstanceType_UnknownFamilyUsesPlatform) {
+  const std::tuple<const char*, const char*, const char*> cases[] = {
+      {"inf2", "none", "inf2"},
+      {"trn1", "none", "trn1"},
+      {"trn1n", "none", "trn1n"},
+      {"trn2", "none", "trn2"},
+      {"trn2_ultraserver", "none", "trn2u"},
+      {"trn3_gen1_ultraserver", "v1", "trn3u"},
+      {"trn3_gen1_ultraserver", "v2", "trn3n"},
+      {"trn3_gen2_ultraserver", "v1", "trn3e"},
+      {"trn3_gen2_ultraserver", "v2", "trn3en"}};
+  for (const auto& [platform_family, switch_type, instance_type] : cases) {
+    WritePlatform(platform_family, switch_type);
+    ExpectInstanceFamily(NRT_INSTANCE_UNKNOWN);
+    EXPECT_EQ(GetInstanceType(), instance_type) << platform_family << "/" << switch_type;
+  }
+}
+
+TEST_F(PlatformUtilsTest, GetInstanceType_KnownFamilyIgnoresPlatform) {
+  WritePlatform("trn3_gen2_ultraserver", "v1");
+  ExpectInstanceFamily(NRT_INSTANCE_TRN2);
+  EXPECT_EQ(GetInstanceType(), "trn2");
+}
+
+TEST_F(PlatformUtilsTest, GetInstanceType_UnknownFamilyWithoutPlatformThrows) {
+  ExpectInstanceFamily(NRT_INSTANCE_UNKNOWN);
+  try {
+    GetInstanceType();
+    FAIL() << "GetInstanceType did not throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("platform family: not published"), std::string::npos)
+        << e.what();
+  }
+}
+
+TEST_F(PlatformUtilsTest, GetInstanceType_UnknownPlatformThrows) {
+  const std::pair<const char*, const char*> cases[] = {{"none", "none"},
+                                                       {"trn3_gen2_ultraserver", "none"}};
+  for (const auto& [platform_family, switch_type] : cases) {
+    WritePlatform(platform_family, switch_type);
+    ExpectInstanceFamily(NRT_INSTANCE_UNKNOWN);
+    try {
+      GetInstanceType();
+      ADD_FAILURE() << "GetInstanceType did not throw for " << platform_family;
+    } catch (const std::runtime_error& e) {
+      const std::string expected =
+          std::string("platform family: ") + platform_family + ", switch type: " + switch_type;
+      EXPECT_NE(std::string(e.what()).find(expected), std::string::npos) << e.what();
+    }
+  }
+}
+
 // --- GetPlatformTarget tests ---
 
 TEST_F(PlatformUtilsTest, GetPlatformTarget_Trn3_NoRevision) {
@@ -77,6 +171,12 @@ TEST_F(PlatformUtilsTest, GetPlatformTarget_Trn3EN) {
   auto info = MakeInstanceInfo(NRT_INSTANCE_TRN3EN);
   EXPECT_CALL(*mock_nrt_, nrt_get_instance_info(_, _))
       .WillOnce(DoAll(SetArgPointee<0>(info), Return(NRT_SUCCESS)));
+  EXPECT_EQ(GetPlatformTarget(), "trn3");
+}
+
+TEST_F(PlatformUtilsTest, GetPlatformTarget_UnknownFamilyUsesPlatform) {
+  WritePlatform("trn3_gen2_ultraserver", "v1");
+  ExpectInstanceFamily(NRT_INSTANCE_UNKNOWN);
   EXPECT_EQ(GetPlatformTarget(), "trn3");
 }
 
@@ -107,6 +207,7 @@ class GetVncHbmLimitScaleTest : public ::testing::Test {
     }
   }
 
+  ScopedSysfsRoot sysfs_;
   torch_neuronx::testing::MockNRTSession mock_session_;
   torch_neuronx::testing::MockNRT* mock_nrt_ = torch_neuronx::testing::MockNRT::GetInstance();
   std::string saved_value_;

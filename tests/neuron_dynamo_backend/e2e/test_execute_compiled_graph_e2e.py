@@ -70,6 +70,13 @@ def _custom_input_named_add(lhs, rhs):
     return out
 
 
+# These tests run on the device. Replace the conftest.py fixture, which sets the compile-only
+# target trn2, so that the NEFF matches the device.
+@pytest.fixture(autouse=True)
+def _compile_only_platform_env():
+    yield
+
+
 _NEFF_CACHE: dict = {}
 
 
